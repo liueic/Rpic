@@ -10,7 +10,8 @@ rpic-storage = { path = "../rpic-storage" }
 rpic-gallery = { path = "../rpic-gallery" }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros"] }
 uuid = { version = "1", features = ["v4"] }

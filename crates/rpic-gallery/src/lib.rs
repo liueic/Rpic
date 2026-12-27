@@ -60,6 +60,11 @@ pub struct AppSettings {
     pub auto_copy: bool,
     #[serde(default)]
     pub delete_remote_by_default: bool,
+    /// Built-in PicGo/Typora-compatible local HTTP server (`POST http://127.0.0.1:<port>/upload`).
+    #[serde(default = "default_true")]
+    pub typora_server_enabled: bool,
+    #[serde(default = "default_typora_port")]
+    pub typora_server_port: u16,
 }
 
 fn default_link_format() -> String {
@@ -67,6 +72,9 @@ fn default_link_format() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_typora_port() -> u16 {
+    36677
 }
 
 impl Default for AppSettings {
@@ -77,6 +85,8 @@ impl Default for AppSettings {
             custom_link_template: "![{alt}]({url})".to_owned(),
             auto_copy: true,
             delete_remote_by_default: false,
+            typora_server_enabled: true,
+            typora_server_port: default_typora_port(),
         }
     }
 }

@@ -1,6 +1,8 @@
 //! Rpic core orchestrator: connects multi-format compression (`rpic-compress`),
 //! S3 object storage (`rpic-storage`), and SQLite gallery persistence (`rpic-gallery`).
 
+pub mod server;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -35,6 +37,9 @@ pub struct UploadOutcome {
     pub formatted_link: String,
     pub saved_percent: f64,
     pub was_compression_skipped: bool,
+    pub is_hdr_input: bool,
+    pub hdr_preserved: bool,
+    pub hdr_label: Option<String>,
     pub elapsed_ms: u64,
 }
 
@@ -49,6 +54,9 @@ pub struct CompressionPreview {
     pub width: u32,
     pub height: u32,
     pub was_skipped: bool,
+    pub is_hdr_input: bool,
+    pub hdr_preserved: bool,
+    pub hdr_label: Option<String>,
 }
 
 pub struct RpicCore {
@@ -276,6 +284,9 @@ impl RpicCore {
             formatted_link,
             saved_percent,
             was_compression_skipped: compressed.was_skipped,
+            is_hdr_input: compressed.is_hdr_input,
+            hdr_preserved: compressed.hdr_preserved,
+            hdr_label: compressed.hdr_label,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
@@ -322,6 +333,9 @@ impl RpicCore {
             width: out.width,
             height: out.height,
             was_skipped: out.was_skipped,
+            is_hdr_input: out.is_hdr_input,
+            hdr_preserved: out.hdr_preserved,
+            hdr_label: out.hdr_label,
         })
     }
 }

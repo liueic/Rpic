@@ -1,5 +1,7 @@
-//! Multi-format image compression, EXIF orientation correction, SIMD resizing,
-//! and local thumbnail generation for Rpic.
+//! Multi-format image compression, HDR detection & 10-bit HDR AVIF / HDR PNG preservation,
+//! EXIF orientation correction, SIMD resizing, and local thumbnail generation for Rpic.
+
+pub mod hdr;
 
 use std::io::Cursor;
 
@@ -10,6 +12,8 @@ use ravif::{Encoder as AvifEncoder, Img};
 use rgb::RGBA8;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use hdr::{build_sample_hdr_png, detect_hdr_info, Cicp, HdrInfo, HdrMode};
 
 #[derive(Debug, Error)]
 pub enum CompressError {
@@ -64,6 +68,9 @@ pub struct CompressOptions {
     pub passthrough_animated_gif: bool,
     #[serde(default = "default_true")]
     pub passthrough_svg: bool,
+    /// HDR preservation mode: `"preserve"` (default), `"passthrough"`, or `"sdr"`.
+    #[serde(default)]
+    pub hdr_mode: HdrMode,
 }
 
 fn default_true() -> bool {
@@ -90,6 +97,7 @@ impl Default for CompressOptions {
             skip_if_larger: true,
             passthrough_animated_gif: true,
             passthrough_svg: true,
+            hdr_mode: HdrMode::Preserve,
         }
     }
 }
@@ -105,6 +113,9 @@ pub struct CompressedOutput {
     pub original_size: usize,
     pub compressed_size: usize,
     pub was_skipped: bool,
+    pub is_hdr_input: bool,
+    pub hdr_preserved: bool,
+    pub hdr_label: Option<String>,
 }
 
 /// Sniffs basic format info from header bytes and optional extension.
@@ -169,7 +180,7 @@ fn is_animated_gif(data: &[u8]) -> bool {
     frames.next().is_some() && frames.next().is_some()
 }
 
-/// Processes and compresses an image according to `CompressOptions`.
+/// Processes and compresses an image according to `CompressOptions`, including smart HDR handling.
 pub fn compress_image(
     input: &[u8],
     ext_hint: &str,
@@ -181,6 +192,7 @@ pub fn compress_image(
 
     let original_size = input.len();
     let (orig_ext, orig_label, orig_mime) = sniff_format(input, ext_hint);
+    let hdr_info = detect_hdr_info(input);
 
     // SVG passthrough
     if orig_ext == "svg" && opts.passthrough_svg {
@@ -194,6 +206,9 @@ pub fn compress_image(
             original_size,
             compressed_size: original_size,
             was_skipped: true,
+            is_hdr_input: false,
+            hdr_preserved: false,
+            hdr_label: None,
         });
     }
 
@@ -210,28 +225,130 @@ pub fn compress_image(
             original_size,
             compressed_size: original_size,
             was_skipped: true,
+            is_hdr_input: false,
+            hdr_preserved: false,
+            hdr_label: None,
         });
     }
 
-    // Decode raster image (needed for dimensions even when compression is disabled)
-    let mut img = decode_with_exif_orient(input)?;
-    let (orig_w, orig_h) = img.dimensions();
-
+    // Compression disabled -> pass through while still reporting dimensions & HDR info
     if !opts.enabled {
+        let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
         return Ok(CompressedOutput {
             bytes: input.to_vec(),
             extension: orig_ext,
             format_label: orig_label,
             mime_type: orig_mime,
-            width: orig_w,
-            height: orig_h,
+            width: w,
+            height: h,
             original_size,
             compressed_size: original_size,
             was_skipped: true,
+            is_hdr_input: hdr_info.is_hdr,
+            hdr_preserved: hdr_info.is_hdr,
+            hdr_label: hdr_info.label,
         });
     }
 
-    // Optional downscale while preserving aspect ratio
+    // ---- Smart HDR Path ----
+    if hdr_info.is_hdr && opts.hdr_mode != HdrMode::Sdr {
+        // Explicit HDR passthrough mode: keep bit-for-bit original
+        if opts.hdr_mode == HdrMode::Passthrough {
+            let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
+            return Ok(CompressedOutput {
+                bytes: input.to_vec(),
+                extension: orig_ext,
+                format_label: orig_label,
+                mime_type: orig_mime,
+                width: w,
+                height: h,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: true,
+                hdr_preserved: true,
+                hdr_label: hdr_info.label,
+            });
+        }
+
+        // Ultra HDR JPEG (Gain Map) or already-HDR AVIF: preserve Gain Map / 10-bit PQ container intact
+        if hdr_info.has_gain_map || orig_ext == "avif" {
+            let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
+            return Ok(CompressedOutput {
+                bytes: input.to_vec(),
+                extension: orig_ext,
+                format_label: orig_label,
+                mime_type: orig_mime,
+                width: w,
+                height: h,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: true,
+                hdr_preserved: true,
+                hdr_label: hdr_info.label,
+            });
+        }
+
+        // HDR PNG (e.g. 16-bit BT.2020 PQ/HLG screenshot or Lightroom HDR PNG):
+        if orig_ext == "png" {
+            let want_png = matches!(opts.target_format, TargetFormat::Png | TargetFormat::Original);
+            if want_png && opts.max_width.is_none() && opts.max_height.is_none() {
+                let opt_bytes = hdr::optimize_hdr_png(input, opts.strip_exif)?;
+                let (w, h) = image_dims::from_bytes(&opt_bytes).unwrap_or((0, 0));
+                let use_orig = opts.skip_if_larger && opt_bytes.len() >= original_size;
+                let final_bytes = if use_orig { input.to_vec() } else { opt_bytes };
+                let final_len = final_bytes.len();
+                return Ok(CompressedOutput {
+                    bytes: final_bytes,
+                    extension: "png",
+                    format_label: "HDR PNG",
+                    mime_type: "image/png",
+                    width: w,
+                    height: h,
+                    original_size,
+                    compressed_size: final_len,
+                    was_skipped: use_orig,
+                    is_hdr_input: true,
+                    hdr_preserved: true,
+                    hdr_label: hdr_info.label,
+                });
+            }
+
+            // Encode true 10-bit HDR AVIF (auto-upgrades WebP/JPEG targets so HDR is never crushed to SDR!)
+            let mut img = decode_with_exif_orient(input)?;
+            if let Some(resized) = maybe_resize_preserve_depth(&img, opts.max_width, opts.max_height)? {
+                img = resized;
+            }
+            let (out_w, out_h) = img.dimensions();
+            let avif_bytes = hdr::encode_hdr_avif_10bit(
+                &img,
+                &hdr_info,
+                opts.quality.clamp(1, 100),
+                opts.avif_speed.clamp(1, 10),
+            )?;
+            let out_len = avif_bytes.len();
+            return Ok(CompressedOutput {
+                bytes: avif_bytes,
+                extension: "avif",
+                format_label: "AVIF (10-bit HDR)",
+                mime_type: "image/avif",
+                width: out_w,
+                height: out_h,
+                original_size,
+                compressed_size: out_len,
+                was_skipped: false,
+                is_hdr_input: true,
+                hdr_preserved: true,
+                hdr_label: hdr_info.label,
+            });
+        }
+    }
+
+    // ---- Standard SDR Compression Path ----
+    let mut img = decode_with_exif_orient(input)?;
+    let (orig_w, orig_h) = img.dimensions();
+
     let resized = maybe_resize(&img, opts.max_width, opts.max_height)?;
     let was_resized = resized.is_some();
     if let Some(new_img) = resized {
@@ -279,8 +396,6 @@ pub fn compress_image(
         TargetFormat::Original => unreachable!(),
     };
 
-    // Guard against output bloat: if keeping original format (or user opted into skip_if_larger
-    // without resizing/converting), fall back to original bytes when compressed output is larger.
     let same_format = out_ext == orig_ext;
     let should_fallback = opts.skip_if_larger
         && !was_resized
@@ -298,6 +413,9 @@ pub fn compress_image(
             original_size,
             compressed_size: original_size,
             was_skipped: true,
+            is_hdr_input: hdr_info.is_hdr,
+            hdr_preserved: hdr_info.is_hdr,
+            hdr_label: hdr_info.label,
         });
     }
 
@@ -312,6 +430,9 @@ pub fn compress_image(
         original_size,
         compressed_size,
         was_skipped: false,
+        is_hdr_input: hdr_info.is_hdr,
+        hdr_preserved: false,
+        hdr_label: hdr_info.label,
     })
 }
 
@@ -354,16 +475,15 @@ fn apply_exif_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     }
 }
 
-fn maybe_resize(
-    img: &DynamicImage,
+fn compute_target_dims(
+    w: u32,
+    h: u32,
     max_width: Option<u32>,
     max_height: Option<u32>,
-) -> Result<Option<DynamicImage>, CompressError> {
-    let (w, h) = img.dimensions();
+) -> Option<(u32, u32)> {
     if w == 0 || h == 0 {
-        return Ok(None);
+        return None;
     }
-
     let mut scale = 1.0_f64;
     if let Some(mw) = max_width.filter(|&v| v > 0 && w > v) {
         scale = scale.min(mw as f64 / w as f64);
@@ -372,11 +492,23 @@ fn maybe_resize(
         scale = scale.min(mh as f64 / h as f64);
     }
     if scale >= 1.0 {
-        return Ok(None);
+        return None;
     }
+    Some((
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    ))
+}
 
-    let dst_w = ((w as f64 * scale).round() as u32).max(1);
-    let dst_h = ((h as f64 * scale).round() as u32).max(1);
+fn maybe_resize(
+    img: &DynamicImage,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> Result<Option<DynamicImage>, CompressError> {
+    let (w, h) = img.dimensions();
+    let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
+        return Ok(None);
+    };
 
     let src_rgba = img.to_rgba8();
     let src_img = DynamicImage::ImageRgba8(src_rgba);
@@ -389,6 +521,28 @@ fn maybe_resize(
         .map_err(|e| CompressError::Resize(e.to_string()))?;
 
     Ok(Some(dst_img))
+}
+
+/// Resizes while preserving full 16-bit channel precision for HDR images.
+fn maybe_resize_preserve_depth(
+    img: &DynamicImage,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> Result<Option<DynamicImage>, CompressError> {
+    let (w, h) = img.dimensions();
+    let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
+        return Ok(None);
+    };
+    let src_16 = DynamicImage::ImageRgba16(img.to_rgba16());
+    let mut dst_16 = DynamicImage::ImageRgba16(image::ImageBuffer::new(dst_w, dst_h));
+
+    let mut resizer = Resizer::new();
+    let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    resizer
+        .resize(&src_16, &mut dst_16, &resize_opts)
+        .map_err(|e| CompressError::Resize(e.to_string()))?;
+
+    Ok(Some(dst_16))
 }
 
 fn encode_webp(img: &DynamicImage, quality: u8, lossless: bool) -> Result<Vec<u8>, CompressError> {
@@ -425,7 +579,6 @@ fn encode_avif(img: &DynamicImage, quality: u8, speed: u8) -> Result<Vec<u8>, Co
 fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    // Composite alpha channel onto white background so transparent PNGs don't turn black
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in rgba.chunks_exact(4) {
         let a = px[3] as u32;
@@ -473,7 +626,6 @@ fn encode_png(img: &DynamicImage, strip_exif: bool) -> Result<Vec<u8>, CompressE
     })
 }
 
-// Helper for quick dimensions without full decode when passing through GIFs
 mod image_dims {
     use image::ImageReader;
     use std::io::Cursor;
@@ -558,5 +710,46 @@ mod tests {
         assert!(thumb.starts_with(b"RIFF"));
         let decoded = image::load_from_memory(&thumb).unwrap();
         assert_eq!(decoded.dimensions(), (160, 80));
+    }
+
+    #[test]
+    fn preserves_hdr_png_as_10bit_hdr_avif_and_hdr_png() {
+        let hdr_png = build_sample_hdr_png(256, 160);
+        let detected = detect_hdr_info(&hdr_png);
+        assert!(detected.is_hdr);
+        assert_eq!(detected.bit_depth, 16);
+        assert!(detected.has_clli);
+        assert_eq!(detected.cicp.unwrap().transfer, 16);
+
+        // 1) Target WebP/AVIF with HdrMode::Preserve -> encodes 10-bit BT.2020 PQ AVIF!
+        let opts_avif = CompressOptions {
+            target_format: TargetFormat::Webp,
+            quality: 80,
+            hdr_mode: HdrMode::Preserve,
+            ..Default::default()
+        };
+        let out_avif = compress_image(&hdr_png, "png", &opts_avif).expect("HDR AVIF succeeds");
+        assert_eq!(out_avif.extension, "avif");
+        assert!(out_avif.is_hdr_input);
+        assert!(out_avif.hdr_preserved);
+        assert!(out_avif.compressed_size < out_avif.original_size);
+        let out_hdr = detect_hdr_info(&out_avif.bytes);
+        assert!(out_hdr.is_hdr, "Output AVIF must retain HDR nclx metadata");
+        assert_eq!(out_hdr.cicp.unwrap().transfer, 16);
+
+        // 2) Target PNG with HdrMode::Preserve -> preserves 16-bit depth + cICP + cLLi chunks!
+        let opts_png = CompressOptions {
+            target_format: TargetFormat::Png,
+            hdr_mode: HdrMode::Preserve,
+            skip_if_larger: false,
+            ..Default::default()
+        };
+        let out_png = compress_image(&hdr_png, "png", &opts_png).expect("HDR PNG succeeds");
+        assert_eq!(out_png.extension, "png");
+        assert!(out_png.hdr_preserved);
+        let out_png_hdr = detect_hdr_info(&out_png.bytes);
+        assert!(out_png_hdr.is_hdr);
+        assert_eq!(out_png_hdr.bit_depth, 16);
+        assert!(out_png_hdr.has_clli);
     }
 }

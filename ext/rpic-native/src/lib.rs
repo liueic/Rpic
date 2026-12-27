@@ -6,12 +6,50 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use nsh_core::prelude::*;
+use rpic_core::server::{start_typora_server, TyporaServerHandle};
 use rpic_core::{decode_file_uri_or_path, format_link, render_path_template, RpicCore};
 use rpic_gallery::{AppSettings, GalleryQuery};
 use rpic_storage::S3Profile;
 use serde::Serialize;
+
+static TYPORA_SERVER: OnceLock<Mutex<Option<TyporaServerHandle>>> = OnceLock::new();
+
+fn typora_server_slot() -> &'static Mutex<Option<TyporaServerHandle>> {
+    TYPORA_SERVER.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TyporaServerStatus {
+    running: bool,
+    port: u16,
+    endpoint: String,
+    cli_command: String,
+}
+
+fn resolve_cli_command() -> String {
+    let bin_name = if cfg!(windows) { "rpic-cli.exe" } else { "rpic-cli" };
+    // Check workspace build output or executable sibling directory
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("crates").join("target").join("release").join(bin_name));
+        candidates.push(cwd.join("crates").join("target").join("debug").join(bin_name));
+    }
+    for cand in candidates {
+        if cand.exists() {
+            return format!("\"{}\" upload", cand.display());
+        }
+    }
+    format!("{bin_name} upload")
+}
 
 #[native_module("rpic-native")]
 fn native(registry: &mut Registry) {
@@ -289,6 +327,56 @@ impl RpicEngine {
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&deleted).map_err(|e| e.to_string())
+    }
+
+    // ---- Typora / PicGo Local HTTP Server ----
+
+    /// Starts, restarts, or stops the local Typora/PicGo-compatible HTTP upload server (`127.0.0.1:<port>/upload`).
+    pub async fn sync_typora_server(enabled: bool, port: u16) -> Result<String, String> {
+        let target_port = if port == 0 { 36677 } else { port };
+        let existing_matches = {
+            let mut guard = typora_server_slot()
+                .lock()
+                .map_err(|_| "服务状态锁异常".to_owned())?;
+            if let Some(handle) = guard.as_ref() {
+                if enabled && handle.port == target_port {
+                    true
+                } else {
+                    if let Some(old) = guard.take() {
+                        old.stop();
+                    }
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if enabled && !existing_matches {
+            let handle = start_typora_server(target_port).await?;
+            let mut guard = typora_server_slot()
+                .lock()
+                .map_err(|_| "服务状态锁异常".to_owned())?;
+            *guard = Some(handle);
+        }
+
+        Ok(Self::typora_server_status())
+    }
+
+    /// Returns the current Typora/PicGo HTTP server status and recommended Typora Custom Command.
+    pub fn typora_server_status() -> String {
+        let (running, port) = typora_server_slot()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| (true, h.port)))
+            .unwrap_or((false, 36677));
+        let status = TyporaServerStatus {
+            running,
+            port,
+            endpoint: format!("http://127.0.0.1:{port}/upload"),
+            cli_command: resolve_cli_command(),
+        };
+        serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_owned())
     }
 
     // ---- Helpers ----

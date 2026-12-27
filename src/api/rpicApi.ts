@@ -1,7 +1,15 @@
 import { RpicEngine } from "rpic-native";
 
 export type TargetFormat = "original" | "webp" | "avif" | "jpeg" | "png";
+export type HdrMode = "preserve" | "passthrough" | "sdr";
 export type LinkFormat = "markdown" | "url" | "html" | "ubb" | "custom";
+
+export interface TyporaServerStatus {
+  running: boolean;
+  port: number;
+  endpoint: string;
+  cliCommand: string;
+}
 
 export interface EngineInfo {
   version: string;
@@ -52,6 +60,7 @@ export interface CompressOptions {
   skipIfLarger: boolean;
   passthroughAnimatedGif: boolean;
   passthroughSvg: boolean;
+  hdrMode: HdrMode;
 }
 
 export interface AppSettings {
@@ -60,6 +69,8 @@ export interface AppSettings {
   customLinkTemplate: string;
   autoCopy: boolean;
   deleteRemoteByDefault: boolean;
+  typoraServerEnabled: boolean;
+  typoraServerPort: number;
 }
 
 export interface GalleryItem {
@@ -94,6 +105,9 @@ export interface UploadOutcome {
   formattedLink: string;
   savedPercent: number;
   wasCompressionSkipped: boolean;
+  isHdrInput: boolean;
+  hdrPreserved: boolean;
+  hdrLabel: string | null;
   elapsedMs: number;
 }
 
@@ -106,6 +120,9 @@ export interface CompressionPreview {
   width: number;
   height: number;
   wasSkipped: boolean;
+  isHdrInput: boolean;
+  hdrPreserved: boolean;
+  hdrLabel: string | null;
 }
 
 export interface S3ProviderPreset {
@@ -189,11 +206,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
     skipIfLarger: true,
     passthroughAnimatedGif: true,
     passthroughSvg: true,
+    hdrMode: "preserve",
   },
   defaultLinkFormat: "markdown",
   customLinkTemplate: "![{alt}]({url})",
   autoCopy: true,
   deleteRemoteByDefault: false,
+  typoraServerEnabled: true,
+  typoraServerPort: 36677,
 };
 
 export const RpicApi = {
@@ -285,6 +305,24 @@ export const RpicApi = {
 
   previewPathTemplate(template: string, sampleName = "screenshot", ext = "webp"): string {
     return RpicEngine.previewPathTemplate(template, sampleName, ext);
+  },
+
+  async syncTyporaServer(enabled: boolean, port: number): Promise<TyporaServerStatus> {
+    const raw = await RpicEngine.syncTyporaServer(enabled, port);
+    return JSON.parse(raw) as TyporaServerStatus;
+  },
+
+  typoraServerStatus(): TyporaServerStatus {
+    try {
+      return JSON.parse(RpicEngine.typoraServerStatus()) as TyporaServerStatus;
+    } catch {
+      return {
+        running: false,
+        port: 36677,
+        endpoint: "http://127.0.0.1:36677/upload",
+        cliCommand: "rpic-cli upload",
+      };
+    }
   },
 };
 

@@ -2357,11 +2357,13 @@ dependencies = [
 name = "rpic-compress"
 version = "0.1.0"
 dependencies = [
+ "avif-serialize",
  "fast_image_resize",
  "image",
  "jpeg-encoder",
  "kamadak-exif",
  "oxipng",
+ "rav1e",
  "ravif",
  "rgb",
  "serde",
@@ -2378,6 +2380,7 @@ dependencies = [
  "rpic-gallery",
  "rpic-storage",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.24",
  "tokio",

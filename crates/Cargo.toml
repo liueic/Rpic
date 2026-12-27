@@ -5,4 +5,5 @@ members = [
     "rpic-storage",
     "rpic-gallery",
     "rpic-core",
+    "rpic-cli",
 ]

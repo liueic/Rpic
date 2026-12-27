@@ -10,6 +10,8 @@ fast_image_resize = { version = "5", features = ["image"] }
 kamadak-exif = "0.5"
 webp = "0.3"
 ravif = { version = "0.11", default-features = false, features = ["threading"] }
+rav1e = { version = "0.7", default-features = false, features = ["threading"] }
+avif-serialize = "0.8"
 rgb = "0.8"
 oxipng = { version = "9", default-features = false, features = ["parallel"] }
 jpeg-encoder = "0.6"

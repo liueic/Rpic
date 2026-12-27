@@ -166,7 +166,7 @@ function TaskRow(props: {
                         color: getFluentPalette().successFg,
                       }}
                     >
-                      {`${out().item.uploadedFormat} ${badge}`}
+                      {`${out().item.uploadedFormat} ${badge}${out().hdrPreserved ? " · HDR" : ""}`}
                     </Text>
                   </View>
                 );

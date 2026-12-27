@@ -6,6 +6,7 @@ import {
   type AppSettings,
   type LinkFormat,
   type S3Profile,
+  type TyporaServerStatus,
 } from "./src/api/rpicApi";
 import { AppShell, type NavTab } from "./src/shell/AppShell";
 import { UploadPage, type UploadTaskItem } from "./src/pages/UploadPage";
@@ -27,6 +28,7 @@ function App() {
   const uploadTasks = signal<UploadTaskItem[]>([]);
   const galleryCount = signal<number>(0);
   const galleryRefreshToken = signal<number>(0);
+  const typoraStatus = signal<TyporaServerStatus>(RpicApi.typoraServerStatus());
 
   let triggerPasteUpload: (() => Promise<void>) | null = null;
 
@@ -53,12 +55,25 @@ function App() {
     }
   }
 
+  async function syncTypora(s: AppSettings) {
+    try {
+      const st = await RpicApi.syncTyporaServer(s.typoraServerEnabled, s.typoraServerPort || 36677);
+      typoraStatus.set(st);
+    } catch (err) {
+      console.error("Typora server sync failed:", err);
+      typoraStatus.set(RpicApi.typoraServerStatus());
+    }
+  }
+
   async function loadInitialState() {
     await Promise.all([
       refreshProfiles(),
       refreshGalleryCount(),
       RpicApi.loadSettings()
-        .then((s) => settings.set(s))
+        .then((s) => {
+          settings.set(s);
+          return syncTypora(s);
+        })
         .catch((err) => console.error("Failed to load settings:", err)),
     ]);
   }
@@ -66,9 +81,16 @@ function App() {
   void loadInitialState();
 
   async function handleUpdateSettings(next: AppSettings) {
+    const prev = settings();
     settings.set(next);
     try {
       await RpicApi.saveSettings(next);
+      if (
+        prev.typoraServerEnabled !== next.typoraServerEnabled ||
+        prev.typoraServerPort !== next.typoraServerPort
+      ) {
+        await syncTypora(next);
+      }
     } catch (err) {
       console.error("Failed to save settings:", err);
     }
@@ -157,6 +179,7 @@ function App() {
             <SettingsPage
               settings={settings}
               engineInfo={engineInfo}
+              typoraStatus={typoraStatus}
               onUpdateSettings={handleUpdateSettings}
             />
           </If>

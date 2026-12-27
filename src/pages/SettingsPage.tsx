@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, token, View } from "nsh";
+import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
 import { Button } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
 import {
@@ -8,8 +8,10 @@ import {
   type CompressionPreview,
   type CompressOptions,
   type EngineInfo,
+  type HdrMode,
   type LinkFormat,
   type TargetFormat,
+  type TyporaServerStatus,
 } from "../api/rpicApi";
 import { getFluentPalette } from "../theme/platformTheme";
 import {
@@ -28,8 +30,15 @@ import { FluentIcon } from "../ui/FluentIcon";
 export interface SettingsPageProps {
   settings: () => AppSettings;
   engineInfo: EngineInfo;
+  typoraStatus: () => TyporaServerStatus;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
 }
+
+const HDR_MODES: { id: HdrMode; title: string; subtitle: string }[] = [
+  { id: "preserve", title: "自动保留 HDR（推荐）", subtitle: "HDR PNG 压为 10-bit PQ/HLG AVIF 或 16-bit HDR PNG；Ultra HDR 完整保留" },
+  { id: "passthrough", title: "HDR 原图透传", subtitle: "检测到 HDR 照片/截图时跳过重编码，原样上传" },
+  { id: "sdr", title: "转为标准 SDR", subtitle: "强制降为 8-bit SDR 格式" },
+];
 
 const TARGET_FORMATS: { id: TargetFormat; title: string; subtitle: string }[] = [
   { id: "webp", title: "WebP", subtitle: "画质与体积最佳平衡（推荐）" },
@@ -88,11 +97,20 @@ export function SettingsPage(props: SettingsPageProps) {
       dryRunBusy.set(true);
       const res = await RpicApi.previewCompressionFile(path);
       dryRunResult.set(res);
+      const hdrTag = res.isHdrInput
+        ? res.hdrPreserved
+          ? ` · HDR 已保留 (${res.hdrLabel ?? "HDR"})`
+          : " · 已转为 SDR"
+        : "";
       feedback.set({
         kind: "success",
-        message: `本地压缩测试完成：${formatBytes(res.originalSize)} (${res.originalFormat}) → ${formatBytes(
+        message: `本地压缩测试：${formatBytes(res.originalSize)} (${res.originalFormat}) → ${formatBytes(
           res.compressedSize
-        )} (${res.outputFormat})，体积变化 ${res.savedPercent >= 0 ? `-${res.savedPercent.toFixed(1)}%` : `+${Math.abs(res.savedPercent).toFixed(1)}%`}`,
+        )} (${res.outputFormat})，体积 ${
+          res.savedPercent >= 0
+            ? `-${res.savedPercent.toFixed(1)}%`
+            : `+${Math.abs(res.savedPercent).toFixed(1)}%`
+        }${hdrTag}`,
       });
     } catch (err) {
       feedback.set({ kind: "error", message: String(err) });
@@ -294,6 +312,65 @@ export function SettingsPage(props: SettingsPageProps) {
                 </View>
               </FluentCard>
 
+              {/* HDR Preservation Policy */}
+              <FluentCard style={{ padding: 14, gap: 10 }}>
+                <View style={{ gap: 2 }}>
+                  <Text style={{ fontSize: 13, fontWeight: "500", color: token("foreground") }}>
+                    HDR 图像保留策略（BT.2020 PQ / HLG / Ultra HDR Gain Map）
+                  </Text>
+                  <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                    压缩 HDR 照片或 Windows 11 HDR 截图时避免高光灰暗与色域降级
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  <Each of={HDR_MODES} key={(m) => m.id}>
+                    {(mode) => {
+                      const active = () => (compress().hdrMode ?? "preserve") === mode().id;
+                      return (
+                        <Button
+                          selected={active()}
+                          onPress={() => patchCompress({ hdrMode: mode().id })}
+                          style={{
+                            minWidth: 180,
+                            flex: 1,
+                            paddingHorizontal: 12,
+                            paddingVertical: 10,
+                            borderRadius: 6,
+                            backgroundColor: active()
+                              ? getFluentPalette().dropActiveBg
+                              : getFluentPalette().controlBg,
+                            borderWidth: active() ? 1.5 : 1,
+                            borderColor: active()
+                              ? token("primary")
+                              : getFluentPalette().controlBorder,
+                            gap: 2,
+                            cursor: "pointer",
+                            transitionProperty: "background-color, border-color, transform",
+                            transitionDuration: "130ms",
+                            transitionTimingFunction: FLUENT_EASE,
+                          }}
+                          hoverStyle={{ borderColor: token("primary") }}
+                          activeStyle={{ scale: 0.98 }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: "600",
+                              color: active() ? token("primary") : token("foreground"),
+                            }}
+                          >
+                            {mode().title}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
+                            {mode().subtitle}
+                          </Text>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </FluentCard>
+
               {/* Protection Toggles */}
               <FluentToggleRow
                 icon="key"
@@ -392,6 +469,84 @@ export function SettingsPage(props: SettingsPageProps) {
             checked={props.settings().deleteRemoteByDefault}
             onChange={(deleteRemoteByDefault) => patchApp({ deleteRemoteByDefault })}
           />
+
+          <FluentSectionTitle title="Typora / PicGo 协议兼容" />
+
+          <FluentToggleRow
+            icon="plug"
+            title="启用内置 Typora / PicGo 本地上传服务（HTTP）"
+            description={
+              props.typoraStatus().running
+                ? `运行中：${props.typoraStatus().endpoint}（Typora 中直接选 PicGo (app) 或 Obsidian 插件即可对接）`
+                : "开启后监听本地 36677 端口（POST /upload），完全兼容 Typora 与 PicGo 协议"
+            }
+            checked={props.settings().typoraServerEnabled}
+            onChange={(typoraServerEnabled) => patchApp({ typoraServerEnabled })}
+          />
+
+          <FluentCard style={{ padding: 14, gap: 10 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <FluentTextBox
+                label="本地服务端口（PicGo 默认 36677）"
+                value={String(props.settings().typoraServerPort || 36677)}
+                placeholder="36677"
+                onChange={(v) => {
+                  const n = Number.parseInt(v, 10);
+                  if (Number.isFinite(n) && n >= 1024 && n <= 65535) {
+                    patchApp({ typoraServerPort: n });
+                  }
+                }}
+                style={{ width: 200 }}
+              />
+              <FluentButton
+                variant="standard"
+                icon="copy"
+                label="复制上传接口 URL"
+                onPress={() => {
+                  void Clipboard.writeText(props.typoraStatus().endpoint);
+                  feedback.set({
+                    kind: "success",
+                    message: `已复制接口地址：${props.typoraStatus().endpoint}`,
+                  });
+                }}
+                style={{ marginTop: 18 }}
+              />
+            </View>
+
+            <View
+              style={{
+                padding: 10,
+                borderRadius: 6,
+                backgroundColor: getFluentPalette().badgeBg,
+                gap: 6,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: token("foreground") }}>
+                  Typora「自定义命令」（即使关闭 Rpic 主窗口也能自动压缩并上传）
+                </Text>
+                <FluentButton
+                  variant="accent"
+                  icon="copy"
+                  label="复制命令"
+                  onPress={() => {
+                    void Clipboard.writeText(props.typoraStatus().cliCommand);
+                    feedback.set({
+                      kind: "success",
+                      message: `已复制 Typora 自定义命令：${props.typoraStatus().cliCommand}`,
+                    });
+                  }}
+                  style={{ height: 26, paddingHorizontal: 10 }}
+                />
+              </View>
+              <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
+                {props.typoraStatus().cliCommand}
+              </Text>
+              <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
+                在 Typora 偏好设置 → 图像 → 上传服务选择「Custom Command」，粘贴上方命令即可。
+              </Text>
+            </View>
+          </FluentCard>
 
           <FluentSectionTitle title="关于与本地存储" />
           <FluentCard style={{ padding: 14, gap: 4 }}>
