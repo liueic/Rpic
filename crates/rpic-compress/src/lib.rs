@@ -2,7 +2,9 @@
 //! EXIF orientation correction, SIMD resizing, and local thumbnail generation for Rpic.
 
 pub mod hdr;
+pub mod heic;
 pub mod icc;
+pub mod watermark;
 
 use std::io::Cursor;
 
@@ -14,8 +16,10 @@ use rgb::RGBA8;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use hdr::{build_sample_hdr_png, detect_hdr_info, Cicp, HdrInfo, HdrMode};
+pub use hdr::{build_sample_hdr_png, detect_hdr_info, Cicp, HdrChroma, HdrInfo, HdrMode};
+pub use heic::{decode_heic_to_png_bytes, is_heic_bytes};
 pub use icc::{extract_icc_profile, mux_webp_with_icc};
+pub use watermark::{apply_watermark, WatermarkOptions, WatermarkPosition};
 
 #[derive(Debug, Error)]
 pub enum CompressError {
@@ -73,6 +77,15 @@ pub struct CompressOptions {
     /// HDR preservation mode: `"preserve"` (default), `"passthrough"`, or `"sdr"`.
     #[serde(default)]
     pub hdr_mode: HdrMode,
+    /// HDR AVIF chroma subsampling: `"yuv420"` (default) or `"yuv444"`.
+    #[serde(default)]
+    pub hdr_chroma: HdrChroma,
+    /// Optional maximum output file size budget in kilobytes (KB).
+    #[serde(default)]
+    pub max_file_size_kb: Option<u32>,
+    /// Optional pure-Rust text watermark overlay settings.
+    #[serde(default)]
+    pub watermark: WatermarkOptions,
 }
 
 fn default_true() -> bool {
@@ -100,6 +113,9 @@ impl Default for CompressOptions {
             passthrough_animated_gif: true,
             passthrough_svg: true,
             hdr_mode: HdrMode::Preserve,
+            hdr_chroma: HdrChroma::Yuv420,
+            max_file_size_kb: None,
+            watermark: WatermarkOptions::default(),
         }
     }
 }
@@ -138,11 +154,11 @@ pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str,
     if data.starts_with(b"BM") {
         return ("bmp", "BMP", "image/bmp");
     }
-    if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        let brand = &data[8..12];
-        if brand == b"avif" || brand == b"avis" {
-            return ("avif", "AVIF", "image/avif");
-        }
+    if heic::is_avif_bytes(data) {
+        return ("avif", "AVIF", "image/avif");
+    }
+    if heic::is_heic_bytes(data) {
+        return ("heic", "HEIC", "image/heic");
     }
     if is_svg_bytes(data, &ext_lower) {
         return ("svg", "SVG", "image/svg+xml");
@@ -152,6 +168,7 @@ pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str,
         "jpg" | "jpeg" => ("jpg", "JPEG", "image/jpeg"),
         "webp" => ("webp", "WebP", "image/webp"),
         "avif" => ("avif", "AVIF", "image/avif"),
+        "heic" | "heif" => ("heic", "HEIC", "image/heic"),
         "gif" => ("gif", "GIF", "image/gif"),
         "bmp" => ("bmp", "BMP", "image/bmp"),
         _ => ("bin", "Unknown", "application/octet-stream"),
@@ -252,6 +269,12 @@ pub fn compress_image(
         });
     }
 
+    let target_bytes = opts
+        .max_file_size_kb
+        .filter(|&kb| kb > 0)
+        .map(|kb| (kb as usize).saturating_mul(1024));
+    let watermark_active = opts.watermark.is_active();
+
     // ---- Smart HDR Path ----
     if hdr_info.is_hdr && opts.hdr_mode != HdrMode::Sdr {
         // Explicit HDR passthrough mode: keep bit-for-bit original
@@ -296,13 +319,43 @@ pub fn compress_image(
         if orig_ext == "png" {
             let want_png = matches!(opts.target_format, TargetFormat::Png | TargetFormat::Original);
             if want_png && opts.max_width.is_none() && opts.max_height.is_none() {
-                let opt_bytes = hdr::optimize_hdr_png(input, opts.strip_exif)?;
-                let (w, h) = image_dims::from_bytes(&opt_bytes).unwrap_or((0, 0));
-                let use_orig = opts.skip_if_larger && opt_bytes.len() >= original_size;
-                let final_bytes = if use_orig { input.to_vec() } else { opt_bytes };
-                let final_len = final_bytes.len();
+                if !watermark_active {
+                    let opt_bytes = hdr::optimize_hdr_png(input, opts.strip_exif)?;
+                    let (w, h) = image_dims::from_bytes(&opt_bytes).unwrap_or((0, 0));
+                    let use_orig = opts.skip_if_larger && opt_bytes.len() >= original_size;
+                    let final_bytes = if use_orig { input.to_vec() } else { opt_bytes };
+                    let final_len = final_bytes.len();
+                    return Ok(CompressedOutput {
+                        bytes: final_bytes,
+                        extension: "png",
+                        format_label: "HDR PNG",
+                        mime_type: "image/png",
+                        width: w,
+                        height: h,
+                        original_size,
+                        compressed_size: final_len,
+                        was_skipped: use_orig,
+                        is_hdr_input: true,
+                        hdr_preserved: true,
+                        hdr_label: hdr_info.label,
+                    });
+                }
+
+                // Watermarked HDR PNG: preserve 16-bit channel precision and original HDR chunks
+                let mut img = decode_with_exif_orient(input)?;
+                watermark::apply_watermark(&mut img, &opts.watermark);
+                let (w, h) = img.dimensions();
+                let mut raw_png = Vec::new();
+                img.write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+                    .map_err(|e| CompressError::Encode {
+                        format: "HDR PNG",
+                        message: e.to_string(),
+                    })?;
+                let with_hdr_chunks = hdr::copy_hdr_png_chunks(input, &raw_png);
+                let opt_bytes = hdr::optimize_hdr_png(&with_hdr_chunks, opts.strip_exif)?;
+                let final_len = opt_bytes.len();
                 return Ok(CompressedOutput {
-                    bytes: final_bytes,
+                    bytes: opt_bytes,
                     extension: "png",
                     format_label: "HDR PNG",
                     mime_type: "image/png",
@@ -310,7 +363,7 @@ pub fn compress_image(
                     height: h,
                     original_size,
                     compressed_size: final_len,
-                    was_skipped: use_orig,
+                    was_skipped: false,
                     is_hdr_input: true,
                     hdr_preserved: true,
                     hdr_label: hdr_info.label,
@@ -322,13 +375,21 @@ pub fn compress_image(
             if let Some(resized) = maybe_resize_preserve_depth(&img, opts.max_width, opts.max_height)? {
                 img = resized;
             }
-            let (out_w, out_h) = img.dimensions();
-            let avif_bytes = hdr::encode_hdr_avif_10bit(
-                &img,
-                &hdr_info,
+            if watermark_active {
+                watermark::apply_watermark(&mut img, &opts.watermark);
+            }
+            let avif_speed = opts.avif_speed.clamp(1, 10);
+            let hdr_chroma = opts.hdr_chroma;
+            let (avif_bytes, final_img, _) = encode_with_size_target(
+                img,
                 opts.quality.clamp(1, 100),
-                opts.avif_speed.clamp(1, 10),
+                target_bytes,
+                |candidate, q| {
+                    hdr::encode_hdr_avif_10bit(candidate, &hdr_info, q, avif_speed, hdr_chroma)
+                },
+                resize_exact_preserve_depth,
             )?;
+            let (out_w, out_h) = final_img.dimensions();
             let out_len = avif_bytes.len();
             return Ok(CompressedOutput {
                 bytes: avif_bytes,
@@ -348,15 +409,16 @@ pub fn compress_image(
     }
 
     // ---- Standard SDR Compression Path ----
-    let mut img = decode_with_exif_orient(input)?;
+    let mut img = decode_input_with_exif_orient(input, orig_ext)?;
     let (orig_w, orig_h) = img.dimensions();
 
     let resized = maybe_resize(&img, opts.max_width, opts.max_height)?;
-    let was_resized = resized.is_some();
+    let mut was_resized = resized.is_some();
     if let Some(new_img) = resized {
         img = new_img;
     }
-    let (out_w, out_h) = img.dimensions();
+
+    let watermark_applied = watermark::apply_watermark(&mut img, &opts.watermark);
 
     let resolved_target = match opts.target_format {
         TargetFormat::Original => match orig_ext {
@@ -375,37 +437,61 @@ pub fn compress_image(
     } else {
         None
     };
-    let (encoded, out_ext, out_label, out_mime) = match resolved_target {
-        TargetFormat::Webp => (
-            encode_webp(&img, quality, opts.lossless_webp, icc_profile.as_deref())?,
-            "webp",
-            "WebP",
-            "image/webp",
-        ),
-        TargetFormat::Avif => (
-            encode_avif(&img, quality, opts.avif_speed.clamp(1, 10))?,
-            "avif",
-            "AVIF",
-            "image/avif",
-        ),
-        TargetFormat::Jpeg => (
-            encode_jpeg(&img, quality)?,
-            "jpg",
-            "JPEG",
-            "image/jpeg",
-        ),
-        TargetFormat::Png => (
-            encode_png(&img, opts.strip_exif)?,
-            "png",
-            "PNG",
-            "image/png",
-        ),
-        TargetFormat::Original => unreachable!(),
-    };
+    let (encoded, final_img, did_target_downscale, out_ext, out_label, out_mime) =
+        match resolved_target {
+            TargetFormat::Webp if opts.lossless_webp => {
+                let bytes = encode_webp(&img, quality, true, icc_profile.as_deref())?;
+                (bytes, img, false, "webp", "WebP", "image/webp")
+            }
+            TargetFormat::Webp => {
+                let (bytes, final_img, downscaled) = encode_with_size_target(
+                    img,
+                    quality,
+                    target_bytes,
+                    |candidate, q| encode_webp(candidate, q, false, icc_profile.as_deref()),
+                    resize_exact_rgba8,
+                )?;
+                (bytes, final_img, downscaled, "webp", "WebP", "image/webp")
+            }
+            TargetFormat::Avif => {
+                let speed = opts.avif_speed.clamp(1, 10);
+                let (bytes, final_img, downscaled) = encode_with_size_target(
+                    img,
+                    quality,
+                    target_bytes,
+                    |candidate, q| encode_avif(candidate, q, speed),
+                    resize_exact_rgba8,
+                )?;
+                (bytes, final_img, downscaled, "avif", "AVIF", "image/avif")
+            }
+            TargetFormat::Jpeg => {
+                let (bytes, final_img, downscaled) = encode_with_size_target(
+                    img,
+                    quality,
+                    target_bytes,
+                    encode_jpeg,
+                    resize_exact_rgba8,
+                )?;
+                (bytes, final_img, downscaled, "jpg", "JPEG", "image/jpeg")
+            }
+            TargetFormat::Png => {
+                let bytes = encode_png(&img, opts.strip_exif)?;
+                (bytes, img, false, "png", "PNG", "image/png")
+            }
+            TargetFormat::Original => unreachable!(),
+        };
+
+    if did_target_downscale {
+        was_resized = true;
+    }
+    let (out_w, out_h) = final_img.dimensions();
 
     let same_format = out_ext == orig_ext;
+    let has_size_target = target_bytes.is_some();
     let should_fallback = opts.skip_if_larger
         && !was_resized
+        && !has_size_target
+        && !watermark_applied
         && encoded.len() >= original_size
         && (same_format || opts.target_format == TargetFormat::Original);
 
@@ -448,16 +534,142 @@ pub fn generate_thumbnail(input: &[u8], max_edge: u32) -> Result<Vec<u8>, Compre
     if input.is_empty() {
         return Err(CompressError::EmptyInput);
     }
+    let (orig_ext, _, _) = sniff_format(input, "");
     let icc = extract_icc_profile(input).filter(|p| p.len() <= 16 * 1024);
-    let img = decode_with_exif_orient(input)?;
+    let img = decode_input_with_exif_orient(input, orig_ext)?;
     let thumb = maybe_resize(&img, Some(max_edge), Some(max_edge))?.unwrap_or(img);
     encode_webp(&thumb, 76, false, icc.as_deref())
+}
+
+fn decode_input_with_exif_orient(input: &[u8], orig_ext: &str) -> Result<DynamicImage, CompressError> {
+    if orig_ext == "heic" || heic::is_heic_bytes(input) {
+        let png_bytes = heic::decode_heic_to_png_bytes(input)?;
+        return image::load_from_memory(&png_bytes)
+            .map_err(|e| CompressError::Decode(format!("HEIC 转换后的 PNG 解码失败: {e}")));
+    }
+    decode_with_exif_orient(input)
 }
 
 fn decode_with_exif_orient(input: &[u8]) -> Result<DynamicImage, CompressError> {
     let orientation = read_exif_orientation(input);
     let img = image::load_from_memory(input).map_err(|e| CompressError::Decode(e.to_string()))?;
     Ok(apply_exif_orientation(img, orientation))
+}
+
+/// Encodes an image to fit within an optional `target_bytes` budget via bounded binary search on
+/// quality (down to `min_q = 20`, up to 5 iterations) followed by up to 2 progressive 0.75x
+/// downscale passes when dimensions exceed 640px.
+fn encode_with_size_target<E, R>(
+    img: DynamicImage,
+    initial_quality: u8,
+    target_bytes: Option<usize>,
+    mut encode_fn: E,
+    mut resize_fn: R,
+) -> Result<(Vec<u8>, DynamicImage, bool), CompressError>
+where
+    E: FnMut(&DynamicImage, u8) -> Result<Vec<u8>, CompressError>,
+    R: FnMut(&DynamicImage, u32, u32) -> Result<DynamicImage, CompressError>,
+{
+    let mut best_bytes = encode_fn(&img, initial_quality)?;
+    let Some(limit) = target_bytes else {
+        return Ok((best_bytes, img, false));
+    };
+    if best_bytes.len() <= limit {
+        return Ok((best_bytes, img, false));
+    }
+
+    let min_q = 20u8.min(initial_quality);
+    if min_q < initial_quality {
+        let mut lo = min_q;
+        let mut hi = initial_quality - 1;
+        let mut best_fit: Option<Vec<u8>> = None;
+        let mut tested_min_q = false;
+
+        for _ in 0..5 {
+            if lo > hi {
+                break;
+            }
+            let mid = lo + (hi - lo) / 2;
+            if mid == min_q {
+                tested_min_q = true;
+            }
+            let cand = encode_fn(&img, mid)?;
+            if cand.len() <= limit {
+                best_fit = Some(cand);
+                lo = mid.saturating_add(1);
+            } else {
+                if cand.len() < best_bytes.len() {
+                    best_bytes = cand;
+                }
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+
+        if best_fit.is_none() && !tested_min_q {
+            let cand = encode_fn(&img, min_q)?;
+            if cand.len() <= limit {
+                best_fit = Some(cand);
+            } else if cand.len() < best_bytes.len() {
+                best_bytes = cand;
+            }
+        }
+
+        if let Some(fit) = best_fit {
+            return Ok((fit, img, false));
+        }
+    }
+
+    // Even quality = min_q exceeded target: perform up to 2 progressive 0.75x downscale passes
+    // while the longer edge exceeds 640px.
+    let mut cur_img = img;
+    let mut did_downscale = false;
+    for _ in 0..2 {
+        let (cw, ch) = cur_img.dimensions();
+        if cw.max(ch) <= 640 {
+            break;
+        }
+        let nw = ((cw as f64 * 0.75).round() as u32).max(1);
+        let nh = ((ch as f64 * 0.75).round() as u32).max(1);
+        if nw == cw && nh == ch {
+            break;
+        }
+
+        cur_img = resize_fn(&cur_img, nw, nh)?;
+        did_downscale = true;
+
+        let low_cand = encode_fn(&cur_img, min_q)?;
+        if low_cand.len() <= limit {
+            let mut best_fit = low_cand;
+            if min_q < initial_quality {
+                let mut lo = min_q.saturating_add(1);
+                let mut hi = initial_quality;
+                for _ in 0..4 {
+                    if lo > hi {
+                        break;
+                    }
+                    let mid = lo + (hi - lo) / 2;
+                    let cand = encode_fn(&cur_img, mid)?;
+                    if cand.len() <= limit {
+                        best_fit = cand;
+                        lo = mid.saturating_add(1);
+                    } else {
+                        if mid == 0 {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
+                }
+            }
+            return Ok((best_fit, cur_img, true));
+        } else if low_cand.len() < best_bytes.len() {
+            best_bytes = low_cand;
+        }
+    }
+
+    Ok((best_bytes, cur_img, did_downscale))
 }
 
 fn read_exif_orientation(input: &[u8]) -> u32 {
@@ -508,16 +720,11 @@ fn compute_target_dims(
     ))
 }
 
-fn maybe_resize(
+fn resize_exact_rgba8(
     img: &DynamicImage,
-    max_width: Option<u32>,
-    max_height: Option<u32>,
-) -> Result<Option<DynamicImage>, CompressError> {
-    let (w, h) = img.dimensions();
-    let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
-        return Ok(None);
-    };
-
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<DynamicImage, CompressError> {
     let src_rgba = img.to_rgba8();
     let src_img = DynamicImage::ImageRgba8(src_rgba);
     let mut dst_img = DynamicImage::ImageRgba8(RgbaImage::new(dst_w, dst_h));
@@ -528,7 +735,36 @@ fn maybe_resize(
         .resize(&src_img, &mut dst_img, &resize_opts)
         .map_err(|e| CompressError::Resize(e.to_string()))?;
 
-    Ok(Some(dst_img))
+    Ok(dst_img)
+}
+
+fn maybe_resize(
+    img: &DynamicImage,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> Result<Option<DynamicImage>, CompressError> {
+    let (w, h) = img.dimensions();
+    let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
+        return Ok(None);
+    };
+    resize_exact_rgba8(img, dst_w, dst_h).map(Some)
+}
+
+fn resize_exact_preserve_depth(
+    img: &DynamicImage,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<DynamicImage, CompressError> {
+    let src_16 = DynamicImage::ImageRgba16(img.to_rgba16());
+    let mut dst_16 = DynamicImage::ImageRgba16(image::ImageBuffer::new(dst_w, dst_h));
+
+    let mut resizer = Resizer::new();
+    let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    resizer
+        .resize(&src_16, &mut dst_16, &resize_opts)
+        .map_err(|e| CompressError::Resize(e.to_string()))?;
+
+    Ok(dst_16)
 }
 
 /// Resizes while preserving full 16-bit channel precision for HDR images.
@@ -541,16 +777,7 @@ fn maybe_resize_preserve_depth(
     let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
         return Ok(None);
     };
-    let src_16 = DynamicImage::ImageRgba16(img.to_rgba16());
-    let mut dst_16 = DynamicImage::ImageRgba16(image::ImageBuffer::new(dst_w, dst_h));
-
-    let mut resizer = Resizer::new();
-    let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    resizer
-        .resize(&src_16, &mut dst_16, &resize_opts)
-        .map_err(|e| CompressError::Resize(e.to_string()))?;
-
-    Ok(Some(dst_16))
+    resize_exact_preserve_depth(img, dst_w, dst_h).map(Some)
 }
 
 fn encode_webp(
@@ -1028,5 +1255,294 @@ mod tests {
         assert_ne!(chunks[0].1[0] & icc::VP8X_FLAG_ICC, 0);
         assert_eq!(&chunks[1].0, b"ICCP");
         assert_eq!(chunks[1].1, expected_icc);
+    }
+
+    fn noisy_png(w: u32, h: u32) -> Vec<u8> {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let img = ImageBuffer::from_fn(w, h, |x, y| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((x as u64) ^ ((y as u64) << 16) ^ 1);
+            let r = ((seed >> 16) & 0xFF) as u8;
+            let g = ((seed >> 24) & 0xFF) as u8;
+            let b = ((seed >> 32) & 0xFF) as u8;
+            Rgba([r, g, b, 255])
+        });
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn hdr_avif_chroma_yuv420_and_yuv444_with_odd_dimensions() {
+        let odd_hdr = build_sample_hdr_png(127, 95);
+
+        let opts_420 = CompressOptions {
+            target_format: TargetFormat::Avif,
+            quality: 80,
+            avif_speed: 8,
+            hdr_mode: HdrMode::Preserve,
+            hdr_chroma: HdrChroma::Yuv420,
+            ..Default::default()
+        };
+        let out_420 = compress_image(&odd_hdr, "png", &opts_420).expect("HDR Yuv420 odd dims");
+        assert_eq!((out_420.width, out_420.height), (127, 95));
+        assert_eq!(out_420.extension, "avif");
+        assert!(out_420.hdr_preserved);
+        let hdr_420 = detect_hdr_info(&out_420.bytes);
+        assert!(hdr_420.is_hdr);
+        assert_eq!(hdr_420.cicp.unwrap().transfer, 16);
+
+        let opts_444 = CompressOptions {
+            hdr_chroma: HdrChroma::Yuv444,
+            ..opts_420
+        };
+        let out_444 = compress_image(&odd_hdr, "png", &opts_444).expect("HDR Yuv444 odd dims");
+        assert_eq!((out_444.width, out_444.height), (127, 95));
+        assert_eq!(out_444.extension, "avif");
+        assert!(out_444.hdr_preserved);
+        let hdr_444 = detect_hdr_info(&out_444.bytes);
+        assert!(hdr_444.is_hdr);
+        assert_eq!(hdr_444.cicp.unwrap().transfer, 16);
+
+        // Verify 4:2:0 is smaller than 4:4:4 on a larger colorful HDR scene
+        let large_hdr = build_sample_hdr_png(255, 171);
+        let out_large_420 = compress_image(
+            &large_hdr,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Avif,
+                quality: 82,
+                avif_speed: 8,
+                hdr_mode: HdrMode::Preserve,
+                hdr_chroma: HdrChroma::Yuv420,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out_large_444 = compress_image(
+            &large_hdr,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Avif,
+                quality: 82,
+                avif_speed: 8,
+                hdr_mode: HdrMode::Preserve,
+                hdr_chroma: HdrChroma::Yuv444,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out_large_420.compressed_size < out_large_444.compressed_size,
+            "Expected Yuv420 ({}) to be smaller than Yuv444 ({})",
+            out_large_420.compressed_size,
+            out_large_444.compressed_size
+        );
+    }
+
+    #[test]
+    fn max_file_size_kb_binary_search_and_downscale() {
+        // 1) Binary search on quality without downscaling (dimensions <= 640)
+        let noisy = noisy_png(400, 300);
+        let base_webp = compress_image(
+            &noisy,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Webp,
+                quality: 92,
+                skip_if_larger: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Pick a budget strictly smaller than q=92 WebP output so binary search must lower quality
+        let target_kb = ((base_webp.compressed_size / 2).max(12 * 1024) / 1024) as u32;
+        assert!(base_webp.compressed_size > (target_kb as usize) * 1024);
+
+        let bounded = compress_image(
+            &noisy,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Webp,
+                quality: 92,
+                max_file_size_kb: Some(target_kb),
+                skip_if_larger: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            bounded.compressed_size <= (target_kb as usize) * 1024,
+            "Expected {} <= {} bytes",
+            bounded.compressed_size,
+            (target_kb as usize) * 1024
+        );
+        assert_eq!((bounded.width, bounded.height), (400, 300));
+        assert!(!bounded.was_skipped);
+
+        // 2) Large photo (> 640px) with tight KB budget triggers progressive 0.75x downscale
+        let large_noisy = noisy_png(960, 720);
+        let tight_jpg = compress_image(
+            &large_noisy,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Jpeg,
+                quality: 90,
+                max_file_size_kb: Some(90),
+                skip_if_larger: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            tight_jpg.compressed_size <= 90 * 1024,
+            "Expected downscaled JPEG {} <= {} bytes",
+            tight_jpg.compressed_size,
+            90 * 1024
+        );
+        assert!(
+            tight_jpg.width < 960 && tight_jpg.height < 720,
+            "Expected progressive downscale on large noisy image, got {}x{}",
+            tight_jpg.width,
+            tight_jpg.height
+        );
+    }
+
+    #[test]
+    fn watermark_modifies_pixels_during_compression() {
+        let png = sample_png(240, 160);
+        let plain = compress_image(
+            &png,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Png,
+                skip_if_larger: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let watermarked = compress_image(
+            &png,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Original,
+                skip_if_larger: true, // must NOT discard watermark
+                watermark: WatermarkOptions {
+                    enabled: true,
+                    text: "Rpic © 2026".to_owned(),
+                    position: WatermarkPosition::BottomRight,
+                    opacity: 0.75,
+                    font_size: 24,
+                    color: "#FFFFFF".to_owned(),
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(!watermarked.was_skipped);
+        let img_a = image::load_from_memory(&plain.bytes).unwrap().to_rgba8();
+        let img_b = image::load_from_memory(&watermarked.bytes).unwrap().to_rgba8();
+        let diff_pixels = img_a
+            .pixels()
+            .zip(img_b.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_pixels > 25,
+            "Expected watermark to alter pixels, only {} pixels differed",
+            diff_pixels
+        );
+    }
+
+    #[test]
+    fn sniffs_heic_and_rejects_corrupt_heic_with_clear_chinese_error() {
+        let mut fake_heic = Vec::new();
+        fake_heic.extend_from_slice(&24u32.to_be_bytes());
+        fake_heic.extend_from_slice(b"ftyp");
+        fake_heic.extend_from_slice(b"heic");
+        fake_heic.extend_from_slice(&0u32.to_be_bytes());
+        fake_heic.extend_from_slice(b"mif1");
+        fake_heic.extend_from_slice(b"heic");
+
+        assert_eq!(sniff_format(&fake_heic, ""), ("heic", "HEIC", "image/heic"));
+        assert_eq!(sniff_format(b"unknown", ".heif"), ("heic", "HEIC", "image/heic"));
+
+        let mut avif_with_mif1 = Vec::new();
+        avif_with_mif1.extend_from_slice(&24u32.to_be_bytes());
+        avif_with_mif1.extend_from_slice(b"ftyp");
+        avif_with_mif1.extend_from_slice(b"avif");
+        avif_with_mif1.extend_from_slice(&0u32.to_be_bytes());
+        avif_with_mif1.extend_from_slice(b"mif1");
+        avif_with_mif1.extend_from_slice(b"miaf");
+        assert_eq!(
+            sniff_format(&avif_with_mif1, ""),
+            ("avif", "AVIF", "image/avif")
+        );
+
+        let err = compress_image(&fake_heic, "heic", &CompressOptions::default())
+            .expect_err("corrupt HEIC should fail decode");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HEIC") || msg.contains("HEIF"),
+            "Expected clear HEIC/HEIF decode message, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn legacy_json_deserializes_compress_options_with_defaults() {
+        let legacy_json = r#"{
+            "enabled": true,
+            "targetFormat": "webp",
+            "quality": 85,
+            "losslessWebp": false,
+            "avifSpeed": 6,
+            "maxWidth": 1920,
+            "maxHeight": null,
+            "stripExif": true,
+            "skipIfLarger": true,
+            "passthroughAnimatedGif": true,
+            "passthroughSvg": true
+        }"#;
+
+        let parsed: CompressOptions =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(parsed.quality, 85);
+        assert_eq!(parsed.max_width, Some(1920));
+        assert_eq!(parsed.hdr_mode, HdrMode::Preserve);
+        assert_eq!(parsed.hdr_chroma, HdrChroma::Yuv420);
+        assert_eq!(parsed.max_file_size_kb, None);
+        assert!(!parsed.watermark.enabled);
+        assert_eq!(parsed.watermark.text, "");
+        assert_eq!(parsed.watermark.position, WatermarkPosition::BottomRight);
+        assert!((parsed.watermark.opacity - 0.45).abs() < 1e-5);
+        assert_eq!(parsed.watermark.font_size, 24);
+        assert_eq!(parsed.watermark.color, "#FFFFFF");
+
+        // Also test round-trip with new fields populated
+        let full_json = r##"{
+            "hdrChroma": "yuv444",
+            "maxFileSizeKb": 250,
+            "watermark": {
+                "enabled": true,
+                "text": "My Brand",
+                "position": "tile",
+                "opacity": 0.35,
+                "fontSize": 32,
+                "color": "#FFD700"
+            }
+        }"##;
+        let parsed_full: CompressOptions = serde_json::from_str(full_json).unwrap();
+        assert_eq!(parsed_full.hdr_chroma, HdrChroma::Yuv444);
+        assert_eq!(parsed_full.max_file_size_kb, Some(250));
+        assert!(parsed_full.watermark.enabled);
+        assert_eq!(parsed_full.watermark.text, "My Brand");
+        assert_eq!(parsed_full.watermark.position, WatermarkPosition::Tile);
+        assert_eq!(parsed_full.watermark.font_size, 32);
+        assert_eq!(parsed_full.watermark.color, "#FFD700");
     }
 }

@@ -2,7 +2,35 @@ import { RpicEngine } from "rpic-native";
 
 export type TargetFormat = "original" | "webp" | "avif" | "jpeg" | "png";
 export type HdrMode = "preserve" | "passthrough" | "sdr";
+export type HdrChroma = "yuv420" | "yuv444";
 export type LinkFormat = "markdown" | "url" | "html" | "ubb" | "custom";
+export type WatermarkPosition =
+  | "bottomRight"
+  | "bottomLeft"
+  | "topRight"
+  | "topLeft"
+  | "center"
+  | "tile";
+
+export const DEFAULT_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+export interface WatermarkOptions {
+  enabled: boolean;
+  text: string;
+  position: WatermarkPosition;
+  opacity: number;
+  fontSize: number;
+  color: string;
+}
+
+export const DEFAULT_WATERMARK_OPTIONS: WatermarkOptions = {
+  enabled: false,
+  text: "",
+  position: "bottomRight",
+  opacity: 0.45,
+  fontSize: 24,
+  color: "#FFFFFF",
+};
 
 export interface TyporaServerStatus {
   running: boolean;
@@ -30,6 +58,7 @@ export interface S3Profile {
   customDomain: string;
   pathTemplate: string;
   urlSuffix: string;
+  cacheControl?: string;
   isDefault: boolean;
 }
 
@@ -45,6 +74,7 @@ export interface S3ProfileInput {
   customDomain: string;
   pathTemplate: string;
   urlSuffix: string;
+  cacheControl?: string;
   isDefault: boolean;
 }
 
@@ -61,6 +91,9 @@ export interface CompressOptions {
   passthroughAnimatedGif: boolean;
   passthroughSvg: boolean;
   hdrMode: HdrMode;
+  hdrChroma?: HdrChroma;
+  maxFileSizeKb?: number | null;
+  watermark?: WatermarkOptions;
 }
 
 export interface AppSettings {
@@ -75,6 +108,9 @@ export interface AppSettings {
   globalShortcut: string;
   enableNotifications: boolean;
   deduplicateBySha256: boolean;
+  launchAtLogin?: boolean;
+  startMinimizedToTray?: boolean;
+  showMiniDropWindow?: boolean;
 }
 
 export interface GalleryItem {
@@ -114,6 +150,46 @@ export interface UploadOutcome {
   hdrPreserved: boolean;
   hdrLabel: string | null;
   elapsedMs: number;
+}
+
+export interface PreparedUploadInfo {
+  preparedId: string;
+  originalName: string;
+  originalSize: number;
+  compressedSize: number;
+  originalFormat: string;
+  outputFormat: string;
+  savedPercent: number;
+  width: number;
+  height: number;
+  isHdrInput: boolean;
+  hdrPreserved: boolean;
+  hdrLabel: string | null;
+  wasDeduplicated: boolean;
+  deduplicatedOutcome: UploadOutcome | null;
+}
+
+export interface CloudObject {
+  key: string;
+  name: string;
+  size: number;
+  lastModified: string | null;
+  publicUrl: string;
+  isDir: boolean;
+  contentType: string | null;
+}
+
+export interface BackupReport {
+  profilesImported: number;
+  uploadsImported: number;
+  settingsRestored: boolean;
+}
+
+export interface SyncReport {
+  pushedCount: number;
+  pulledCount: number;
+  totalCount: number;
+  remoteKey: string;
 }
 
 export interface CompressionPreview {
@@ -212,6 +288,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     passthroughAnimatedGif: true,
     passthroughSvg: true,
     hdrMode: "preserve",
+    hdrChroma: "yuv420",
+    maxFileSizeKb: null,
+    watermark: { ...DEFAULT_WATERMARK_OPTIONS },
   },
   defaultLinkFormat: "markdown",
   customLinkTemplate: "![{alt}]({url})",
@@ -223,7 +302,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
   globalShortcut: "ctrl+alt+u",
   enableNotifications: true,
   deduplicateBySha256: false,
+  launchAtLogin: false,
+  startMinimizedToTray: false,
+  showMiniDropWindow: false,
 };
+
+export const DEFAULT_APP_SETTINGS: AppSettings = DEFAULT_SETTINGS;
+
+function normalizeProfileInput(profile: S3ProfileInput): S3ProfileInput {
+  return {
+    ...profile,
+    cacheControl: profile.cacheControl ?? DEFAULT_CACHE_CONTROL,
+  };
+}
 
 export const RpicApi = {
   engineInfo(): EngineInfo {
@@ -240,7 +331,7 @@ export const RpicApi = {
   },
 
   async saveProfile(profile: S3ProfileInput): Promise<S3Profile> {
-    const raw = await RpicEngine.saveProfile(JSON.stringify(profile));
+    const raw = await RpicEngine.saveProfile(JSON.stringify(normalizeProfileInput(profile)));
     return JSON.parse(raw) as S3Profile;
   },
 
@@ -253,7 +344,7 @@ export const RpicApi = {
   },
 
   async testProfile(profile: S3ProfileInput): Promise<string> {
-    return await RpicEngine.testProfile(JSON.stringify(profile));
+    return await RpicEngine.testProfile(JSON.stringify(normalizeProfileInput(profile)));
   },
 
   async importPiclistConfig(pathOrJson: string): Promise<S3Profile[]> {
@@ -303,6 +394,52 @@ export const RpicApi = {
     return JSON.parse(raw) as UploadOutcome;
   },
 
+  async prepareUploadFile(
+    taskId: string,
+    pathOrUri: string,
+    profileId: string,
+    linkFormat: LinkFormat
+  ): Promise<PreparedUploadInfo> {
+    const raw = await RpicEngine.prepareUploadFile(taskId, pathOrUri, profileId, linkFormat);
+    return JSON.parse(raw) as PreparedUploadInfo;
+  },
+
+  async prepareUploadBytes(
+    taskId: string,
+    bytes: Uint8Array,
+    originalName: string,
+    profileId: string,
+    linkFormat: LinkFormat
+  ): Promise<PreparedUploadInfo> {
+    const raw = await RpicEngine.prepareUploadBytes(
+      taskId,
+      bytes,
+      originalName,
+      profileId,
+      linkFormat
+    );
+    return JSON.parse(raw) as PreparedUploadInfo;
+  },
+
+  async prepareUploadUrl(
+    taskId: string,
+    url: string,
+    profileId: string,
+    linkFormat: LinkFormat
+  ): Promise<PreparedUploadInfo> {
+    const raw = await RpicEngine.prepareUploadUrl(taskId, url, profileId, linkFormat);
+    return JSON.parse(raw) as PreparedUploadInfo;
+  },
+
+  async commitPreparedUpload(taskId: string, preparedId: string): Promise<UploadOutcome> {
+    const raw = await RpicEngine.commitPreparedUpload(taskId, preparedId);
+    return JSON.parse(raw) as UploadOutcome;
+  },
+
+  cancelUpload(taskId: string): boolean {
+    return RpicEngine.cancelUpload(taskId);
+  },
+
   async previewCompressionFile(pathOrUri: string): Promise<CompressionPreview> {
     const raw = await RpicEngine.previewCompressionFile(pathOrUri);
     return JSON.parse(raw) as CompressionPreview;
@@ -320,6 +457,43 @@ export const RpicApi = {
   async deleteGalleryItem(id: string, deleteRemote: boolean): Promise<GalleryItem> {
     const raw = await RpicEngine.deleteGalleryItem(id, deleteRemote);
     return JSON.parse(raw) as GalleryItem;
+  },
+
+  async listCloudObjects(
+    profileId: string,
+    prefix = "",
+    limit = 200
+  ): Promise<CloudObject[]> {
+    const raw = await RpicEngine.listCloudObjects(profileId, prefix, limit);
+    return JSON.parse(raw) as CloudObject[];
+  },
+
+  async deleteCloudObject(profileId: string, key: string): Promise<void> {
+    await RpicEngine.deleteCloudObject(profileId, key);
+  },
+
+  async syncCloudObjectToGallery(
+    profileId: string,
+    key: string,
+    size: number
+  ): Promise<GalleryItem> {
+    const raw = await RpicEngine.syncCloudObjectToGallery(profileId, key, size);
+    return JSON.parse(raw) as GalleryItem;
+  },
+
+  async exportBackup(filePath: string, includeSecrets = false): Promise<BackupReport> {
+    const raw = await RpicEngine.exportBackup(filePath, includeSecrets);
+    return JSON.parse(raw) as BackupReport;
+  },
+
+  async importBackup(filePath: string): Promise<BackupReport> {
+    const raw = await RpicEngine.importBackup(filePath);
+    return JSON.parse(raw) as BackupReport;
+  },
+
+  async syncGalleryWithS3(profileId = ""): Promise<SyncReport> {
+    const raw = await RpicEngine.syncGalleryWithS3(profileId);
+    return JSON.parse(raw) as SyncReport;
   },
 
   formatLink(format: LinkFormat, url: string, alt: string, customTemplate = ""): string {

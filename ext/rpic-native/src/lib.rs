@@ -4,21 +4,42 @@
 //! OpenDAL S3 storage, SQLite gallery & thumbnail cache, and OS Keychain)
 //! to NSH TSX via typed async `#[module]` commands.
 
+use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_core::prelude::*;
 use rpic_core::server::{start_typora_server, TyporaServerHandle};
-use rpic_core::{decode_file_uri_or_path, format_link, render_path_template, RpicCore};
+use rpic_core::{
+    decode_file_uri_or_path, format_link, render_path_template, PreparedUpload, PreparedUploadInfo,
+    RpicCore,
+};
 use rpic_gallery::{AppSettings, GalleryQuery};
 use rpic_storage::S3Profile;
 use serde::Serialize;
+use tokio::task::AbortHandle;
 
 static TYPORA_SERVER: OnceLock<Mutex<Option<TyporaServerHandle>>> = OnceLock::new();
+static PREPARED_UPLOADS: OnceLock<Arc<Mutex<HashMap<String, PreparedUpload>>>> = OnceLock::new();
+static INFLIGHT_TASKS: OnceLock<Arc<Mutex<HashMap<String, AbortHandle>>>> = OnceLock::new();
+static TASK_TO_PREPARED: OnceLock<Arc<Mutex<HashMap<String, String>>>> = OnceLock::new();
 
 fn typora_server_slot() -> &'static Mutex<Option<TyporaServerHandle>> {
     TYPORA_SERVER.get_or_init(|| Mutex::new(None))
+}
+
+fn prepared_uploads_slot() -> &'static Arc<Mutex<HashMap<String, PreparedUpload>>> {
+    PREPARED_UPLOADS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+fn inflight_tasks_slot() -> &'static Arc<Mutex<HashMap<String, AbortHandle>>> {
+    INFLIGHT_TASKS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+fn task_to_prepared_slot() -> &'static Arc<Mutex<HashMap<String, String>>> {
+    TASK_TO_PREPARED.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +100,7 @@ struct ProfileSummary {
     custom_domain: String,
     path_template: String,
     url_suffix: String,
+    cache_control: String,
     is_default: bool,
 }
 
@@ -96,7 +118,61 @@ impl From<S3Profile> for ProfileSummary {
             custom_domain: p.custom_domain,
             path_template: p.path_template,
             url_suffix: p.url_suffix,
+            cache_control: p.cache_control,
             is_default: p.is_default,
+        }
+    }
+}
+
+async fn run_cancellable_prepare<F>(task_id: String, fut: F) -> Result<String, String>
+where
+    F: Future<Output = Result<(PreparedUploadInfo, Option<PreparedUpload>), String>>
+        + Send
+        + 'static,
+{
+    let track_key = task_id.trim().to_owned();
+    let handle = tokio::spawn(fut);
+    if !track_key.is_empty() {
+        let abort_handle = handle.abort_handle();
+        if let Ok(mut map) = inflight_tasks_slot().lock() {
+            if let Some(prev) = map.insert(track_key.clone(), abort_handle) {
+                prev.abort();
+            }
+        }
+    }
+
+    let join_res = handle.await;
+
+    let was_removed_by_cancel = if !track_key.is_empty() {
+        inflight_tasks_slot()
+            .lock()
+            .ok()
+            .map(|mut map| map.remove(&track_key).is_none())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    match join_res {
+        Err(e) if e.is_cancelled() => Err("上传已取消".to_owned()),
+        Err(e) => Err(format!("上传准备任务异常: {e}")),
+        Ok(Err(err)) => Err(err),
+        Ok(Ok((info, maybe_prepared))) => {
+            if was_removed_by_cancel {
+                return Err("上传已取消".to_owned());
+            }
+            if let Some(prepared) = maybe_prepared {
+                let prepared_id = prepared.prepared_id.clone();
+                if let Ok(mut map) = prepared_uploads_slot().lock() {
+                    map.insert(prepared_id.clone(), prepared);
+                }
+                if !track_key.is_empty() {
+                    if let Ok(mut map) = task_to_prepared_slot().lock() {
+                        map.insert(track_key, prepared_id);
+                    }
+                }
+            }
+            serde_json::to_string(&info).map_err(|e| e.to_string())
         }
     }
 }
@@ -311,6 +387,175 @@ impl RpicEngine {
         serde_json::to_string(&outcome).map_err(|e| e.to_string())
     }
 
+    // ---- Two-Phase Cancelable Upload ----
+
+    /// Phase 1 (file): reads & compresses a local file (cancelable via `cancel_upload(task_id)`).
+    pub async fn prepare_upload_file(
+        task_id: String,
+        path_or_uri: String,
+        profile_id: String,
+        link_format: String,
+    ) -> Result<String, String> {
+        run_cancellable_prepare(task_id, async move {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let pid = if profile_id.trim().is_empty() {
+                None
+            } else {
+                Some(profile_id.as_str())
+            };
+            let fmt = if link_format.trim().is_empty() {
+                None
+            } else {
+                Some(link_format.as_str())
+            };
+            core.prepare_upload_file(&path_or_uri, pid, fmt)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Phase 1 (bytes): compresses raw bytes (cancelable via `cancel_upload(task_id)`).
+    pub async fn prepare_upload_bytes(
+        task_id: String,
+        bytes: Vec<u8>,
+        original_name: String,
+        profile_id: String,
+        link_format: String,
+    ) -> Result<String, String> {
+        run_cancellable_prepare(task_id, async move {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let pid = if profile_id.trim().is_empty() {
+                None
+            } else {
+                Some(profile_id.as_str())
+            };
+            let fmt = if link_format.trim().is_empty() {
+                None
+            } else {
+                Some(link_format.as_str())
+            };
+            core.prepare_upload_bytes(bytes, &original_name, pid, fmt)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Phase 1 (URL): downloads a remote image & compresses it (cancelable via `cancel_upload(task_id)`).
+    pub async fn prepare_upload_url(
+        task_id: String,
+        url: String,
+        profile_id: String,
+        link_format: String,
+    ) -> Result<String, String> {
+        run_cancellable_prepare(task_id, async move {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let pid = if profile_id.trim().is_empty() {
+                None
+            } else {
+                Some(profile_id.as_str())
+            };
+            let fmt = if link_format.trim().is_empty() {
+                None
+            } else {
+                Some(link_format.as_str())
+            };
+            core.prepare_upload_url(&url, pid, fmt)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Phase 2: commits a previously prepared upload to S3 and Gallery (cancelable via `cancel_upload(task_id)`).
+    pub async fn commit_prepared_upload(
+        task_id: String,
+        prepared_id: String,
+    ) -> Result<String, String> {
+        let prepared = {
+            let mut map = prepared_uploads_slot()
+                .lock()
+                .map_err(|_| "上传队列状态锁异常".to_owned())?;
+            map.remove(&prepared_id)
+                .ok_or_else(|| "上传任务已取消或不存在".to_owned())?
+        };
+        if let Ok(mut map) = task_to_prepared_slot().lock() {
+            map.retain(|k, v| k != task_id.trim() && v != &prepared_id);
+        }
+
+        let track_key = if task_id.trim().is_empty() {
+            prepared_id.clone()
+        } else {
+            task_id.trim().to_owned()
+        };
+
+        let handle = tokio::spawn(async move {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            core.commit_prepared_upload(prepared)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        if !track_key.is_empty() {
+            let abort_handle = handle.abort_handle();
+            if let Ok(mut map) = inflight_tasks_slot().lock() {
+                if let Some(prev) = map.insert(track_key.clone(), abort_handle) {
+                    prev.abort();
+                }
+            }
+        }
+
+        let join_res = handle.await;
+
+        if !track_key.is_empty() {
+            if let Ok(mut map) = inflight_tasks_slot().lock() {
+                map.remove(&track_key);
+            }
+        }
+
+        match join_res {
+            Err(e) if e.is_cancelled() => Err("上传已取消".to_owned()),
+            Err(e) => Err(format!("上传提交任务异常: {e}")),
+            Ok(Err(err)) => Err(err),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Cancels an in-flight upload/prepare task and discards any prepared buffer for `task_id` / `prepared_id`.
+    pub fn cancel_upload(task_id: String) -> bool {
+        let key = task_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        let mut cancelled = false;
+
+        if let Ok(mut map) = inflight_tasks_slot().lock() {
+            if let Some(handle) = map.remove(key) {
+                handle.abort();
+                cancelled = true;
+            }
+        }
+
+        let linked_prepared_id = task_to_prepared_slot()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(key));
+
+        if let Ok(mut map) = prepared_uploads_slot().lock() {
+            if map.remove(key).is_some() {
+                cancelled = true;
+            }
+            if let Some(pid) = linked_prepared_id {
+                if map.remove(&pid).is_some() {
+                    cancelled = true;
+                }
+            }
+        }
+
+        cancelled
+    }
+
     /// Runs local compression only (dry run) on a file to preview savings without uploading.
     pub async fn preview_compression_file(path_or_uri: String) -> Result<String, String> {
         blocking(move || {
@@ -367,6 +612,103 @@ impl RpicEngine {
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&deleted).map_err(|e| e.to_string())
+    }
+
+    // ---- Cloud Object Browser ----
+
+    /// Lists folders and objects directly under `prefix` in the specified (or default) S3 bucket.
+    pub async fn list_cloud_objects(
+        profile_id: String,
+        prefix: String,
+        limit: u32,
+    ) -> Result<String, String> {
+        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        let objects = core
+            .list_cloud_objects(pid, &prefix, limit as usize)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&objects).map_err(|e| e.to_string())
+    }
+
+    /// Deletes an object directly from the remote S3 bucket.
+    pub async fn delete_cloud_object(profile_id: String, key: String) -> Result<(), String> {
+        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        core.delete_cloud_object(pid, &key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Imports an existing cloud S3 object into the local Gallery database.
+    pub async fn sync_cloud_object_to_gallery(
+        profile_id: String,
+        key: String,
+        size: u64,
+    ) -> Result<String, String> {
+        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        let item = core
+            .sync_cloud_object_to_gallery(pid, &key, size)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&item).map_err(|e| e.to_string())
+    }
+
+    // ---- Backup / Restore & S3 Gallery Cloud Sync ----
+
+    /// Exports settings, S3 profiles, and gallery history to a local JSON backup file.
+    pub async fn export_backup(
+        file_path: String,
+        include_secrets: bool,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let report = core
+                .export_backup(&file_path, include_secrets)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+    }
+
+    /// Restores settings, S3 profiles, and gallery history from a JSON backup file.
+    pub async fn import_backup(file_path: String) -> Result<String, String> {
+        blocking(move || {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let report = core.import_backup(&file_path).map_err(|e| e.to_string())?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+    }
+
+    /// Two-way syncs the local Gallery with `.rpic-sync/gallery-index.json` in S3.
+    pub async fn sync_gallery_with_s3(profile_id: String) -> Result<String, String> {
+        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        let report = core
+            .sync_gallery_with_s3(pid)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&report).map_err(|e| e.to_string())
     }
 
     // ---- Typora / PicGo Local HTTP Server ----
@@ -438,6 +780,7 @@ impl RpicEngine {
             &sample_name,
             &ext,
             "d41d8cd98f00b204e9800998ecf8427e",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "a1b2c3d4",
         )
     }
@@ -459,12 +802,34 @@ mod tests {
     }
 
     #[test]
-    fn previews_path_template() {
+    fn previews_path_template_with_md5_and_sha256_tokens() {
         let key = RpicEngine::preview_path_template(
             "{year}/{month}/{day}/{md5}.{ext}".into(),
             "screenshot".into(),
             "avif".into(),
         );
         assert!(key.ends_with("/d41d8cd98f00b204e9800998ecf8427e.avif"));
+
+        let sha_full = RpicEngine::preview_path_template(
+            "{year}/{sha256}.{ext}".into(),
+            "screenshot".into(),
+            "webp".into(),
+        );
+        assert!(sha_full.ends_with("/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.webp"));
+
+        let sha_short = RpicEngine::preview_path_template(
+            "{sha256_32}/{sha256_16}.{ext}".into(),
+            "screenshot".into(),
+            "png".into(),
+        );
+        assert_eq!(
+            sha_short,
+            "e3b0c44298fc1c149afbf4c8996fb924/e3b0c44298fc1c14.png"
+        );
+    }
+
+    #[test]
+    fn cancel_upload_returns_false_for_unknown_task() {
+        assert!(!RpicEngine::cancel_upload("nonexistent-task".into()));
     }
 }

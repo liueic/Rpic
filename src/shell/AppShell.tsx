@@ -16,10 +16,11 @@ import { titleBar } from "nsh/desktop";
 import { getFluentPalette } from "../theme/platformTheme";
 import { FluentIcon, type FluentIconName } from "../ui/FluentIcon";
 
-export type NavTab = "upload" | "gallery" | "storage" | "settings";
+export type NavPage = "upload" | "gallery" | "cloud" | "storage" | "settings";
+export type NavTab = NavPage;
 
 interface NavItem {
-  id: NavTab;
+  id: NavPage;
   label: string;
   icon: FluentIconName;
 }
@@ -27,6 +28,7 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: "upload", label: "上传", icon: "upload" },
   { id: "gallery", label: "相册", icon: "gallery" },
+  { id: "cloud", label: "云端桶", icon: "folder" },
   { id: "storage", label: "S3 图床", icon: "cloud" },
   { id: "settings", label: "压缩与设置", icon: "settings" },
 ];
@@ -36,10 +38,17 @@ const NAV_ROW_GAP = 4;
 const PILL_HEIGHT = 16;
 const FLUENT_EASE = "cubic-bezier(0.1, 0.9, 0.2, 1.0)" as const;
 
+function calcPillY(tab: NavPage): number {
+  const idx = Math.max(0, NAV_ITEMS.findIndex((i) => i.id === tab));
+  return idx * (NAV_ROW_HEIGHT + NAV_ROW_GAP) + (NAV_ROW_HEIGHT - PILL_HEIGHT) / 2;
+}
+
 export interface AppShellProps {
-  activeTab: () => NavTab;
-  onSelectTab: (tab: NavTab) => void;
+  activeTab: () => NavPage;
+  onSelectTab: (tab: NavPage) => void;
   itemCount: () => number;
+  miniDropOpen?: () => boolean;
+  onToggleMiniDrop?: () => void;
   children: () => JSX.Element;
 }
 
@@ -56,12 +65,10 @@ export function AppShell(props: AppShellProps) {
   const isMac = platform.os === "macos";
 
   // Signature WinUI 3 connected spring animation for the 3px vertical accent indicator pill
-  const initialIdx = Math.max(0, NAV_ITEMS.findIndex((i) => i.id === props.activeTab()));
-  const pillY = createAnimatedValue(initialIdx * (NAV_ROW_HEIGHT + NAV_ROW_GAP) + (NAV_ROW_HEIGHT - PILL_HEIGHT) / 2);
+  const pillY = createAnimatedValue(calcPillY(props.activeTab()));
 
   effect(() => {
-    const idx = Math.max(0, NAV_ITEMS.findIndex((i) => i.id === props.activeTab()));
-    const targetY = idx * (NAV_ROW_HEIGHT + NAV_ROW_GAP) + (NAV_ROW_HEIGHT - PILL_HEIGHT) / 2;
+    const targetY = calcPillY(props.activeTab());
     void pillY.spring(targetY, { stiffness: 520, damping: 36, mass: 0.9 });
   });
 
@@ -292,6 +299,64 @@ export function AppShell(props: AppShellProps) {
           </View>
 
           <View style={{ flex: 1 }} />
+
+          <If when={props.onToggleMiniDrop}>
+            {(toggleMiniDrop) => {
+              const isOpen = () => Boolean(props.miniDropOpen?.());
+              return (
+                <Button
+                  selected={isOpen()}
+                  accessibilityLabel={isOpen() ? "关闭悬浮窗" : "悬浮上传窗"}
+                  onPress={toggleMiniDrop()}
+                  style={{
+                    marginHorizontal: collapsed() ? 0 : 4,
+                    marginBottom: 8,
+                    height: 32,
+                    borderRadius: isWindows ? 4 : 7,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: collapsed() ? "center" : "flex-start",
+                    paddingHorizontal: collapsed() ? 0 : 10,
+                    gap: 8,
+                    backgroundColor: isOpen()
+                      ? getFluentPalette().dropActiveBg
+                      : getFluentPalette().controlBg,
+                    borderWidth: 1,
+                    borderColor: isOpen() ? token("primary") : getFluentPalette().controlBorder,
+                    boxShadow: getFluentPalette().controlShadow,
+                    cursor: "pointer",
+                    transitionProperty: "background-color, border-color, transform",
+                    transitionDuration: "120ms",
+                    transitionTimingFunction: FLUENT_EASE,
+                  }}
+                  hoverStyle={{
+                    backgroundColor: isOpen()
+                      ? getFluentPalette().dropActiveBg
+                      : getFluentPalette().controlHoverBg,
+                  }}
+                  activeStyle={{ scale: 0.98 }}
+                >
+                  <FluentIcon
+                    name="open"
+                    size={13}
+                    color={isOpen() ? token("primary") : token("foreground")}
+                  />
+                  <If when={!collapsed()}>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: isOpen() ? "600" : "500",
+                        color: isOpen() ? token("primary") : token("foreground"),
+                        userSelect: "none",
+                      }}
+                    >
+                      {isOpen() ? "关闭悬浮窗" : "悬浮上传窗"}
+                    </Text>
+                  </If>
+                </Button>
+              );
+            }}
+          </If>
 
           <If when={!collapsed()}>
             <View

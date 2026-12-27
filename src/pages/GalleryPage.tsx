@@ -1,8 +1,11 @@
 import {
+  cleanup,
   Clipboard,
+  computed,
   effect,
   Image,
   keymap,
+  List,
   openUrl,
   Overlay,
   Scroll,
@@ -10,6 +13,7 @@ import {
   Text,
   token,
   View,
+  type ListRef,
 } from "nsh";
 import { Button, Switch } from "nsh/base";
 import {
@@ -40,6 +44,9 @@ export interface GalleryPageProps {
 }
 
 const FORMAT_FILTERS = ["all", "WebP", "AVIF", "PNG", "JPEG", "GIF", "SVG"];
+const PAGE_SIZE = 60;
+const GRID_GAP = 12;
+const ESTIMATED_CARD_HEIGHT = 178;
 
 function isHdrItem(item: GalleryItem): boolean {
   return (
@@ -383,7 +390,20 @@ export function GalleryPage(props: GalleryPageProps) {
   const search = signal("");
   const formatFilter = signal("all");
   const items = signal<GalleryItem[]>([]);
+  const offset = signal(0);
+  const hasMore = signal(false);
   const loading = signal(false);
+  const loadingMore = signal(false);
+  const listWidth = signal(0);
+
+  let listRef: ListRef | null = null;
+  let requestGeneration = 0;
+  let disposed = false;
+
+  cleanup(() => {
+    disposed = true;
+    requestGeneration += 1;
+  });
 
   // Single-item inspector & safe delete confirmation
   const selected = signal<GalleryItem | null>(null);
@@ -394,6 +414,7 @@ export function GalleryPage(props: GalleryPageProps) {
   // Multi-select batch mode
   const multiSelectMode = signal(false);
   const selectedIds = signal<string[]>([]);
+  const selectedIdSet = computed(() => new Set(selectedIds()));
   const batchDeleteRemote = signal(props.settings().deleteRemoteByDefault);
   const confirmBatchDelete = signal(false);
   const batchDeleting = signal(false);
@@ -404,41 +425,90 @@ export function GalleryPage(props: GalleryPageProps) {
 
   const feedback = signal<{ kind: "info" | "success" | "error"; message: string } | null>(null);
 
-  async function loadGallery() {
+  function reconcileSelection(list: GalleryItem[]) {
+    const validIds = new Set(list.map((i) => i.id));
+    const cur = selected();
+    if (cur && !validIds.has(cur.id)) {
+      selected.set(null);
+      confirmDeleteSingle.set(false);
+    }
+
+    const curLightbox = lightboxId();
+    if (curLightbox && !validIds.has(curLightbox)) {
+      lightboxId.set(null);
+    }
+
+    const prevSel = selectedIds();
+    const keptSel = prevSel.filter((id) => validIds.has(id));
+    if (keptSel.length !== prevSel.length) {
+      selectedIds.set(keptSel);
+      if (keptSel.length === 0) {
+        confirmBatchDelete.set(false);
+      }
+    }
+  }
+
+  async function loadFirstPage(scrollToTop = false) {
+    if (disposed) return;
+    const gen = ++requestGeneration;
     loading.set(true);
+    loadingMore.set(false);
+    offset.set(0);
     try {
-      const list = await RpicApi.queryGallery({
+      const page = await RpicApi.queryGallery({
         search: search(),
         format: formatFilter(),
-        limit: 300,
+        limit: PAGE_SIZE,
         offset: 0,
       });
-      items.set(list);
-
-      const validIds = new Set(list.map((i) => i.id));
-      const cur = selected();
-      if (cur && !validIds.has(cur.id)) {
-        selected.set(null);
-        confirmDeleteSingle.set(false);
-      }
-
-      const curLightbox = lightboxId();
-      if (curLightbox && !validIds.has(curLightbox)) {
-        lightboxId.set(null);
-      }
-
-      const prevSel = selectedIds();
-      const keptSel = prevSel.filter((id) => validIds.has(id));
-      if (keptSel.length !== prevSel.length) {
-        selectedIds.set(keptSel);
-        if (keptSel.length === 0) {
-          confirmBatchDelete.set(false);
-        }
+      if (disposed || gen !== requestGeneration) return;
+      items.set(page);
+      offset.set(page.length);
+      hasMore.set(page.length === PAGE_SIZE);
+      reconcileSelection(page);
+      if (scrollToTop) {
+        listRef?.scrollToOffset({ offset: 0, animated: false });
       }
     } catch (err) {
+      if (disposed || gen !== requestGeneration) return;
       feedback.set({ kind: "error", message: String(err) });
     } finally {
-      loading.set(false);
+      if (!disposed && gen === requestGeneration) {
+        loading.set(false);
+      }
+    }
+  }
+
+  async function loadNextPage() {
+    if (disposed || loading() || loadingMore() || !hasMore()) return;
+    const gen = requestGeneration;
+    const currentItems = items();
+    const nextOffset = currentItems.length;
+    loadingMore.set(true);
+    try {
+      const page = await RpicApi.queryGallery({
+        search: search(),
+        format: formatFilter(),
+        limit: PAGE_SIZE,
+        offset: nextOffset,
+      });
+      if (disposed || gen !== requestGeneration) return;
+
+      const latest = items();
+      const seen = new Set(latest.map((it) => it.id));
+      const fresh = page.filter((it) => !seen.has(it.id));
+      const merged = fresh.length > 0 ? [...latest, ...fresh] : latest;
+
+      items.set(merged);
+      offset.set(merged.length);
+      hasMore.set(page.length === PAGE_SIZE && fresh.length > 0);
+    } catch (err) {
+      if (disposed || gen !== requestGeneration) return;
+      feedback.set({ kind: "error", message: String(err) });
+    } finally {
+      if (!disposed && gen === requestGeneration) {
+        loadingMore.set(false);
+      }
     }
   }
 
@@ -448,7 +518,9 @@ export function GalleryPage(props: GalleryPageProps) {
     formatFilter();
     props.refreshToken();
     queueMicrotask(() => {
-      void loadGallery();
+      if (!disposed) {
+        void loadFirstPage(true);
+      }
     });
   });
 
@@ -479,7 +551,15 @@ export function GalleryPage(props: GalleryPageProps) {
       if (lightboxId() === item.id) {
         lightboxId.set(null);
       }
-      await loadGallery();
+      const remaining = items().filter((it) => it.id !== item.id);
+      items.set(remaining);
+      offset.set(remaining.length);
+      reconcileSelection(remaining);
+      if (remaining.length === 0 && hasMore()) {
+        await loadFirstPage();
+      } else if (remaining.length < PAGE_SIZE && hasMore()) {
+        await loadNextPage();
+      }
       await props.onCountChanged();
       feedback.set({
         kind: "success",
@@ -509,7 +589,7 @@ export function GalleryPage(props: GalleryPageProps) {
   }
 
   function toggleCardSelection(id: string) {
-    const next = selectedIds().includes(id)
+    const next = selectedIdSet().has(id)
       ? selectedIds().filter((x) => x !== id)
       : [...selectedIds(), id];
     selectedIds.set(next);
@@ -529,7 +609,7 @@ export function GalleryPage(props: GalleryPageProps) {
   }
 
   async function handleBatchCopy() {
-    const idSet = new Set(selectedIds());
+    const idSet = selectedIdSet();
     const picked = items().filter((it) => idSet.has(it.id));
     if (picked.length === 0) return;
 
@@ -552,7 +632,7 @@ export function GalleryPage(props: GalleryPageProps) {
 
     batchDeleting.set(true);
     const shouldDeleteRemote = batchDeleteRemote();
-    let deletedCount = 0;
+    const deletedIds = new Set<string>();
     const failedIds: string[] = [];
     let lastError = "";
 
@@ -560,7 +640,7 @@ export function GalleryPage(props: GalleryPageProps) {
       for (const id of idsToDelete) {
         try {
           await RpicApi.deleteGalleryItem(id, shouldDeleteRemote);
-          deletedCount += 1;
+          deletedIds.add(id);
         } catch (err) {
           failedIds.push(id);
           lastError = String(err);
@@ -569,24 +649,32 @@ export function GalleryPage(props: GalleryPageProps) {
 
       selectedIds.set(failedIds);
       confirmBatchDelete.set(false);
-      if (lightboxId() && !failedIds.includes(lightboxId()!)) {
+      if (lightboxId() && deletedIds.has(lightboxId()!)) {
         lightboxId.set(null);
       }
 
-      await loadGallery();
+      const remaining = items().filter((it) => !deletedIds.has(it.id));
+      items.set(remaining);
+      offset.set(remaining.length);
+      reconcileSelection(remaining);
+      if (remaining.length === 0 && hasMore()) {
+        await loadFirstPage();
+      } else if (remaining.length < PAGE_SIZE && hasMore()) {
+        await loadNextPage();
+      }
       await props.onCountChanged();
 
       if (failedIds.length === 0) {
         feedback.set({
           kind: "success",
           message: shouldDeleteRemote
-            ? `已批量删除 ${deletedCount} 张图片及 S3 云端对象`
-            : `已从本地相册批量移除 ${deletedCount} 张图片`,
+            ? `已批量删除 ${deletedIds.size} 张图片及 S3 云端对象`
+            : `已从本地相册批量移除 ${deletedIds.size} 张图片`,
         });
       } else {
         feedback.set({
           kind: "error",
-          message: `已删除 ${deletedCount} 张，${failedIds.length} 张失败：${lastError}`,
+          message: `已删除 ${deletedIds.size} 张，${failedIds.length} 张失败：${lastError}`,
         });
       }
     } finally {
@@ -627,9 +715,20 @@ export function GalleryPage(props: GalleryPageProps) {
       deleteRemote.set(props.settings().deleteRemoteByDefault);
       selected.set(nextItem);
     }
+    if (delta > 0 && nextIdx >= list.length - 5 && hasMore()) {
+      void loadNextPage();
+    }
   }
 
   const inspectorItem = (): GalleryItem | null => (multiSelectMode() ? null : selected());
+
+  const numColumns = computed(() => {
+    const w = listWidth();
+    if (w <= 0) {
+      return inspectorItem() ? 2 : 4;
+    }
+    return Math.max(1, Math.min(8, Math.floor((w + GRID_GAP) / 172)));
+  });
 
   const totalSavedBytes = () =>
     items().reduce((acc, it) => acc + Math.max(0, it.originalSize - it.uploadedSize), 0);
@@ -644,7 +743,9 @@ export function GalleryPage(props: GalleryPageProps) {
               相册（Gallery）
             </Text>
             <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              {`共 ${items().length} 张已上传图片 · 累计压缩节省 ${formatBytes(totalSavedBytes())}`}
+              {hasMore()
+                ? `已加载 ${items().length}+ 张图片 · 累计压缩节省 ${formatBytes(totalSavedBytes())}`
+                : `共 ${items().length} 张已上传图片 · 累计压缩节省 ${formatBytes(totalSavedBytes())}`}
             </Text>
           </View>
 
@@ -652,14 +753,15 @@ export function GalleryPage(props: GalleryPageProps) {
             <FluentButton
               variant={multiSelectMode() ? "accent" : "standard"}
               icon={multiSelectMode() ? "close" : "check"}
-              label={multiSelectMode() ? "退出多选" : "多选"}
+              label={multiSelectMode() ? "退出多选" : "批量选择"}
+              accessibilityLabel={multiSelectMode() ? "退出批量选择" : "批量选择"}
               onPress={toggleMultiSelectMode}
             />
             <FluentButton
               variant="standard"
               icon="refresh"
               label={loading() ? "刷新中…" : "刷新"}
-              onPress={() => void loadGallery()}
+              onPress={() => void loadFirstPage(true)}
             />
           </View>
         </View>
@@ -894,15 +996,34 @@ export function GalleryPage(props: GalleryPageProps) {
           </View>
         </If>
 
-        {/* Main Gallery Body: Thumbnail Grid + Optional Right Inspector Drawer */}
+        {/* Main Gallery Body: Virtualized Thumbnail Grid + Optional Right Inspector Drawer */}
         <View style={{ flex: 1, flexDirection: "row", gap: 14, minHeight: 0 }}>
-          <Scroll
-            style={{ flex: 1, minWidth: 0 }}
-            contentStyle={{ flexDirection: "row", flexWrap: "wrap", gap: 12, paddingBottom: 16 }}
+          <View
+            style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+            onLayout={(e) => {
+              const w = Math.floor(e.bounds.size.width);
+              if (w > 0 && w !== listWidth()) {
+                listWidth.set(w);
+              }
+            }}
           >
-            <If
-              when={items().length > 0}
-              else={
+            <List
+              ref={(node) => {
+                listRef = node;
+              }}
+              each={items()}
+              keyExtractor={(it) => it.id}
+              numColumns={numColumns()}
+              estimatedItemSize={ESTIMATED_CARD_HEIGHT}
+              loadMoreThreshold={1}
+              onLoadMore={() => void loadNextPage()}
+              style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+              contentStyle={{
+                rowGap: GRID_GAP,
+                columnGap: GRID_GAP,
+                paddingBottom: 16,
+              }}
+              empty={() => (
                 <FluentCard
                   style={{
                     flex: 1,
@@ -923,151 +1044,208 @@ export function GalleryPage(props: GalleryPageProps) {
                       justifyContent: "center",
                     }}
                   >
-                    <FluentIcon name="gallery" size={22} color={token("muted-foreground")} />
+                    <FluentIcon
+                      name={loading() ? "refresh" : "gallery"}
+                      size={22}
+                      color={token("muted-foreground")}
+                    />
                   </View>
                   <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
-                    {search().trim() ? "没有匹配的上传记录" : "相册还是空的"}
+                    {loading()
+                      ? "正在加载相册…"
+                      : search().trim()
+                        ? "没有匹配的上传记录"
+                        : "相册还是空的"}
                   </Text>
                   <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                    {search().trim()
-                      ? "试试更换搜索关键词或切换格式筛选"
-                      : "前往「上传」页面拖入或粘贴图片，上传成功后会自动展示在这里"}
+                    {loading()
+                      ? "正在读取本地图库索引"
+                      : search().trim()
+                        ? "试试更换搜索关键词或切换格式筛选"
+                        : "前往「上传」页面拖入或粘贴图片，上传成功后会自动展示在这里"}
                   </Text>
                 </FluentCard>
-              }
-            >
-              <Each of={items()} key={(it) => it.id}>
-                {(item) => {
-                  const isChecked = () => selectedIds().includes(item().id);
-                  const isSel = () =>
-                    multiSelectMode() ? isChecked() : selected()?.id === item().id;
-                  const imgSrc = () => item().thumbUri ?? item().publicUrl;
-                  return (
-                    <Button
-                      selected={isSel()}
-                      onPress={() => {
-                        if (multiSelectMode()) {
-                          toggleCardSelection(item().id);
-                        } else {
-                          confirmDeleteSingle.set(false);
-                          deleteRemote.set(props.settings().deleteRemoteByDefault);
-                          selected.set(item());
-                        }
-                      }}
-                      style={{
-                        width: 178,
-                        borderRadius: 6,
-                        backgroundColor: getFluentPalette().cardBg,
-                        borderWidth: isSel() ? 2 : 1,
-                        borderColor: isSel() ? token("primary") : getFluentPalette().cardBorder,
-                        boxShadow: getFluentPalette().cardShadow,
-                        overflow: "hidden",
-                        cursor: "pointer",
-                        transitionProperty: "background-color, border-color, transform",
-                        transitionDuration: "140ms",
-                        transitionTimingFunction: FLUENT_EASE,
-                      }}
-                      hoverStyle={{
-                        backgroundColor: getFluentPalette().cardHoverBg,
-                        borderColor: token("primary"),
-                      }}
-                      activeStyle={{ scale: 0.985 }}
+              )}
+              footer={() => (
+                <If when={loadingMore() || (!hasMore() && items().length > PAGE_SIZE)}>
+                  <View
+                    style={{
+                      paddingVertical: 14,
+                      paddingHorizontal: 12,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <If
+                      when={loadingMore()}
+                      else={
+                        <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                          {`已展示全部 ${items().length} 张图片`}
+                        </Text>
+                      }
                     >
                       <View
                         style={{
-                          width: 176,
-                          height: 120,
-                          backgroundColor: token("muted"),
+                          paddingHorizontal: 12,
+                          paddingVertical: 6,
+                          borderRadius: 999,
+                          backgroundColor: getFluentPalette().badgeBg,
+                          borderWidth: 1,
+                          borderColor: getFluentPalette().cardBorder,
+                          flexDirection: "row",
                           alignItems: "center",
-                          justifyContent: "center",
-                          position: "relative",
+                          gap: 6,
                         }}
                       >
-                        <Image
-                          src={imgSrc()}
-                          style={{ width: 176, height: 120, objectFit: "cover" }}
-                        />
-
-                        {/* Multi-select Fluent 2 Accent Checkbox Badge */}
-                        <If when={multiSelectMode()}>
-                          <View
-                            style={{
-                              position: "absolute",
-                              left: 8,
-                              top: 8,
-                              width: 20,
-                              height: 20,
-                              borderRadius: 4,
-                              backgroundColor: isChecked()
-                                ? token("primary")
-                                : "rgba(0, 0, 0, 0.45)",
-                              borderWidth: 1.5,
-                              borderColor: isChecked()
-                                ? token("primary")
-                                : "rgba(255, 255, 255, 0.88)",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              boxShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
-                            }}
-                          >
-                            <If when={isChecked()}>
-                              <FluentIcon
-                                name="check"
-                                size={11}
-                                color={token("primary-foreground")}
-                              />
-                            </If>
-                          </View>
-                        </If>
-
-                        <View
-                          style={{
-                            position: "absolute",
-                            right: 6,
-                            bottom: 6,
-                            paddingHorizontal: 6,
-                            paddingVertical: 1,
-                            borderRadius: 4,
-                            backgroundColor: isHdrItem(item())
-                              ? "rgba(180, 83, 9, 0.86)"
-                              : "rgba(0, 0, 0, 0.62)",
-                          }}
-                        >
-                          <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
-                            {item().uploadedFormat}
-                          </Text>
-                        </View>
-                      </View>
-                      <View style={{ padding: 9, gap: 2 }}>
+                        <FluentIcon name="refresh" size={12} color={token("primary")} />
                         <Text
                           style={{
                             fontSize: 12,
-                            fontWeight: "600",
+                            fontWeight: "500",
                             color: token("foreground"),
-                            numberOfLines: 1,
                           }}
                         >
-                          {item().originalName}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: token("muted-foreground"),
-                            numberOfLines: 1,
-                          }}
-                        >
-                          {`${formatBytes(item().uploadedSize)} · ${formatSavedBadge(
-                            item().originalSize,
-                            item().uploadedSize
-                          )}`}
+                          加载更多图片…
                         </Text>
                       </View>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </If>
-          </Scroll>
+                    </If>
+                  </View>
+                </If>
+              )}
+            >
+              {(item) => {
+                const isChecked = () => selectedIdSet().has(item().id);
+                const isSel = () =>
+                  multiSelectMode() ? isChecked() : selected()?.id === item().id;
+                const imgSrc = () => item().thumbUri ?? item().publicUrl;
+                return (
+                  <Button
+                    selected={isSel()}
+                    accessibilityLabel={item().originalName}
+                    onPress={() => {
+                      const current = item();
+                      if (multiSelectMode()) {
+                        toggleCardSelection(current.id);
+                      } else {
+                        confirmDeleteSingle.set(false);
+                        deleteRemote.set(props.settings().deleteRemoteByDefault);
+                        selected.set(current);
+                      }
+                    }}
+                    style={{
+                      width: "100%",
+                      borderRadius: 6,
+                      backgroundColor: getFluentPalette().cardBg,
+                      borderWidth: isSel() ? 2 : 1,
+                      borderColor: isSel() ? token("primary") : getFluentPalette().cardBorder,
+                      boxShadow: getFluentPalette().cardShadow,
+                      overflow: "hidden",
+                      cursor: "pointer",
+                      transitionProperty: "background-color, border-color, transform",
+                      transitionDuration: "140ms",
+                      transitionTimingFunction: FLUENT_EASE,
+                    }}
+                    hoverStyle={{
+                      backgroundColor: getFluentPalette().cardHoverBg,
+                      borderColor: token("primary"),
+                    }}
+                    activeStyle={{ scale: 0.985 }}
+                  >
+                    <View
+                      style={{
+                        width: "100%",
+                        height: 120,
+                        backgroundColor: token("muted"),
+                        alignItems: "center",
+                        justifyContent: "center",
+                        position: "relative",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <Image
+                        src={imgSrc()}
+                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                      />
+
+                      {/* Multi-select Fluent 2 Accent Checkbox Badge */}
+                      <If when={multiSelectMode()}>
+                        <View
+                          style={{
+                            position: "absolute",
+                            left: 8,
+                            top: 8,
+                            width: 20,
+                            height: 20,
+                            borderRadius: 4,
+                            backgroundColor: isChecked()
+                              ? token("primary")
+                              : "rgba(0, 0, 0, 0.45)",
+                            borderWidth: 1.5,
+                            borderColor: isChecked()
+                              ? token("primary")
+                              : "rgba(255, 255, 255, 0.88)",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            boxShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
+                          }}
+                        >
+                          <If when={isChecked()}>
+                            <FluentIcon
+                              name="check"
+                              size={11}
+                              color={token("primary-foreground")}
+                            />
+                          </If>
+                        </View>
+                      </If>
+
+                      <View
+                        style={{
+                          position: "absolute",
+                          right: 6,
+                          bottom: 6,
+                          paddingHorizontal: 6,
+                          paddingVertical: 1,
+                          borderRadius: 4,
+                          backgroundColor: isHdrItem(item())
+                            ? "rgba(180, 83, 9, 0.86)"
+                            : "rgba(0, 0, 0, 0.62)",
+                        }}
+                      >
+                        <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
+                          {item().uploadedFormat}
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={{ padding: 9, gap: 2 }}>
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "600",
+                          color: token("foreground"),
+                          numberOfLines: 1,
+                        }}
+                      >
+                        {item().originalName}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: token("muted-foreground"),
+                          numberOfLines: 1,
+                        }}
+                      >
+                        {`${formatBytes(item().uploadedSize)} · ${formatSavedBadge(
+                          item().originalSize,
+                          item().uploadedSize
+                        )}`}
+                      </Text>
+                    </View>
+                  </Button>
+                );
+              }}
+            </List>
+          </View>
 
           {/* Right-side Detail Inspector Drawer */}
           <If when={inspectorItem()}>
@@ -1135,6 +1313,23 @@ export function GalleryPage(props: GalleryPageProps) {
                       src={item().thumbUri ?? item().publicUrl}
                       style={{ width: 274, height: 168, objectFit: "contain" }}
                     />
+                    <If when={isHdrItem(item())}>
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: 8,
+                          top: 8,
+                          paddingHorizontal: 7,
+                          paddingVertical: 2,
+                          borderRadius: 4,
+                          backgroundColor: "rgba(180, 83, 9, 0.88)",
+                        }}
+                      >
+                        <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
+                          {`HDR · ${item().uploadedFormat}`}
+                        </Text>
+                      </View>
+                    </If>
                     <View
                       style={{
                         position: "absolute",

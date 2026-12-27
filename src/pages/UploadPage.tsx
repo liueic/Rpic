@@ -21,6 +21,7 @@ import {
   RpicApi,
   type AppSettings,
   type LinkFormat,
+  type PreparedUploadInfo,
   type S3Profile,
   type UploadOutcome,
 } from "../api/rpicApi";
@@ -41,7 +42,8 @@ export interface UploadTaskItem {
   sourceUrl?: string;
   sourceBytes?: Uint8Array;
   previewSrc: string | null;
-  status: "uploading" | "done" | "error";
+  status: "compressing" | "uploading" | "done" | "error" | "cancelled";
+  preparedInfo?: PreparedUploadInfo;
   error?: string;
   outcome?: UploadOutcome;
 }
@@ -80,11 +82,31 @@ export interface UploadPageProps {
   registerPasteHandler: (fn: () => Promise<void>) => void;
 }
 
+function isCancelledError(err: unknown): boolean {
+  const msg = String(err).toLowerCase();
+  return msg.includes("已取消") || msg.includes("cancel");
+}
+
+function formatUploadingSubtitle(info?: PreparedUploadInfo): string {
+  if (!info) return "上传中…";
+  const orig = formatBytes(info.originalSize);
+  const comp = formatBytes(info.compressedSize);
+  const pct =
+    info.originalSize > 0
+      ? info.savedPercent >= 0
+        ? `-${info.savedPercent.toFixed(1)}%`
+        : `+${Math.abs(info.savedPercent).toFixed(1)}%`
+      : "0%";
+  const hdr = info.hdrPreserved ? " · HDR" : "";
+  return `上传中… (${orig} → ${comp}, ${pct}${hdr})`;
+}
+
 function TaskRow(props: {
   task: () => UploadTaskItem;
   copiedId: () => string | null;
   onCopy: (task: UploadTaskItem) => void;
   onRetry: (task: UploadTaskItem) => void;
+  onCancel: (task: UploadTaskItem) => void;
 }) {
   const rowMotion = createMotion({
     enter: {
@@ -209,11 +231,43 @@ function TaskRow(props: {
                 );
               }}
             </If>
+            <If when={props.task().status === "cancelled"}>
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1,
+                  borderRadius: 4,
+                  backgroundColor: getFluentPalette().badgeBg,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "600",
+                    color: token("muted-foreground"),
+                  }}
+                >
+                  已取消
+                </Text>
+              </View>
+            </If>
           </View>
 
-          <If when={props.task().status === "uploading"}>
+          <If when={props.task().status === "compressing"}>
             <Text style={{ fontSize: 12, color: token("primary") }}>
-              {props.task().source === "url" ? "正在拉取网络图片并上传至 S3…" : "正在压缩并上传至 S3…"}
+              {props.task().source === "url" ? "压缩处理中…（正在拉取网络图片）" : "压缩处理中…"}
+            </Text>
+          </If>
+
+          <If when={props.task().status === "uploading"}>
+            <Text style={{ fontSize: 12, color: token("primary"), numberOfLines: 1 }}>
+              {formatUploadingSubtitle(props.task().preparedInfo)}
+            </Text>
+          </If>
+
+          <If when={props.task().status === "cancelled"}>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+              上传任务已取消
             </Text>
           </If>
 
@@ -236,7 +290,17 @@ function TaskRow(props: {
       </View>
 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <If when={props.task().status === "error"}>
+        <If when={props.task().status === "compressing" || props.task().status === "uploading"}>
+          <FluentButton
+            variant="subtle"
+            icon="close"
+            label="取消"
+            onPress={() => props.onCancel(props.task())}
+            style={{ height: 28, paddingHorizontal: 10 }}
+          />
+        </If>
+
+        <If when={props.task().status === "error" || props.task().status === "cancelled"}>
           <FluentButton
             variant="standard"
             icon="refresh"
@@ -278,6 +342,7 @@ export function UploadPage(props: UploadPageProps) {
   const statusKind = signal<"idle" | "success" | "warn">("idle");
   const busy = signal(false);
   const copiedId = signal<string | null>(null);
+  const cancelledIds = new Set<string>();
 
   const dropIconScale = createAnimatedValue(1);
   const dropIconY = createAnimatedValue(0);
@@ -361,7 +426,7 @@ export function UploadPage(props: UploadPageProps) {
       sourceUrl: e.url,
       sourceBytes: e.bytes,
       previewSrc: e.previewSrc,
-      status: "uploading",
+      status: "compressing",
     }));
 
     props.onSetTasks((prev) => [...created, ...prev]);
@@ -370,6 +435,7 @@ export function UploadPage(props: UploadPageProps) {
     let nextIndex = 0;
     let completedCount = 0;
     let deduplicatedCount = 0;
+    let cancelledCount = 0;
     let firstSuccessId: string | null = null;
     let firstSuccessName: string | undefined;
 
@@ -382,42 +448,147 @@ export function UploadPage(props: UploadPageProps) {
         if (idx >= created.length) return;
 
         const task = created[idx];
+        if (cancelledIds.has(task.id)) {
+          cancelledCount += 1;
+          props.onSetTasks((prev) =>
+            prev.map((it) =>
+              it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+            )
+          );
+          cancelledIds.delete(task.id);
+          completedCount += 1;
+          win.set({ progress: { value: completedCount / created.length, state: "normal" } });
+          continue;
+        }
+
         try {
-          const outcome =
+          // Phase 1: Prepare (read / fetch / compress / dedup check)
+          const prep =
             task.source === "file" && task.sourcePath
-              ? await RpicApi.uploadFile(task.sourcePath, targetProfileId, fmt)
+              ? await RpicApi.prepareUploadFile(task.id, task.sourcePath, targetProfileId, fmt)
               : task.source === "url" && task.sourceUrl
-                ? await RpicApi.uploadUrl(task.sourceUrl, targetProfileId, fmt)
-                : await RpicApi.uploadBytes(task.sourceBytes ?? new Uint8Array(), task.name, targetProfileId, fmt);
+                ? await RpicApi.prepareUploadUrl(task.id, task.sourceUrl, targetProfileId, fmt)
+                : await RpicApi.prepareUploadBytes(
+                    task.id,
+                    task.sourceBytes ?? new Uint8Array(),
+                    task.name,
+                    targetProfileId,
+                    fmt
+                  );
 
-          const formatted = RpicApi.formatLink(fmt, outcome.item.publicUrl, outcome.item.originalName, customTpl);
-          linkSlots[idx] = formatted;
-          if (outcome.wasDeduplicated) deduplicatedCount += 1;
-          if (!firstSuccessId) {
-            firstSuccessId = task.id;
-            firstSuccessName = outcome.item.originalName || task.name;
+          if (cancelledIds.has(task.id)) {
+            try {
+              RpicApi.cancelUpload(task.id);
+            } catch {
+              // ignore cleanup error
+            }
+            cancelledCount += 1;
+            props.onSetTasks((prev) =>
+              prev.map((it) =>
+                it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+              )
+            );
+          } else if (prep.wasDeduplicated && prep.deduplicatedOutcome) {
+            const outcome = prep.deduplicatedOutcome;
+            const formatted = RpicApi.formatLink(
+              fmt,
+              outcome.item.publicUrl,
+              outcome.item.originalName,
+              customTpl
+            );
+            linkSlots[idx] = formatted;
+            deduplicatedCount += 1;
+            if (!firstSuccessId) {
+              firstSuccessId = task.id;
+              firstSuccessName = outcome.item.originalName || task.name;
+            }
+            props.onSetTasks((prev) =>
+              prev.map((it) =>
+                it.id === task.id
+                  ? {
+                      ...it,
+                      name: outcome.item.originalName || it.name,
+                      status: "done",
+                      preparedInfo: prep,
+                      outcome,
+                      previewSrc: outcome.item.thumbUri ?? it.previewSrc,
+                      sourceBytes: undefined,
+                    }
+                  : it
+              )
+            );
+          } else {
+            // Phase 2: Commit prepared upload to S3
+            props.onSetTasks((prev) =>
+              prev.map((it) =>
+                it.id === task.id
+                  ? {
+                      ...it,
+                      name: prep.originalName || it.name,
+                      status: "uploading",
+                      preparedInfo: prep,
+                    }
+                  : it
+              )
+            );
+
+            const outcome = await RpicApi.commitPreparedUpload(task.id, prep.preparedId);
+
+            if (cancelledIds.has(task.id)) {
+              cancelledCount += 1;
+              props.onSetTasks((prev) =>
+                prev.map((it) =>
+                  it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+                )
+              );
+            } else {
+              const formatted = RpicApi.formatLink(
+                fmt,
+                outcome.item.publicUrl,
+                outcome.item.originalName,
+                customTpl
+              );
+              linkSlots[idx] = formatted;
+              if (outcome.wasDeduplicated) deduplicatedCount += 1;
+              if (!firstSuccessId) {
+                firstSuccessId = task.id;
+                firstSuccessName = outcome.item.originalName || task.name;
+              }
+              props.onSetTasks((prev) =>
+                prev.map((it) =>
+                  it.id === task.id
+                    ? {
+                        ...it,
+                        name: outcome.item.originalName || it.name,
+                        status: "done",
+                        preparedInfo: prep,
+                        outcome,
+                        previewSrc: outcome.item.thumbUri ?? it.previewSrc,
+                        sourceBytes: undefined,
+                      }
+                    : it
+                )
+              );
+            }
           }
-
-          props.onSetTasks((prev) =>
-            prev.map((it) =>
-              it.id === task.id
-                ? {
-                    ...it,
-                    name: outcome.item.originalName || it.name,
-                    status: "done",
-                    outcome,
-                    previewSrc: outcome.item.thumbUri ?? it.previewSrc,
-                    sourceBytes: undefined,
-                  }
-                : it
-            )
-          );
         } catch (err) {
-          props.onSetTasks((prev) =>
-            prev.map((it) =>
-              it.id === task.id ? { ...it, status: "error", error: String(err) } : it
-            )
-          );
+          if (cancelledIds.has(task.id) || isCancelledError(err)) {
+            cancelledIds.add(task.id);
+            cancelledCount += 1;
+            props.onSetTasks((prev) =>
+              prev.map((it) =>
+                it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+              )
+            );
+          } else {
+            props.onSetTasks((prev) =>
+              prev.map((it) =>
+                it.id === task.id ? { ...it, status: "error", error: String(err) } : it
+              )
+            );
+          }
+        } finally {
+          cancelledIds.delete(task.id);
         }
 
         completedCount += 1;
@@ -455,6 +626,9 @@ export function UploadPage(props: UploadPageProps) {
           autoCopied ? `，${fmt.toUpperCase()} 外链已复制到剪贴板` : ""
         }`
       );
+    } else if (cancelledCount === created.length) {
+      statusKind.set("idle");
+      statusBanner.set("上传任务已取消");
     } else {
       statusKind.set("warn");
       statusBanner.set("上传失败，请检查下方错误信息或测试 S3 连接");
@@ -524,7 +698,7 @@ export function UploadPage(props: UploadPageProps) {
         filters: [
           {
             name: "图片文件",
-            extensions: ["png", "jpg", "jpeg", "webp", "avif", "gif", "svg", "bmp", "tiff"],
+            extensions: ["png", "jpg", "jpeg", "webp", "avif", "heic", "heif", "gif", "svg", "bmp", "tiff"],
           },
         ],
       });
@@ -565,6 +739,22 @@ export function UploadPage(props: UploadPageProps) {
       statusKind.set("warn");
       statusBanner.set(`读取剪贴板失败：${String(err)}`);
     }
+  }
+
+  function handleCancel(task: UploadTaskItem) {
+    cancelledIds.add(task.id);
+    try {
+      RpicApi.cancelUpload(task.id);
+    } catch {
+      // ignore if task is not currently tracked natively
+    }
+    props.onSetTasks((prev) =>
+      prev.map((it) =>
+        it.id === task.id && (it.status === "compressing" || it.status === "uploading")
+          ? { ...it, status: "cancelled", error: undefined }
+          : it
+      )
+    );
   }
 
   async function handleRetryTask(task: UploadTaskItem) {
@@ -966,6 +1156,7 @@ export function UploadPage(props: UploadPageProps) {
                   copiedId={copiedId}
                   onCopy={(t) => void handleCopyTask(t)}
                   onRetry={(t) => void handleRetryTask(t)}
+                  onCancel={(t) => handleCancel(t)}
                 />
               )}
             </Each>

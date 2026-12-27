@@ -6,20 +6,26 @@ pub mod server;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
-use rpic_compress::{compress_image, generate_thumbnail, sniff_format, CompressOptions};
-use rpic_gallery::{AppSettings, GalleryError, GalleryItem, GalleryQuery, GalleryStore};
-use rpic_storage::{delete_object, put_object, test_connection, S3Profile, StorageError};
-use serde::Serialize;
-use serde_json::{Map, Value};
 use md5::Md5;
+use rpic_compress::{
+    compress_image, generate_thumbnail, sniff_format, CompressOptions, CompressedOutput,
+};
+use rpic_gallery::{AppSettings, GalleryError, GalleryItem, GalleryQuery, GalleryStore};
+use rpic_storage::{
+    build_public_url, delete_object, get_object_bytes, list_objects, put_object, test_connection,
+    CloudObject, S3Profile, StorageError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
 const MAX_REMOTE_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+const REMOTE_GALLERY_SYNC_KEY: &str = ".rpic-sync/gallery-index.json";
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -39,7 +45,7 @@ pub enum CoreError {
     Import(String),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadOutcome {
     pub item: GalleryItem,
@@ -51,6 +57,82 @@ pub struct UploadOutcome {
     pub hdr_preserved: bool,
     pub hdr_label: Option<String>,
     pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedUpload {
+    pub prepared_id: String,
+    pub profile: S3Profile,
+    pub settings: AppSettings,
+    pub original_name: String,
+    pub stem: String,
+    pub orig_format_label: String,
+    pub raw_bytes: Vec<u8>,
+    pub sha256: String,
+    pub compressed: CompressedOutput,
+    pub link_format: String,
+    pub started_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedUploadInfo {
+    pub prepared_id: String,
+    pub original_name: String,
+    pub original_size: usize,
+    pub compressed_size: usize,
+    pub original_format: String,
+    pub output_format: String,
+    pub saved_percent: f64,
+    pub width: u32,
+    pub height: u32,
+    pub is_hdr_input: bool,
+    pub hdr_preserved: bool,
+    pub hdr_label: Option<String>,
+    pub was_deduplicated: bool,
+    pub deduplicated_outcome: Option<UploadOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupReport {
+    pub profiles_imported: usize,
+    pub uploads_imported: usize,
+    pub settings_restored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub pushed_count: usize,
+    pub pulled_count: usize,
+    pub total_count: usize,
+    pub remote_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupBundle {
+    version: u32,
+    exported_at: String,
+    settings: AppSettings,
+    profiles: Vec<S3Profile>,
+    uploads: Vec<GalleryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteGalleryIndex {
+    version: u32,
+    updated_at: String,
+    uploads: Vec<GalleryItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RemoteGalleryPayload {
+    Wrapped(RemoteGalleryIndex),
+    Plain(Vec<GalleryItem>),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,13 +233,21 @@ impl RpicCore {
         result
     }
 
-    /// Compresses and uploads a local file (path or `file://` URI) to S3 and saves it in Gallery.
-    pub async fn upload_file(
+    fn resolve_profile(&self, profile_id: Option<&str>) -> Result<S3Profile, CoreError> {
+        match profile_id.filter(|s| !s.trim().is_empty()) {
+            Some(id) => self.store.get_profile(id)?.ok_or(CoreError::NoProfile),
+            None => self.store.get_default_profile()?.ok_or(CoreError::NoProfile),
+        }
+    }
+
+    /// Phase 1 of two-phase upload for a local file: reads and compresses locally (or returns
+    /// deduplicated outcome immediately without uploading).
+    pub async fn prepare_upload_file(
         &self,
         path_or_uri: &str,
         profile_id: Option<&str>,
         link_format_override: Option<&str>,
-    ) -> Result<UploadOutcome, CoreError> {
+    ) -> Result<(PreparedUploadInfo, Option<PreparedUpload>), CoreError> {
         let path = decode_file_uri_or_path(path_or_uri);
         let bytes = fs::read(&path).map_err(|e| CoreError::Io {
             path: path.display().to_string(),
@@ -168,29 +258,21 @@ impl RpicCore {
             .and_then(|s| s.to_str())
             .unwrap_or("image")
             .to_owned();
-        self.upload_bytes(bytes, &name, profile_id, link_format_override)
+        self.prepare_upload_bytes(bytes, &name, profile_id, link_format_override)
             .await
     }
 
-    /// Compresses and uploads raw image bytes (e.g. clipboard screenshot) to S3 and saves in Gallery.
-    pub async fn upload_bytes(
+    /// Phase 1 of two-phase upload for raw bytes: checks SHA-256 deduplication and compresses
+    /// locally on Tokio's blocking pool so the caller can inspect metrics or cancel before upload.
+    pub async fn prepare_upload_bytes(
         &self,
         raw_bytes: Vec<u8>,
         original_name: &str,
         profile_id: Option<&str>,
         link_format_override: Option<&str>,
-    ) -> Result<UploadOutcome, CoreError> {
-        let started = Instant::now();
-        let profile = match profile_id.filter(|s| !s.trim().is_empty()) {
-            Some(id) => self
-                .store
-                .get_profile(id)?
-                .ok_or(CoreError::NoProfile)?,
-            None => self
-                .store
-                .get_default_profile()?
-                .ok_or(CoreError::NoProfile)?,
-        };
+    ) -> Result<(PreparedUploadInfo, Option<PreparedUpload>), CoreError> {
+        let started_ms = current_time_ms();
+        let profile = self.resolve_profile(profile_id)?;
         profile.validate()?;
 
         let settings = self.store.load_settings()?;
@@ -201,19 +283,22 @@ impl RpicCore {
         let (_, orig_format_label, _) = sniff_format(&raw_bytes, ext_hint);
 
         let sha256 = sha256_hex(&raw_bytes);
-        let hash8 = &sha256[..8];
         let stem = Path::new(original_name)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("image");
+            .unwrap_or("image")
+            .to_owned();
+        let link_format = link_format_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&settings.default_link_format)
+            .to_owned();
 
         if settings.deduplicate_by_sha256 {
             if let Some(existing) = self.store.find_upload_by_sha256(&profile.id, &sha256)? {
-                let fmt = link_format_override.unwrap_or(&settings.default_link_format);
                 let formatted_link = format_link(
-                    fmt,
+                    &link_format,
                     &existing.public_url,
-                    stem,
+                    &stem,
                     &settings.custom_link_template,
                 );
                 let saved_percent = if existing.original_size > 0 {
@@ -223,7 +308,13 @@ impl RpicCore {
                 } else {
                     0.0
                 };
-                return Ok(UploadOutcome {
+                let orig_size = existing.original_size.max(0) as usize;
+                let comp_size = existing.uploaded_size.max(0) as usize;
+                let orig_fmt = existing.original_format.clone();
+                let out_fmt = existing.uploaded_format.clone();
+                let width = existing.width.max(0) as u32;
+                let height = existing.height.max(0) as u32;
+                let outcome = UploadOutcome {
                     item: existing,
                     formatted_link,
                     saved_percent,
@@ -232,8 +323,25 @@ impl RpicCore {
                     is_hdr_input: false,
                     hdr_preserved: false,
                     hdr_label: None,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                });
+                    elapsed_ms: current_time_ms().saturating_sub(started_ms),
+                };
+                let info = PreparedUploadInfo {
+                    prepared_id: String::new(),
+                    original_name: original_name.to_owned(),
+                    original_size: orig_size,
+                    compressed_size: comp_size,
+                    original_format: orig_fmt,
+                    output_format: out_fmt,
+                    saved_percent,
+                    width,
+                    height,
+                    is_hdr_input: false,
+                    hdr_preserved: false,
+                    hdr_label: None,
+                    was_deduplicated: true,
+                    deduplicated_outcome: Some(outcome),
+                };
+                return Ok((info, None));
             }
         }
 
@@ -251,24 +359,90 @@ impl RpicCore {
             message: format!("后台压缩线程异常: {e}"),
         })??;
 
-        let md5 = md5_hex(&compressed.bytes);
-        let object_key = render_path_template(
-            &profile.path_template,
+        let saved_percent = if compressed.original_size > 0 {
+            ((compressed.original_size as f64 - compressed.compressed_size as f64)
+                / compressed.original_size as f64)
+                * 100.0
+        } else {
+            0.0
+        };
+
+        let prepared_id = Uuid::new_v4().to_string();
+        let info = PreparedUploadInfo {
+            prepared_id: prepared_id.clone(),
+            original_name: original_name.to_owned(),
+            original_size: compressed.original_size,
+            compressed_size: compressed.compressed_size,
+            original_format: orig_format_label.to_owned(),
+            output_format: compressed.format_label.to_owned(),
+            saved_percent,
+            width: compressed.width,
+            height: compressed.height,
+            is_hdr_input: compressed.is_hdr_input,
+            hdr_preserved: compressed.hdr_preserved,
+            hdr_label: compressed.hdr_label.clone(),
+            was_deduplicated: false,
+            deduplicated_outcome: None,
+        };
+
+        let prepared = PreparedUpload {
+            prepared_id,
+            profile,
+            settings,
+            original_name: original_name.to_owned(),
             stem,
-            compressed.extension,
+            orig_format_label: orig_format_label.to_owned(),
+            raw_bytes,
+            sha256,
+            compressed,
+            link_format,
+            started_ms,
+        };
+
+        Ok((info, Some(prepared)))
+    }
+
+    /// Phase 1 of two-phase upload for a remote URL: downloads the remote image and runs local
+    /// compression / dedup check.
+    pub async fn prepare_upload_url(
+        &self,
+        url: &str,
+        profile_id: Option<&str>,
+        link_format_override: Option<&str>,
+    ) -> Result<(PreparedUploadInfo, Option<PreparedUpload>), CoreError> {
+        let (bytes, filename) = download_remote_image(url).await?;
+        self.prepare_upload_bytes(bytes, &filename, profile_id, link_format_override)
+            .await
+    }
+
+    /// Phase 2 of two-phase upload: uploads the compressed bytes to S3, generates a local
+    /// thumbnail, persists the gallery item, and returns the formatted `UploadOutcome`.
+    pub async fn commit_prepared_upload(
+        &self,
+        prepared: PreparedUpload,
+    ) -> Result<UploadOutcome, CoreError> {
+        let md5 = md5_hex(&prepared.compressed.bytes);
+        let uploaded_sha256 = sha256_hex(&prepared.compressed.bytes);
+        let hash8 = &prepared.sha256[..prepared.sha256.len().min(8)];
+        let object_key = render_path_template(
+            &prepared.profile.path_template,
+            &prepared.stem,
+            prepared.compressed.extension,
             &md5,
+            &uploaded_sha256,
             hash8,
         );
 
         let public_url = put_object(
-            &profile,
+            &prepared.profile,
             &object_key,
-            compressed.bytes.clone(),
-            compressed.mime_type,
+            prepared.compressed.bytes.clone(),
+            prepared.compressed.mime_type,
         )
         .await?;
 
         let id = Uuid::new_v4().to_string();
+        let raw_bytes = prepared.raw_bytes;
 
         // Generate & store 320px WebP thumbnail locally on blocking thread pool (best effort)
         let thumb_result = tokio::task::spawn_blocking(move || generate_thumbnail(&raw_bytes, 320))
@@ -286,36 +460,35 @@ impl RpicCore {
 
         let item = GalleryItem {
             id,
-            profile_id: profile.id.clone(),
-            profile_name: profile.name.clone(),
+            profile_id: prepared.profile.id.clone(),
+            profile_name: prepared.profile.name.clone(),
             object_key,
             public_url: public_url.clone(),
-            original_name: original_name.to_owned(),
-            original_format: orig_format_label.to_owned(),
-            original_size: compressed.original_size as i64,
-            uploaded_format: compressed.format_label.to_owned(),
-            uploaded_size: compressed.compressed_size as i64,
-            width: compressed.width as i64,
-            height: compressed.height as i64,
+            original_name: prepared.original_name,
+            original_format: prepared.orig_format_label,
+            original_size: prepared.compressed.original_size as i64,
+            uploaded_format: prepared.compressed.format_label.to_owned(),
+            uploaded_size: prepared.compressed.compressed_size as i64,
+            width: prepared.compressed.width as i64,
+            height: prepared.compressed.height as i64,
             thumb_path,
             thumb_uri,
-            sha256,
+            sha256: prepared.sha256,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
         self.store.insert_upload(&item)?;
 
-        let fmt = link_format_override.unwrap_or(&settings.default_link_format);
         let formatted_link = format_link(
-            fmt,
+            &prepared.link_format,
             &public_url,
-            stem,
-            &settings.custom_link_template,
+            &prepared.stem,
+            &prepared.settings.custom_link_template,
         );
 
-        let saved_percent = if compressed.original_size > 0 {
-            ((compressed.original_size as f64 - compressed.compressed_size as f64)
-                / compressed.original_size as f64)
+        let saved_percent = if prepared.compressed.original_size > 0 {
+            ((prepared.compressed.original_size as f64 - prepared.compressed.compressed_size as f64)
+                / prepared.compressed.original_size as f64)
                 * 100.0
         } else {
             0.0
@@ -325,13 +498,54 @@ impl RpicCore {
             item,
             formatted_link,
             saved_percent,
-            was_compression_skipped: compressed.was_skipped,
+            was_compression_skipped: prepared.compressed.was_skipped,
             was_deduplicated: false,
-            is_hdr_input: compressed.is_hdr_input,
-            hdr_preserved: compressed.hdr_preserved,
-            hdr_label: compressed.hdr_label,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            is_hdr_input: prepared.compressed.is_hdr_input,
+            hdr_preserved: prepared.compressed.hdr_preserved,
+            hdr_label: prepared.compressed.hdr_label,
+            elapsed_ms: current_time_ms().saturating_sub(prepared.started_ms),
         })
+    }
+
+    /// Compresses and uploads a local file (path or `file://` URI) to S3 and saves it in Gallery.
+    pub async fn upload_file(
+        &self,
+        path_or_uri: &str,
+        profile_id: Option<&str>,
+        link_format_override: Option<&str>,
+    ) -> Result<UploadOutcome, CoreError> {
+        let (info, prepared) = self
+            .prepare_upload_file(path_or_uri, profile_id, link_format_override)
+            .await?;
+        if let Some(outcome) = info.deduplicated_outcome {
+            return Ok(outcome);
+        }
+        let prepared = prepared.ok_or_else(|| CoreError::Io {
+            path: path_or_uri.to_owned(),
+            message: "上传准备状态缺失".to_owned(),
+        })?;
+        self.commit_prepared_upload(prepared).await
+    }
+
+    /// Compresses and uploads raw image bytes (e.g. clipboard screenshot) to S3 and saves in Gallery.
+    pub async fn upload_bytes(
+        &self,
+        raw_bytes: Vec<u8>,
+        original_name: &str,
+        profile_id: Option<&str>,
+        link_format_override: Option<&str>,
+    ) -> Result<UploadOutcome, CoreError> {
+        let (info, prepared) = self
+            .prepare_upload_bytes(raw_bytes, original_name, profile_id, link_format_override)
+            .await?;
+        if let Some(outcome) = info.deduplicated_outcome {
+            return Ok(outcome);
+        }
+        let prepared = prepared.ok_or_else(|| CoreError::Io {
+            path: original_name.to_owned(),
+            message: "上传准备状态缺失".to_owned(),
+        })?;
+        self.commit_prepared_upload(prepared).await
     }
 
     /// Downloads an `http://` or `https://` image (up to 50 MB), derives its filename from the URL
@@ -342,70 +556,283 @@ impl RpicCore {
         profile_id: Option<&str>,
         link_format_override: Option<&str>,
     ) -> Result<UploadOutcome, CoreError> {
-        let trimmed = url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return Err(CoreError::Download(
-                "仅支持 http:// 或 https:// 图片链接".to_owned(),
-            ));
+        let (info, prepared) = self
+            .prepare_upload_url(url, profile_id, link_format_override)
+            .await?;
+        if let Some(outcome) = info.deduplicated_outcome {
+            return Ok(outcome);
         }
+        let prepared = prepared.ok_or_else(|| CoreError::Download("上传准备状态缺失".to_owned()))?;
+        self.commit_prepared_upload(prepared).await
+    }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| CoreError::Download(format!("初始化 HTTP 客户端失败: {e}")))?;
+    // ---- Cloud Object Browser ----
 
-        let mut resp = client
-            .get(trimmed)
-            .send()
-            .await
-            .map_err(|e| CoreError::Download(format!("请求失败: {e}")))?;
+    /// Lists folders and objects directly under `prefix` for the given (or default) S3 profile.
+    pub async fn list_cloud_objects(
+        &self,
+        profile_id: Option<&str>,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<CloudObject>, CoreError> {
+        let profile = self.resolve_profile(profile_id)?;
+        profile.validate()?;
+        Ok(list_objects(&profile, prefix, limit).await?)
+    }
 
-        if !resp.status().is_success() {
-            return Err(CoreError::Download(format!(
-                "服务器返回异常状态码: {}",
-                resp.status()
+    /// Deletes an object directly from the remote S3 bucket.
+    pub async fn delete_cloud_object(
+        &self,
+        profile_id: Option<&str>,
+        key: &str,
+    ) -> Result<(), CoreError> {
+        let profile = self.resolve_profile(profile_id)?;
+        profile.validate()?;
+        Ok(delete_object(&profile, key).await?)
+    }
+
+    /// Imports an existing cloud S3 object into the local Gallery database (deduplicated by
+    /// `(profile_id, object_key)`).
+    pub async fn sync_cloud_object_to_gallery(
+        &self,
+        profile_id: Option<&str>,
+        key: &str,
+        size: u64,
+    ) -> Result<GalleryItem, CoreError> {
+        let profile = self.resolve_profile(profile_id)?;
+        let clean_key = key.trim().trim_start_matches('/');
+        if clean_key.is_empty() {
+            return Err(CoreError::Storage(StorageError::InvalidConfig(
+                "对象路径不能为空".to_owned(),
             )));
         }
 
-        if let Some(len) = resp.content_length() {
-            if len > MAX_REMOTE_IMAGE_BYTES as u64 {
-                return Err(CoreError::Download(format!(
-                    "远程图片体积超过 50 MB 上限（{:.1} MB）",
-                    len as f64 / (1024.0 * 1024.0)
-                )));
-            }
-        }
-
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_owned());
-
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| CoreError::Download(format!("读取响应内容失败: {e}")))?
+        if let Some(existing) = self
+            .store
+            .find_upload_by_object_key(&profile.id, clean_key)?
         {
-            if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
-                return Err(CoreError::Download(
-                    "远程图片体积超过 50 MB 上限".to_owned(),
-                ));
+            return Ok(existing);
+        }
+
+        let public_url = build_public_url(&profile, clean_key);
+        let original_name = clean_key
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .map(percent_decode)
+            .unwrap_or_else(|| clean_key.to_owned());
+        let format_label = infer_format_label_from_filename(&original_name);
+
+        let item = GalleryItem {
+            id: Uuid::new_v4().to_string(),
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            object_key: clean_key.to_owned(),
+            public_url,
+            original_name,
+            original_format: format_label.clone(),
+            original_size: size as i64,
+            uploaded_format: format_label,
+            uploaded_size: size as i64,
+            width: 0,
+            height: 0,
+            thumb_path: None,
+            thumb_uri: None,
+            sha256: String::new(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let inserted = self.store.upsert_upload_if_missing(&item)?;
+        if !inserted {
+            if let Some(existing) = self
+                .store
+                .find_upload_by_object_key(&profile.id, clean_key)?
+            {
+                return Ok(existing);
             }
-            bytes.extend_from_slice(&chunk);
+        }
+        Ok(item)
+    }
+
+    // ---- Backup / Restore & S3 Gallery Cloud Sync ----
+
+    /// Exports settings, S3 profiles (with optional secrets stripping), and all gallery records
+    /// to a portable JSON backup bundle.
+    pub fn export_backup(
+        &self,
+        file_path: &str,
+        include_secrets: bool,
+    ) -> Result<BackupReport, CoreError> {
+        let path = decode_file_uri_or_path(file_path);
+        let settings = self.store.load_settings()?;
+        let mut profiles = self.store.list_profiles()?;
+        if !include_secrets {
+            for p in &mut profiles {
+                p.secret_access_key.clear();
+            }
+        }
+        let mut uploads = self.store.list_all_uploads()?;
+        for item in &mut uploads {
+            item.thumb_path = None;
+            item.thumb_uri = None;
         }
 
-        if bytes.is_empty() {
-            return Err(CoreError::Download("下载到的图片内容为空".to_owned()));
+        let profiles_count = profiles.len();
+        let uploads_count = uploads.len();
+
+        let bundle = BackupBundle {
+            version: 1,
+            exported_at: chrono::Utc::now().to_rfc3339(),
+            settings,
+            profiles,
+            uploads,
+        };
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| CoreError::Io {
+                    path: parent.display().to_string(),
+                    message: e.to_string(),
+                })?;
+            }
         }
 
-        let filename = derive_filename_from_url(trimmed, content_type.as_deref(), &bytes);
-        self.upload_bytes(bytes, &filename, profile_id, link_format_override)
-            .await
+        let json = serde_json::to_string_pretty(&bundle)
+            .map_err(|e| CoreError::Import(format!("序列化备份数据失败: {e}")))?;
+        fs::write(&path, json).map_err(|e| CoreError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+
+        Ok(BackupReport {
+            profiles_imported: profiles_count,
+            uploads_imported: uploads_count,
+            settings_restored: true,
+        })
+    }
+
+    /// Restores settings, profiles (preserving existing stored secrets when imported profile
+    /// omits `secretAccessKey` for the same `id`), and merges uploads via `upsert_upload_if_missing`.
+    pub fn import_backup(&self, file_path: &str) -> Result<BackupReport, CoreError> {
+        let path = decode_file_uri_or_path(file_path);
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            CoreError::Import(format!("无法读取备份文件 ({}): {e}", path.display()))
+        })?;
+        let bundle: BackupBundle = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|e| CoreError::Import(format!("备份文件 JSON 格式无效: {e}")))?;
+
+        self.store.save_settings(&bundle.settings)?;
+
+        let mut profiles_imported = 0usize;
+        for mut profile in bundle.profiles {
+            if profile.secret_access_key.trim().is_empty() && !profile.id.trim().is_empty() {
+                if let Some(existing) = self.store.get_profile(&profile.id)? {
+                    if !existing.secret_access_key.is_empty() {
+                        profile.secret_access_key = existing.secret_access_key;
+                    }
+                }
+            }
+            self.save_profile(profile)?;
+            profiles_imported += 1;
+        }
+
+        let mut uploads_imported = 0usize;
+        for mut item in bundle.uploads {
+            item.thumb_path = None;
+            item.thumb_uri = None;
+            if self.store.upsert_upload_if_missing(&item)? {
+                uploads_imported += 1;
+            }
+        }
+
+        Ok(BackupReport {
+            profiles_imported,
+            uploads_imported,
+            settings_restored: true,
+        })
+    }
+
+    /// Two-way merges local Gallery items with `.rpic-sync/gallery-index.json` stored on S3.
+    pub async fn sync_gallery_with_s3(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<SyncReport, CoreError> {
+        let profile = self.resolve_profile(profile_id)?;
+        profile.validate()?;
+
+        let remote_bytes = get_object_bytes(&profile, REMOTE_GALLERY_SYNC_KEY).await?;
+        let remote_items: Vec<GalleryItem> = match remote_bytes {
+            Some(bytes) if !bytes.is_empty() => {
+                let payload: RemoteGalleryPayload = serde_json::from_slice(&bytes)
+                    .map_err(|e| CoreError::Import(format!("云端相册索引格式无效: {e}")))?;
+                match payload {
+                    RemoteGalleryPayload::Wrapped(idx) => idx.uploads,
+                    RemoteGalleryPayload::Plain(list) => list,
+                }
+            }
+            _ => Vec::new(),
+        };
+
+        let mut remote_ids: HashSet<String> = HashSet::with_capacity(remote_items.len());
+        let mut remote_keys: HashSet<(String, String)> = HashSet::with_capacity(remote_items.len());
+        let mut pulled_count = 0usize;
+
+        for mut remote_item in remote_items {
+            remote_ids.insert(remote_item.id.clone());
+            remote_keys.insert((
+                remote_item.profile_id.clone(),
+                remote_item.object_key.clone(),
+            ));
+            remote_item.thumb_path = None;
+            remote_item.thumb_uri = None;
+            if self.store.upsert_upload_if_missing(&remote_item)? {
+                pulled_count += 1;
+            }
+        }
+
+        let all_local = self.store.list_all_uploads()?;
+        let mut merged = Vec::with_capacity(all_local.len());
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(all_local.len());
+        let mut seen_keys: HashSet<(String, String)> = HashSet::with_capacity(all_local.len());
+        let mut pushed_count = 0usize;
+
+        for mut item in all_local {
+            let key_pair = (item.profile_id.clone(), item.object_key.clone());
+            if !seen_ids.insert(item.id.clone()) || !seen_keys.insert(key_pair.clone()) {
+                continue;
+            }
+            if !remote_ids.contains(&item.id) && !remote_keys.contains(&key_pair) {
+                pushed_count += 1;
+            }
+            item.thumb_path = None;
+            item.thumb_uri = None;
+            merged.push(item);
+        }
+
+        let total_count = merged.len();
+        let index = RemoteGalleryIndex {
+            version: 1,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            uploads: merged,
+        };
+        let payload_bytes = serde_json::to_vec(&index)
+            .map_err(|e| CoreError::Import(format!("序列化云端同步索引失败: {e}")))?;
+
+        let mut sync_profile = profile;
+        sync_profile.cache_control = "no-cache".to_owned();
+        put_object(
+            &sync_profile,
+            REMOTE_GALLERY_SYNC_KEY,
+            payload_bytes,
+            "application/json",
+        )
+        .await?;
+
+        Ok(SyncReport {
+            pushed_count,
+            pulled_count,
+            total_count,
+            remote_key: REMOTE_GALLERY_SYNC_KEY.to_owned(),
+        })
     }
 
     /// Imports S3-compatible profiles from a PicList or PicGo `data.json` file path or raw JSON text.
@@ -497,6 +924,7 @@ pub fn render_path_template(
     filename_stem: &str,
     ext: &str,
     md5_hex: &str,
+    sha256_hex: &str,
     hash8: &str,
 ) -> String {
     let tpl = if template.trim().is_empty() {
@@ -512,6 +940,8 @@ pub fn render_path_template(
     let safe_name = sanitize_filename(filename_stem);
     let uuid_short = Uuid::new_v4().simple().to_string();
     let md5_16 = &md5_hex[..md5_hex.len().min(16)];
+    let sha256_32 = &sha256_hex[..sha256_hex.len().min(32)];
+    let sha256_16 = &sha256_hex[..sha256_hex.len().min(16)];
     let clean_ext = ext.trim_start_matches('.');
 
     tpl.replace("{year}", &year)
@@ -526,11 +956,112 @@ pub fn render_path_template(
         .replace("{MD5}", md5_hex)
         .replace("{md5_16}", md5_16)
         .replace("{MD5_16}", md5_16)
+        .replace("{sha256}", sha256_hex)
+        .replace("{SHA256}", sha256_hex)
+        .replace("{sha256_32}", sha256_32)
+        .replace("{SHA256_32}", sha256_32)
+        .replace("{sha256_16}", sha256_16)
+        .replace("{SHA256_16}", sha256_16)
         .replace("{hash8}", hash8)
         .replace("{filename}", &safe_name)
         .replace("{ext}", clean_ext)
         .trim_start_matches('/')
         .to_owned()
+}
+
+fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn download_remote_image(url: &str) -> Result<(Vec<u8>, String), CoreError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(CoreError::Download(
+            "仅支持 http:// 或 https:// 图片链接".to_owned(),
+        ));
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| CoreError::Download(format!("初始化 HTTP 客户端失败: {e}")))?;
+
+    let mut resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|e| CoreError::Download(format!("请求失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(CoreError::Download(format!(
+            "服务器返回异常状态码: {}",
+            resp.status()
+        )));
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len > MAX_REMOTE_IMAGE_BYTES as u64 {
+            return Err(CoreError::Download(format!(
+                "远程图片体积超过 50 MB 上限（{:.1} MB）",
+                len as f64 / (1024.0 * 1024.0)
+            )));
+        }
+    }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned());
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CoreError::Download(format!("读取响应内容失败: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
+            return Err(CoreError::Download(
+                "远程图片体积超过 50 MB 上限".to_owned(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    if bytes.is_empty() {
+        return Err(CoreError::Download("下载到的图片内容为空".to_owned()));
+    }
+
+    let filename = derive_filename_from_url(trimmed, content_type.as_deref(), &bytes);
+    Ok((bytes, filename))
+}
+
+fn infer_format_label_from_filename(name: &str) -> String {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "PNG".to_owned(),
+        "jpg" | "jpeg" => "JPEG".to_owned(),
+        "webp" => "WebP".to_owned(),
+        "avif" => "AVIF".to_owned(),
+        "gif" => "GIF".to_owned(),
+        "svg" => "SVG".to_owned(),
+        "bmp" => "BMP".to_owned(),
+        "tif" | "tiff" => "TIFF".to_owned(),
+        "ico" => "ICO".to_owned(),
+        "heic" | "heif" => "HEIC".to_owned(),
+        "" => "FILE".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
 }
 
 pub fn format_link(format: &str, url: &str, alt: &str, custom_template: &str) -> String {
@@ -614,7 +1145,7 @@ fn is_image_extension(path: &Path) -> bool {
         .to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "avif" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico"
+        "png" | "jpg" | "jpeg" | "webp" | "avif" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico" | "heic" | "heif"
     )
 }
 
@@ -894,8 +1425,7 @@ fn convert_piclist_path_template(raw: &str) -> String {
         .replace("{fileName}", "{filename}")
         .replace("{extName}", "{ext}")
         .replace("{md5-16}", "{md5_16}")
-        .replace("{sha256-n}", "{hash8}")
-        .replace("{sha256}", "{hash8}")
+        .replace("{sha256-n}", "{sha256_16}")
         .replace("{rand:6}", "{hash8}")
         .replace("{rand:8}", "{hash8}");
 
@@ -904,6 +1434,9 @@ fn convert_piclist_path_template(raw: &str) -> String {
         || converted.contains("{uuid}")
         || converted.contains("{md5}")
         || converted.contains("{md5_16}")
+        || converted.contains("{sha256}")
+        || converted.contains("{sha256_16}")
+        || converted.contains("{sha256_32}")
     {
         converted
     } else {
@@ -972,6 +1505,7 @@ fn map_piclist_entry(kind: &str, obj: &Map<String, Value>) -> Option<S3Profile> 
                 custom_domain,
                 path_template: convert_piclist_path_template(&upload_path),
                 url_suffix,
+                cache_control: rpic_storage::default_cache_control(),
                 is_default: false,
             }
         }
@@ -1020,6 +1554,7 @@ fn map_piclist_entry(kind: &str, obj: &Map<String, Value>) -> Option<S3Profile> 
                 custom_domain,
                 path_template: convert_piclist_path_template(&path),
                 url_suffix,
+                cache_control: rpic_storage::default_cache_control(),
                 is_default: false,
             }
         }
@@ -1067,6 +1602,7 @@ fn map_piclist_entry(kind: &str, obj: &Map<String, Value>) -> Option<S3Profile> 
                 custom_domain,
                 path_template: convert_piclist_path_template(&path),
                 url_suffix,
+                cache_control: rpic_storage::default_cache_control(),
                 is_default: false,
             }
         }
@@ -1106,6 +1642,7 @@ fn map_piclist_entry(kind: &str, obj: &Map<String, Value>) -> Option<S3Profile> 
                 custom_domain,
                 path_template: convert_piclist_path_template(&path),
                 url_suffix,
+                cache_control: rpic_storage::default_cache_control(),
                 is_default: false,
             }
         }
@@ -1122,13 +1659,28 @@ mod tests {
     #[test]
     fn renders_path_template_cleanly() {
         let md5 = "d41d8cd98f00b204e9800998ecf8427e";
+        let sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         // Default YYYY/MM/DD/MD5.ext (no original filename kept)
-        let default_key = render_path_template("", "CafeStella_screenshot_2025", "avif", md5, "a1b2c3d4");
+        let default_key = render_path_template(
+            "",
+            "CafeStella_screenshot_2025",
+            "avif",
+            md5,
+            sha256,
+            "a1b2c3d4",
+        );
         assert!(default_key.ends_with("/d41d8cd98f00b204e9800998ecf8427e.avif"));
         assert!(!default_key.contains("CafeStella"));
 
         // Uppercase alias support {YYYY}/{MM}/{DD}/{MD5}.{ext}
-        let upper_key = render_path_template("{YYYY}/{MM}/{DD}/{MD5}.{ext}", "ignored", "webp", md5, "a1b2c3d4");
+        let upper_key = render_path_template(
+            "{YYYY}/{MM}/{DD}/{MD5}.{ext}",
+            "ignored",
+            "webp",
+            md5,
+            sha256,
+            "a1b2c3d4",
+        );
         assert_eq!(upper_key.split('/').count(), 4);
         assert!(upper_key.ends_with("/d41d8cd98f00b204e9800998ecf8427e.webp"));
 
@@ -1138,10 +1690,29 @@ mod tests {
             "my photo (1)",
             "webp",
             md5,
+            sha256,
             "a1b2c3d4",
         );
         assert!(custom_key.starts_with("img/"));
         assert!(custom_key.ends_with("/a1b2c3d4_my_photo__1.webp"));
+    }
+
+    #[test]
+    fn renders_sha256_path_template_tokens() {
+        let md5 = "d41d8cd98f00b204e9800998ecf8427e";
+        let sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        let k_full = render_path_template("{year}/{sha256}.{ext}", "img", "webp", md5, sha256, "a1b2c3d4");
+        assert!(k_full.ends_with(&format!("/{sha256}.webp")));
+
+        let k_upper = render_path_template("{SHA256}.{ext}", "img", "avif", md5, sha256, "a1b2c3d4");
+        assert_eq!(k_upper, format!("{sha256}.avif"));
+
+        let k_32 = render_path_template("p/{sha256_32}/{SHA256_32}.{ext}", "img", "png", md5, sha256, "a1b2c3d4");
+        assert_eq!(k_32, format!("p/{}/{}.png", &sha256[..32], &sha256[..32]));
+
+        let k_16 = render_path_template("{sha256_16}-{SHA256_16}.{ext}", "img", "jpg", md5, sha256, "a1b2c3d4");
+        assert_eq!(k_16, format!("{}-{}.jpg", &sha256[..16], &sha256[..16]));
     }
 
     #[test]
@@ -1175,6 +1746,7 @@ mod tests {
                 custom_domain: "https://img.example.com".into(),
                 path_template: rpic_storage::default_path_template(),
                 url_suffix: String::new(),
+                cache_control: rpic_storage::default_cache_control(),
                 is_default: true,
             })
             .unwrap();
@@ -1388,6 +1960,146 @@ mod tests {
         assert_eq!(core2.list_profiles().unwrap().len(), 6);
 
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir2);
+    }
+
+    #[tokio::test]
+    async fn prepare_upload_bytes_compresses_and_handles_dedup() {
+        let dir = std::env::temp_dir().join(format!("rpic-core-prepare-{}", Uuid::new_v4()));
+        let core = RpicCore::open_in(dir.clone(), false).unwrap();
+
+        let profile = core
+            .save_profile(S3Profile {
+                id: "p-prep".into(),
+                name: "Prep S3".into(),
+                endpoint: "https://s3.example.com".into(),
+                region: "us-east-1".into(),
+                bucket: "bucket".into(),
+                access_key_id: "ak".into(),
+                secret_access_key: "sk".into(),
+                force_path_style: true,
+                custom_domain: "https://cdn.example.com".into(),
+                path_template: rpic_storage::default_path_template(),
+                url_suffix: String::new(),
+                cache_control: rpic_storage::default_cache_control(),
+                is_default: true,
+            })
+            .unwrap();
+
+        // Build a small valid PNG in memory
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 120, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let (info, prepared) = core
+            .prepare_upload_bytes(png_bytes.clone(), "demo.png", Some(&profile.id), Some("markdown"))
+            .await
+            .unwrap();
+
+        assert!(!info.was_deduplicated);
+        assert!(info.deduplicated_outcome.is_none());
+        assert!(!info.prepared_id.is_empty());
+        assert_eq!(info.original_name, "demo.png");
+        assert_eq!(info.width, 32);
+        assert_eq!(info.height, 24);
+        assert!(prepared.is_some());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sync_cloud_object_and_backup_restore_preserve_secrets() {
+        let dir1 = std::env::temp_dir().join(format!("rpic-core-backup-1-{}", Uuid::new_v4()));
+        let dir2 = std::env::temp_dir().join(format!("rpic-core-backup-2-{}", Uuid::new_v4()));
+        let core1 = RpicCore::open_in(dir1.clone(), false).unwrap();
+
+        let profile = core1
+            .save_profile(S3Profile {
+                id: "p-sync".into(),
+                name: "Cloud S3".into(),
+                endpoint: "https://s3.example.com".into(),
+                region: "auto".into(),
+                bucket: "media".into(),
+                access_key_id: "ak-1".into(),
+                secret_access_key: "super-secret-value".into(),
+                force_path_style: true,
+                custom_domain: "https://cdn.example.com".into(),
+                path_template: rpic_storage::default_path_template(),
+                url_suffix: String::new(),
+                cache_control: "public, max-age=3600".into(),
+                is_default: true,
+            })
+            .unwrap();
+
+        // Sync cloud object into gallery (and verify idempotency)
+        let synced = core1
+            .sync_cloud_object_to_gallery(Some(&profile.id), "2026/05/photo.avif", 12345)
+            .await
+            .unwrap();
+        assert_eq!(synced.public_url, "https://cdn.example.com/2026/05/photo.avif");
+        assert_eq!(synced.original_name, "photo.avif");
+        assert_eq!(synced.uploaded_format, "AVIF");
+        assert_eq!(synced.uploaded_size, 12345);
+
+        let synced_again = core1
+            .sync_cloud_object_to_gallery(Some(&profile.id), "2026/05/photo.avif", 12345)
+            .await
+            .unwrap();
+        assert_eq!(synced_again.id, synced.id);
+        assert_eq!(core1.gallery_count().unwrap(), 1);
+
+        // Export backup without secrets
+        let backup_file = dir1.join("rpic-backup.json");
+        let export_report = core1
+            .export_backup(&backup_file.to_string_lossy(), false)
+            .unwrap();
+        assert_eq!(export_report.profiles_imported, 1);
+        assert_eq!(export_report.uploads_imported, 1);
+        let raw_backup = fs::read_to_string(&backup_file).unwrap();
+        assert!(!raw_backup.contains("super-secret-value"));
+
+        // Pre-populate core2 with the same profile id + existing secret, then import backup
+        let core2 = RpicCore::open_in(dir2.clone(), false).unwrap();
+        core2
+            .save_profile(S3Profile {
+                id: "p-sync".into(),
+                name: "Old Name".into(),
+                endpoint: "https://s3.example.com".into(),
+                region: "auto".into(),
+                bucket: "media".into(),
+                access_key_id: "ak-1".into(),
+                secret_access_key: "existing-local-secret".into(),
+                force_path_style: true,
+                custom_domain: String::new(),
+                path_template: rpic_storage::default_path_template(),
+                url_suffix: String::new(),
+                cache_control: rpic_storage::default_cache_control(),
+                is_default: true,
+            })
+            .unwrap();
+
+        let import_report = core2
+            .import_backup(&backup_file.to_string_lossy())
+            .unwrap();
+        assert!(import_report.settings_restored);
+        assert_eq!(import_report.profiles_imported, 1);
+        assert_eq!(import_report.uploads_imported, 1);
+
+        // Secret from core2 must be preserved even though backup had empty secret
+        let restored_profile = core2.store().get_profile("p-sync").unwrap().unwrap();
+        assert_eq!(restored_profile.name, "Cloud S3");
+        assert_eq!(restored_profile.cache_control, "public, max-age=3600");
+        assert_eq!(restored_profile.secret_access_key, "existing-local-secret");
+
+        // Second import skips already-present upload
+        let import_again = core2
+            .import_backup(&backup_file.to_string_lossy())
+            .unwrap();
+        assert_eq!(import_again.uploads_imported, 0);
+
+        let _ = fs::remove_dir_all(dir1);
         let _ = fs::remove_dir_all(dir2);
     }
 }

@@ -17,7 +17,8 @@ use std::process::ExitCode;
 
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 use rpic_compress::{
-    build_sample_hdr_png, compress_image, detect_hdr_info, CompressOptions, HdrMode, TargetFormat,
+    build_sample_hdr_png, compress_image, detect_hdr_info, CompressOptions, HdrChroma, HdrMode,
+    TargetFormat,
 };
 use rpic_core::RpicCore;
 
@@ -47,7 +48,7 @@ fn print_usage() {
            rpic-cli <file1> [file2 ...]\n\
          \n\
          本地压缩与 HDR 保留测试：\n\
-           rpic-cli compress <file> [--format webp|avif|jpeg|png|original] [--quality 80] [--hdr preserve|passthrough|sdr] [--out <dir>]\n\
+           rpic-cli compress <file> [--format webp|avif|jpeg|png|original] [--quality 80] [--hdr preserve|passthrough|sdr] [--hdr-chroma 420|444] [--max-kb <KB>] [--watermark <TEXT>] [--out <dir>]\n\
          \n\
          生成本地 SDR / HDR 测试样图：\n\
            rpic-cli gen-samples [output_dir]\n",
@@ -90,7 +91,7 @@ async fn run_upload(files: &[String]) -> ExitCode {
 
 fn run_compress(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("用法: rpic-cli compress <file> [--format webp|avif|jpeg|png|original] [--quality 80] [--hdr preserve|passthrough|sdr] [--out <dir>]");
+        eprintln!("用法: rpic-cli compress <file> [--format webp|avif|jpeg|png|original] [--quality 80] [--hdr preserve|passthrough|sdr] [--hdr-chroma 420|444] [--max-kb <KB>] [--watermark <TEXT>] [--out <dir>]");
         return ExitCode::FAILURE;
     }
 
@@ -135,6 +136,39 @@ fn run_compress(args: &[String]) -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
+                }
+            }
+            "--hdr-chroma" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    opts.hdr_chroma = match v.to_ascii_lowercase().as_str() {
+                        "420" | "yuv420" => HdrChroma::Yuv420,
+                        "444" | "yuv444" => HdrChroma::Yuv444,
+                        other => {
+                            eprintln!("未知 HDR 色度子采样: {other}（支持 420 或 444）");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                }
+            }
+            "--max-kb" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    match v.parse::<u32>() {
+                        Ok(0) => opts.max_file_size_kb = None,
+                        Ok(kb) => opts.max_file_size_kb = Some(kb),
+                        Err(_) => {
+                            eprintln!("无效的 --max-kb 数值: {v}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            "--watermark" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    opts.watermark.enabled = !v.trim().is_empty();
+                    opts.watermark.text = v.clone();
                 }
             }
             "--out" | "-o" => {

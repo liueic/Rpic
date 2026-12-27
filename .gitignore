@@ -1,7 +1,12 @@
 .nsh/
 target/
+dist/
+build/
+out/
 *.db
 *.db-wal
 *.db-shm
+*.msi
+*.msix
 .DS_Store
 Thumbs.db

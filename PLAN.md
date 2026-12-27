@@ -274,9 +274,25 @@ Rpic/
 - [x] 实现 **相册页（GalleryPage）**：SQLite 历史检索、格式筛选、累计节省流量统计、本地缩略图秒开网格、右侧详情预览抽屉（多格式快捷复制、浏览器打开、可选同步删 S3 云端文件）。
 - [x] 实现 **压缩与设置页（SettingsPage）**：目标格式卡片、画质/AVIF 速度滑块、最大宽度限制、EXIF 自动校正剥离、防变大保护、GIF/SVG 透传、**本地压缩试跑** 与自定义链接模板。
 
-### Phase 4：桌面体验打磨与跨平台发布
+### Phase 4：桌面体验打磨、HDR 全链路与跨平台发布
 - [x] 系统托盘（`nsh/desktop` Tray）：支持托盘提示计数、点击唤起主窗、托盘菜单快捷「粘贴剪贴板截图并上传」与退出。
-- [ ] macOS / Linux 真机专项验收与 GitHub Actions 三端自动打包流水线（Windows `.exe`/`.msi`、macOS Universal `.dmg`、Linux AppImage / `.deb`）。
+- [x] HDR / 广色域全链路保留：10-bit HDR AVIF (`rav1e` + `avif-serialize`)、16-bit HDR PNG、Ultra HDR Gain Map 保护、Display P3 WebP (`VP8X` + `ICCP`)。
+- [x] Typora 双模式接入（内置 HTTP `127.0.0.1:36677` + 独立 `rpic-cli`）、SHA-256 秒传去重与 PicList / PicGo `data.json` 一键导入。
+- [x] GitHub Actions 三端 CI 验证与自动打包流水线（`.github/workflows/ci.yml`）与 Windows 本地 Release 独立打包（`nsh package --target windows` + `rpic-cli.exe`）。
+- [ ] macOS / Linux 真机视觉专项验收（持续跟进）。
+
+### Phase 5：v2 能力跃迁（已完成）
+- [x] **S3 存储与缓存增强（`rpic-storage` / `rpic-core` / `StoragePage`）**：对象上传支持 `Cache-Control` 响应头（默认 `public, max-age=31536000, immutable` + 快捷预设 + SQLite 自动无损迁移）；路径模板新增 `{sha256}`、`{sha256_32}`、`{sha256_16}`、`{md5}`、`{md5_16}` 及一键预设。
+- [x] **Typora / PicGo HTTP 36677 协议完备化（`rpic-core::server`）**：在既有 JSON `list` 基础上，新增空请求体/`{}`/`{"list":[]}` 自动读取剪贴板图片上传（`arboard`）与纯 Rust `multipart/form-data` 单/多文件二进制上传（最高 50 MiB）。
+- [x] **压缩引擎 v2（`rpic-compress` / `rpic-cli` / `SettingsPage`）**：
+  - 10-bit HDR AVIF 色度子采样可选 `4:2:0`（默认，快且小）与 `4:4:4`（锐利文字）；
+  - 目标体积上限（`maxFileSizeKb` / `--max-kb`，有界二分画质 + 渐进降采样）；
+  - 纯 Rust 图片文字水印（`ab_glyph` + 位图回退，6 种位置、透明度/字号/颜色、16-bit HDR 与 HDR PNG 元数据块保留）；
+  - HEIC / HEIF 系统原生解码回退（Windows WIC / macOS `sips` / Linux `heif-convert` 或 `ffmpeg`）。
+- [x] **相册原生虚拟化分页（`GalleryPage`）**：升级为 NSH 原生 `<List>` 虚拟网格 + `PAGE_SIZE = 60` 增量分页、自适应列数、多选批量复制/删除与灯箱临近末尾预取。
+- [x] **云端存储桶浏览器（`CloudBrowserPage` + `AppShell` 5 视图）**：支持 S3 前缀目录浏览、缩略图预览、复制外链、两步删除以及单图/整目录同步到本地相册。
+- [x] **两阶段可取消上传与置顶悬浮上传小窗（`UploadPage` / `MiniDropWindow` / `rpic-native`）**：拆分「压缩处理中…」与「上传中…」阶段，支持单任务即时取消与重试；新增紧凑置顶悬浮上传小窗（支持拖入文件/文件夹/URL 与点击粘贴剪贴板）。
+- [x] **开机自启、启动静默托盘与配置备份/S3 相册双向同步（`App.tsx` / `SettingsPage` / `rpic-core`）**：接入 `Application.setLaunchAtLogin` 与启动最小化托盘；支持 JSON 配置与相册备份恢复（默认隐藏密钥并安全保留旧密钥）以及基于 `.rpic-sync/gallery-index.json` 的 S3 相册双向合并同步。
 
 ---
 

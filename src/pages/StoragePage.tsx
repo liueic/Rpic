@@ -2,6 +2,7 @@ import { Scroll, signal, Text, token, View } from "nsh";
 import { Button } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
 import {
+  DEFAULT_CACHE_CONTROL,
   RpicApi,
   S3_PROVIDER_PRESETS,
   type S3Profile,
@@ -31,9 +32,17 @@ const DEFAULT_PATH_TEMPLATE = "{year}/{month}/{day}/{md5}.{ext}";
 const PATH_TEMPLATE_PRESETS: { label: string; template: string }[] = [
   { label: "YYYY/MM/DD/MD5（默认）", template: "{year}/{month}/{day}/{md5}.{ext}" },
   { label: "YYYY/MM/MD5短码", template: "{year}/{month}/{md5_16}.{ext}" },
+  { label: "YYYY/MM/DD/SHA256(16)", template: "{year}/{month}/{day}/{sha256_16}.{ext}" },
+  { label: "YYYY/MM/DD/SHA256(32)", template: "{year}/{month}/{day}/{sha256_32}.{ext}" },
   { label: "YYYY/MM/DD/UUID", template: "{year}/{month}/{day}/{uuid}.{ext}" },
   { label: "YYYY/MM/时间戳+短码", template: "{year}/{month}/{timestamp}_{hash8}.{ext}" },
   { label: "仅 MD5 平铺", template: "{md5}.{ext}" },
+];
+
+const CACHE_CONTROL_PRESETS: { label: string; value: string }[] = [
+  { label: "1 年强缓存 (推荐)", value: DEFAULT_CACHE_CONTROL },
+  { label: "7 天缓存", value: "public, max-age=604800" },
+  { label: "不设置", value: "" },
 ];
 
 function emptyDraft(): S3ProfileInput {
@@ -49,6 +58,7 @@ function emptyDraft(): S3ProfileInput {
     customDomain: "",
     pathTemplate: DEFAULT_PATH_TEMPLATE,
     urlSuffix: "",
+    cacheControl: DEFAULT_CACHE_CONTROL,
     isDefault: false,
   };
 }
@@ -82,6 +92,7 @@ export function StoragePage(props: StoragePageProps) {
       customDomain: p.customDomain,
       pathTemplate: p.pathTemplate || DEFAULT_PATH_TEMPLATE,
       urlSuffix: p.urlSuffix,
+      cacheControl: p.cacheControl ?? DEFAULT_CACHE_CONTROL,
       isDefault: p.isDefault,
     });
     editingHasSavedSecret.set(p.hasSecret);
@@ -414,6 +425,17 @@ export function StoragePage(props: StoragePageProps) {
                             {`公开域名: ${profile().customDomain}`}
                           </Text>
                         </If>
+                        <If when={(profile().cacheControl ?? "").trim().length > 0}>
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: token("muted-foreground"),
+                              numberOfLines: 1,
+                            }}
+                          >
+                            {`Cache-Control: ${profile().cacheControl}`}
+                          </Text>
+                        </If>
                       </View>
                     </View>
 
@@ -617,7 +639,7 @@ export function StoragePage(props: StoragePageProps) {
 
               <FluentTextBox
                 label="对象路径模板（支持自定义）"
-                hint="可用变量：{year}/{YYYY} {month}/{MM} {day}/{DD} {md5}/{MD5} {md5_16} {uuid} {timestamp} {hash8} {filename} {ext}"
+                hint="可用变量：{year}/{YYYY} {month}/{MM} {day}/{DD} {md5}/{MD5} {md5_16} {sha256} {sha256_32} {sha256_16} {uuid} {timestamp} {hash8} {filename} {ext}"
                 value={draft().pathTemplate}
                 onChange={(v) => updateField("pathTemplate", v)}
               />
@@ -638,6 +660,62 @@ export function StoragePage(props: StoragePageProps) {
                   {`路径预览：${previewKey()}`}
                 </Text>
               </View>
+
+              <View style={{ gap: 6, marginTop: 4 }}>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: token("foreground") }}>
+                  Cache-Control 预设
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <Each of={CACHE_CONTROL_PRESETS} key={(p) => p.label}>
+                    {(preset) => {
+                      const active = () => (draft().cacheControl ?? "") === preset().value;
+                      return (
+                        <Button
+                          selected={active()}
+                          onPress={() => updateField("cacheControl", preset().value)}
+                          style={{
+                            height: 26,
+                            paddingHorizontal: 10,
+                            borderRadius: 4,
+                            backgroundColor: active()
+                              ? token("primary")
+                              : getFluentPalette().controlBg,
+                            borderWidth: 1,
+                            borderColor: active()
+                              ? token("primary")
+                              : getFluentPalette().controlBorder,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            cursor: "pointer",
+                            transitionProperty: "background-color, transform",
+                            transitionDuration: "120ms",
+                            transitionTimingFunction: FLUENT_EASE,
+                          }}
+                          activeStyle={{ scale: 0.97 }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active() ? "600" : "400",
+                              color: active() ? token("primary-foreground") : token("foreground"),
+                            }}
+                          >
+                            {preset().label}
+                          </Text>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </View>
+
+              <FluentTextBox
+                label="Cache-Control 缓存响应头"
+                placeholder="例如：public, max-age=31536000, immutable（留空则不设置）"
+                hint="上传对象时写入 S3 Cache-Control 响应头，控制 CDN 与浏览器缓存策略"
+                value={draft().cacheControl ?? ""}
+                onChange={(v) => updateField("cacheControl", v)}
+              />
             </FluentCard>
 
             {/* Footer Action Buttons */}

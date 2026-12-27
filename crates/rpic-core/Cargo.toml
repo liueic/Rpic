@@ -8,7 +8,9 @@ publish = false
 rpic-compress = { path = "../rpic-compress" }
 rpic-storage = { path = "../rpic-storage" }
 rpic-gallery = { path = "../rpic-gallery" }
+arboard = "3"
 chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

@@ -73,6 +73,12 @@ pub struct AppSettings {
     pub enable_notifications: bool,
     #[serde(default)]
     pub deduplicate_by_sha256: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default)]
+    pub start_minimized_to_tray: bool,
+    #[serde(default)]
+    pub show_mini_drop_window: bool,
 }
 
 fn default_link_format() -> String {
@@ -102,6 +108,9 @@ impl Default for AppSettings {
             global_shortcut: default_global_shortcut(),
             enable_notifications: true,
             deduplicate_by_sha256: false,
+            launch_at_login: false,
+            start_minimized_to_tray: false,
+            show_mini_drop_window: false,
         }
     }
 }
@@ -195,6 +204,7 @@ impl GalleryStore {
             CREATE INDEX IF NOT EXISTS idx_uploads_created ON uploads(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_uploads_profile ON uploads(profile_id);
             CREATE INDEX IF NOT EXISTS idx_uploads_profile_sha256 ON uploads(profile_id, sha256);
+            CREATE INDEX IF NOT EXISTS idx_uploads_profile_object_key ON uploads(profile_id, object_key);
 
             CREATE TABLE IF NOT EXISTS profiles (
                 id TEXT PRIMARY KEY,
@@ -208,6 +218,7 @@ impl GalleryStore {
                 custom_domain TEXT NOT NULL DEFAULT '',
                 path_template TEXT NOT NULL,
                 url_suffix TEXT NOT NULL DEFAULT '',
+                cache_control TEXT NOT NULL DEFAULT 'public, max-age=31536000, immutable',
                 is_default INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
@@ -222,6 +233,26 @@ impl GalleryStore {
             WHERE path_template = 'rpic/{year}/{month}/{hash8}_{filename}.{ext}';
             "#,
         )?;
+
+        let has_cache_control = {
+            let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "cache_control" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_cache_control {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN cache_control TEXT NOT NULL DEFAULT 'public, max-age=31536000, immutable'",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -310,6 +341,105 @@ impl GalleryStore {
         .map_err(GalleryError::Db)
     }
 
+    pub fn find_upload_by_object_key(
+        &self,
+        profile_id: &str,
+        object_key: &str,
+    ) -> Result<Option<GalleryItem>, GalleryError> {
+        if profile_id.trim().is_empty() || object_key.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connect()?;
+        conn.query_row(
+            r#"
+            SELECT id, profile_id, profile_name, object_key, public_url,
+                   original_name, original_format, original_size,
+                   uploaded_format, uploaded_size, width, height,
+                   thumb_path, sha256, created_at
+            FROM uploads
+            WHERE profile_id = ?1 AND object_key = ?2
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+            params![profile_id, object_key],
+            row_to_gallery_item,
+        )
+        .optional()
+        .map_err(GalleryError::Db)
+    }
+
+    /// Returns all uploads ordered by `created_at DESC` without pagination limit (for export/sync).
+    pub fn list_all_uploads(&self) -> Result<Vec<GalleryItem>, GalleryError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, profile_id, profile_name, object_key, public_url,
+                   original_name, original_format, original_size,
+                   uploaded_format, uploaded_size, width, height,
+                   thumb_path, sha256, created_at
+            FROM uploads
+            ORDER BY created_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_gallery_item)?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r?);
+        }
+        Ok(items)
+    }
+
+    /// Inserts `item` if no existing record matches its `id` or `(profile_id, object_key)`.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if skipped as duplicate.
+    pub fn upsert_upload_if_missing(&self, item: &GalleryItem) -> Result<bool, GalleryError> {
+        let conn = self.connect()?;
+        let exists: bool = conn
+            .query_row(
+                r#"
+                SELECT 1 FROM uploads
+                WHERE id = ?1 OR (profile_id = ?2 AND object_key = ?3)
+                LIMIT 1
+                "#,
+                params![item.id, item.profile_id, item.object_key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if exists {
+            return Ok(false);
+        }
+
+        let inserted = conn.execute(
+            r#"
+            INSERT OR IGNORE INTO uploads (
+                id, profile_id, profile_name, object_key, public_url,
+                original_name, original_format, original_size,
+                uploaded_format, uploaded_size, width, height,
+                thumb_path, sha256, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "#,
+            params![
+                item.id,
+                item.profile_id,
+                item.profile_name,
+                item.object_key,
+                item.public_url,
+                item.original_name,
+                item.original_format,
+                item.original_size,
+                item.uploaded_format,
+                item.uploaded_size,
+                item.width,
+                item.height,
+                item.thumb_path,
+                item.sha256,
+                item.created_at,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
     pub fn query_uploads(&self, query: &GalleryQuery) -> Result<Vec<GalleryItem>, GalleryError> {
         let conn = self.connect()?;
         let mut sql = String::from(
@@ -386,7 +516,7 @@ impl GalleryStore {
             r#"
             SELECT id, name, endpoint, region, bucket, access_key_id,
                    secret_fallback, force_path_style, custom_domain,
-                   path_template, url_suffix, is_default
+                   path_template, url_suffix, is_default, cache_control
             FROM profiles
             ORDER BY is_default DESC, updated_at DESC
             "#,
@@ -407,6 +537,7 @@ impl GalleryStore {
                     custom_domain: row.get(8)?,
                     path_template: row.get(9)?,
                     url_suffix: row.get(10)?,
+                    cache_control: row.get(12)?,
                     is_default: row.get::<_, i64>(11)? != 0,
                 },
                 secret_fallback,
@@ -462,8 +593,8 @@ impl GalleryStore {
             INSERT INTO profiles (
                 id, name, endpoint, region, bucket, access_key_id,
                 secret_fallback, force_path_style, custom_domain,
-                path_template, url_suffix, is_default, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                path_template, url_suffix, cache_control, is_default, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 endpoint = excluded.endpoint,
@@ -475,6 +606,7 @@ impl GalleryStore {
                 custom_domain = excluded.custom_domain,
                 path_template = excluded.path_template,
                 url_suffix = excluded.url_suffix,
+                cache_control = excluded.cache_control,
                 is_default = excluded.is_default,
                 updated_at = excluded.updated_at
             "#,
@@ -494,6 +626,7 @@ impl GalleryStore {
                     profile.path_template.clone()
                 },
                 profile.url_suffix,
+                profile.cache_control,
                 if make_default { 1i64 } else { 0i64 },
                 now,
             ],
@@ -652,12 +785,22 @@ mod tests {
             custom_domain: "https://img.example.com".into(),
             path_template: rpic_storage::default_path_template(),
             url_suffix: "".into(),
+            cache_control: "public, max-age=86400".into(),
             is_default: true,
         };
         store.save_profile(&p).unwrap();
         let list = store.list_profiles().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].secret_access_key, "sk456");
+        assert_eq!(list[0].cache_control, "public, max-age=86400");
+        assert_eq!(
+            store.get_profile("s3-1").unwrap().unwrap().cache_control,
+            "public, max-age=86400"
+        );
+        assert_eq!(
+            store.get_default_profile().unwrap().unwrap().cache_control,
+            "public, max-age=86400"
+        );
 
         let item = GalleryItem {
             id: "u1".into(),
@@ -736,7 +879,7 @@ mod tests {
         assert!(store.find_upload_by_sha256("p1", "otherhash").unwrap().is_none());
         assert!(store.find_upload_by_sha256("p1", "").unwrap().is_none());
 
-        // Legacy settings JSON missing the 4 new fields should deserialize with defaults
+        // Legacy settings JSON missing newer fields should deserialize with defaults
         let legacy_json = r#"{"defaultLinkFormat":"url","autoCopy":false}"#;
         let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.default_link_format, "url");
@@ -745,6 +888,155 @@ mod tests {
         assert_eq!(parsed.global_shortcut, "ctrl+alt+u");
         assert!(parsed.enable_notifications);
         assert!(!parsed.deduplicate_by_sha256);
+        assert!(!parsed.launch_at_login);
+        assert!(!parsed.start_minimized_to_tray);
+        assert!(!parsed.show_mini_drop_window);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_legacy_profiles_table_without_cache_control() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpic-migrate-cache-control-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rpic.db");
+
+        // Create a legacy database whose `profiles` table does not have `cache_control`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    bucket TEXT NOT NULL,
+                    access_key_id TEXT NOT NULL,
+                    secret_fallback TEXT NOT NULL DEFAULT '',
+                    force_path_style INTEGER NOT NULL DEFAULT 0,
+                    custom_domain TEXT NOT NULL DEFAULT '',
+                    path_template TEXT NOT NULL,
+                    url_suffix TEXT NOT NULL DEFAULT '',
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO profiles (
+                    id, name, endpoint, region, bucket, access_key_id,
+                    secret_fallback, force_path_style, custom_domain,
+                    path_template, url_suffix, is_default, updated_at
+                ) VALUES (
+                    'legacy-1', 'Old R2', 'https://acc.r2.cloudflarestorage.com', 'auto', 'blog',
+                    'ak', 'sk', 0, '', '{year}/{month}/{day}/{md5}.{ext}', '', 1, '2026-01-01T00:00:00Z'
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening via GalleryStore should migrate the schema safely and preserve existing rows.
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "legacy-1");
+        assert_eq!(
+            profiles[0].cache_control,
+            rpic_storage::default_cache_control()
+        );
+
+        // Updating `cache_control` (including clearing it) should persist cleanly.
+        let mut updated = profiles[0].clone();
+        updated.cache_control = "public, max-age=600".into();
+        store.save_profile(&updated).unwrap();
+        assert_eq!(
+            store.get_profile("legacy-1").unwrap().unwrap().cache_control,
+            "public, max-age=600"
+        );
+
+        // Re-opening should be idempotent (no duplicate column error).
+        let store2 = GalleryStore::open_in(dir.clone(), false).unwrap();
+        assert_eq!(
+            store2.get_default_profile().unwrap().unwrap().cache_control,
+            "public, max-age=600"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_helpers_list_all_find_by_key_and_upsert_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpic-sync-helpers-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+
+        let item1 = GalleryItem {
+            id: "sync-1".into(),
+            profile_id: "p1".into(),
+            profile_name: "R2".into(),
+            object_key: "2026/04/a.webp".into(),
+            public_url: "https://cdn.example.com/2026/04/a.webp".into(),
+            original_name: "a.png".into(),
+            original_format: "PNG".into(),
+            original_size: 1000,
+            uploaded_format: "WebP".into(),
+            uploaded_size: 200,
+            width: 100,
+            height: 100,
+            thumb_path: None,
+            thumb_uri: None,
+            sha256: "hash-a".into(),
+            created_at: "2026-04-01T10:00:00Z".into(),
+        };
+
+        assert!(store.upsert_upload_if_missing(&item1).unwrap());
+        // Same id -> skipped
+        assert!(!store.upsert_upload_if_missing(&item1).unwrap());
+
+        // Different id, same (profile_id, object_key) -> skipped
+        let dup_key = GalleryItem {
+            id: "sync-1-dup-key".into(),
+            ..item1.clone()
+        };
+        assert!(!store.upsert_upload_if_missing(&dup_key).unwrap());
+
+        // Different profile_id, same object_key -> inserted
+        let other_profile = GalleryItem {
+            id: "sync-2".into(),
+            profile_id: "p2".into(),
+            created_at: "2026-04-02T10:00:00Z".into(),
+            ..item1.clone()
+        };
+        assert!(store.upsert_upload_if_missing(&other_profile).unwrap());
+
+        // Same profile_id, different object_key -> inserted
+        let other_key = GalleryItem {
+            id: "sync-3".into(),
+            object_key: "2026/04/b.webp".into(),
+            created_at: "2026-04-03T10:00:00Z".into(),
+            ..item1.clone()
+        };
+        assert!(store.upsert_upload_if_missing(&other_key).unwrap());
+
+        // find_upload_by_object_key
+        let found = store
+            .find_upload_by_object_key("p1", "2026/04/a.webp")
+            .unwrap();
+        assert_eq!(found.as_ref().map(|i| i.id.as_str()), Some("sync-1"));
+        assert!(store
+            .find_upload_by_object_key("p1", "2026/04/missing.webp")
+            .unwrap()
+            .is_none());
+        assert!(store.find_upload_by_object_key("p1", "").unwrap().is_none());
+
+        // list_all_uploads ordered by created_at DESC
+        let all = store.list_all_uploads().unwrap();
+        let ids: Vec<&str> = all.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["sync-3", "sync-2", "sync-1"]);
 
         let _ = fs::remove_dir_all(dir);
     }
