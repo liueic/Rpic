@@ -71,6 +71,10 @@ export interface AppSettings {
   deleteRemoteByDefault: boolean;
   typoraServerEnabled: boolean;
   typoraServerPort: number;
+  closeToTray: boolean;
+  globalShortcut: string;
+  enableNotifications: boolean;
+  deduplicateBySha256: boolean;
 }
 
 export interface GalleryItem {
@@ -105,6 +109,7 @@ export interface UploadOutcome {
   formattedLink: string;
   savedPercent: number;
   wasCompressionSkipped: boolean;
+  wasDeduplicated: boolean;
   isHdrInput: boolean;
   hdrPreserved: boolean;
   hdrLabel: string | null;
@@ -214,6 +219,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   deleteRemoteByDefault: false,
   typoraServerEnabled: true,
   typoraServerPort: 36677,
+  closeToTray: true,
+  globalShortcut: "ctrl+alt+u",
+  enableNotifications: true,
+  deduplicateBySha256: false,
 };
 
 export const RpicApi = {
@@ -247,6 +256,11 @@ export const RpicApi = {
     return await RpicEngine.testProfile(JSON.stringify(profile));
   },
 
+  async importPiclistConfig(pathOrJson: string): Promise<S3Profile[]> {
+    const raw = await RpicEngine.importPiclistConfig(pathOrJson);
+    return JSON.parse(raw) as S3Profile[];
+  },
+
   async loadSettings(): Promise<AppSettings> {
     const raw = await RpicEngine.loadSettings();
     return JSON.parse(raw) as AppSettings;
@@ -277,6 +291,15 @@ export const RpicApi = {
     linkFormat: LinkFormat
   ): Promise<UploadOutcome> {
     const raw = await RpicEngine.uploadBytes(bytes, suggestedName, profileId, linkFormat);
+    return JSON.parse(raw) as UploadOutcome;
+  },
+
+  async uploadUrl(
+    url: string,
+    profileId: string,
+    linkFormat: LinkFormat
+  ): Promise<UploadOutcome> {
+    const raw = await RpicEngine.uploadUrl(url, profileId, linkFormat);
     return JSON.parse(raw) as UploadOutcome;
   },
 

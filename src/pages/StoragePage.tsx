@@ -1,5 +1,6 @@
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Button } from "nsh/base";
+import { FileDialog } from "nsh/desktop";
 import {
   RpicApi,
   S3_PROVIDER_PRESETS,
@@ -50,6 +51,7 @@ export function StoragePage(props: StoragePageProps) {
   const editingHasSavedSecret = signal(false);
   const busy = signal(false);
   const testing = signal(false);
+  const importing = signal(false);
   const feedback = signal<{ kind: "info" | "success" | "error"; message: string } | null>(null);
 
   function startCreate() {
@@ -158,6 +160,40 @@ export function StoragePage(props: StoragePageProps) {
     }
   }
 
+  async function handleImportPiclist() {
+    try {
+      const path = await FileDialog.openFile({
+        title: "选择 PicList / PicGo 配置文件 (data.json)",
+        filters: [
+          {
+            name: "PicList / PicGo 配置 (JSON)",
+            extensions: ["json"],
+          },
+        ],
+      });
+      if (!path) return;
+      importing.set(true);
+      const imported = await RpicApi.importPiclistConfig(path);
+      await props.onRefreshProfiles();
+      if (imported.length === 0) {
+        feedback.set({
+          kind: "info",
+          message: "未在该配置文件中检测到可导入的 S3 / OSS / COS / 七牛云图床配置",
+        });
+      } else {
+        const names = imported.map((p) => p.name).join("、");
+        feedback.set({
+          kind: "success",
+          message: `已成功从 PicList / PicGo 导入 ${imported.length} 个 S3 配置：${names}`,
+        });
+      }
+    } catch (err) {
+      feedback.set({ kind: "error", message: `导入 PicList / PicGo 配置失败：${String(err)}` });
+    } finally {
+      importing.set(false);
+    }
+  }
+
   const previewKey = () =>
     RpicApi.previewPathTemplate(draft().pathTemplate || DEFAULT_PATH_TEMPLATE, "screenshot", "webp");
 
@@ -187,7 +223,16 @@ export function StoragePage(props: StoragePageProps) {
                 />
               }
             >
-              <FluentButton variant="accent" icon="add" label="新建 S3 配置" onPress={startCreate} />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <FluentButton
+                  variant="standard"
+                  icon="download"
+                  label={importing() ? "导入中…" : "导入 PicList / PicGo"}
+                  disabled={importing()}
+                  onPress={() => void handleImportPiclist()}
+                />
+                <FluentButton variant="accent" icon="add" label="新建 S3 配置" onPress={startCreate} />
+              </View>
             </If>
           </View>
         </View>
@@ -242,13 +287,21 @@ export function StoragePage(props: StoragePageProps) {
                   >
                     支持 AWS S3、Cloudflare R2、MinIO、阿里云 OSS (S3)、腾讯云 COS (S3)、七牛云或任何自建 S3 兼容服务
                   </Text>
-                  <FluentButton
-                    variant="accent"
-                    icon="add"
-                    label="添加第一个 S3 图床"
-                    onPress={startCreate}
-                    style={{ marginTop: 4 }}
-                  />
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 }}>
+                    <FluentButton
+                      variant="standard"
+                      icon="download"
+                      label={importing() ? "导入中…" : "导入 PicList / PicGo"}
+                      disabled={importing()}
+                      onPress={() => void handleImportPiclist()}
+                    />
+                    <FluentButton
+                      variant="accent"
+                      icon="add"
+                      label="添加第一个 S3 图床"
+                      onPress={startCreate}
+                    />
+                  </View>
                 </FluentCard>
               }
             >

@@ -1,5 +1,5 @@
-import { effect, mount, signal } from "nsh";
-import { Application, currentWindow, Tray, Window } from "nsh/desktop";
+import { cleanup, effect, lifecycle, mount, Notifications, signal, type Signal } from "nsh";
+import { Application, currentWindow, GlobalShortcut, Tray, Window, type WindowRef } from "nsh/desktop";
 import {
   DEFAULT_SETTINGS,
   RpicApi,
@@ -9,7 +9,7 @@ import {
   type TyporaServerStatus,
 } from "./src/api/rpicApi";
 import { AppShell, type NavTab } from "./src/shell/AppShell";
-import { UploadPage, type UploadTaskItem } from "./src/pages/UploadPage";
+import { UploadPage, type UploadBatchSummary, type UploadTaskItem } from "./src/pages/UploadPage";
 import { GalleryPage } from "./src/pages/GalleryPage";
 import { StoragePage } from "./src/pages/StoragePage";
 import { SettingsPage } from "./src/pages/SettingsPage";
@@ -17,14 +17,14 @@ import { usePlatformTheme } from "./src/theme/platformTheme";
 
 const engineInfo = RpicApi.engineInfo();
 
-function App() {
+function App(props: { settings: Signal<AppSettings> }) {
   usePlatformTheme();
 
   const win = currentWindow();
+  const { settings } = props;
   const activeTab = signal<NavTab>("upload");
   const profiles = signal<S3Profile[]>([]);
   const activeProfileId = signal<string>("");
-  const settings = signal<AppSettings>(DEFAULT_SETTINGS);
   const uploadTasks = signal<UploadTaskItem[]>([]);
   const galleryCount = signal<number>(0);
   const galleryRefreshToken = signal<number>(0);
@@ -71,8 +71,13 @@ function App() {
       refreshGalleryCount(),
       RpicApi.loadSettings()
         .then((s) => {
-          settings.set(s);
-          return syncTypora(s);
+          const merged: AppSettings = {
+            ...DEFAULT_SETTINGS,
+            ...s,
+            compress: { ...DEFAULT_SETTINGS.compress, ...s.compress },
+          };
+          settings.set(merged);
+          return syncTypora(merged);
         })
         .catch((err) => console.error("Failed to load settings:", err)),
     ]);
@@ -100,10 +105,106 @@ function App() {
     void handleUpdateSettings({ ...settings(), defaultLinkFormat: fmt });
   }
 
-  async function handleUploadComplete() {
+  async function handleUploadComplete(summary?: UploadBatchSummary) {
     await refreshGalleryCount();
     galleryRefreshToken.update((n) => n + 1);
+
+    if (settings().enableNotifications && summary && summary.succeededCount > 0) {
+      const dedupNote =
+        summary.deduplicatedCount > 0 ? `（含 ${summary.deduplicatedCount} 张秒传复用）` : "";
+      const copyNote = summary.autoCopied
+        ? `，${summary.linkFormat.toUpperCase()} 外链已复制`
+        : "";
+      const title =
+        summary.succeededCount === 1 && summary.firstItemName
+          ? `上传成功：${summary.firstItemName}`
+          : `已上传 ${summary.succeededCount}/${summary.totalCount} 张图片`;
+      const body = `目标「${summary.profileName}」${dedupNote}${copyNote}`;
+      try {
+        await Notifications.show({
+          id: `rpic-upload-${Date.now()}`,
+          title,
+          body,
+        });
+      } catch {
+        // Ignore gracefully when notification permission or capability is unavailable
+      }
+    }
   }
+
+  function invokeGlobalPasteUpload() {
+    activeTab.set("upload");
+    queueMicrotask(() => {
+      if (triggerPasteUpload) {
+        void triggerPasteUpload();
+      }
+    });
+  }
+
+  // Reopen app window when OS requests reopen (Dock click / second instance)
+  cleanup(
+    Application.on("reopen", () => {
+      win.show();
+      win.focus();
+    })
+  );
+
+  // Typora auto-sync: refresh gallery count & grid whenever window returns to active
+  let prevLifecycle = lifecycle();
+  effect(() => {
+    const state = lifecycle();
+    const becameActive = state === "active" && prevLifecycle !== "active";
+    prevLifecycle = state;
+    if (becameActive) {
+      queueMicrotask(() => {
+        void refreshGalleryCount();
+        galleryRefreshToken.update((n) => n + 1);
+      });
+    }
+  });
+
+  // Global hotkey registration for pasting & uploading screenshots from anywhere
+  effect(() => {
+    const shortcut = settings().globalShortcut.trim();
+    if (!shortcut || shortcut.endsWith("+")) return;
+
+    let active = true;
+    let registered = false;
+
+    try {
+      void GlobalShortcut.register(shortcut, () => {
+        if (!active) return;
+        invokeGlobalPasteUpload();
+      })
+        .then((ok) => {
+          if (!active && ok) {
+            try {
+              GlobalShortcut.unregister(shortcut);
+            } catch {
+              // ignore cleanup error
+            }
+          } else {
+            registered = ok;
+          }
+        })
+        .catch(() => {
+          // Ignore invalid keystroke or unavailable platform shortcut
+        });
+    } catch {
+      // Ignore synchronous keystroke validation error while user is typing
+    }
+
+    return () => {
+      active = false;
+      if (registered) {
+        try {
+          GlobalShortcut.unregister(shortcut);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    };
+  });
 
   // Native desktop System Tray integration
   effect(() => {
@@ -125,10 +226,9 @@ function App() {
         {
           label: "粘贴剪贴板截图并上传",
           onSelect: () => {
-            activeTab.set("upload");
             win.show();
             win.focus();
-            if (triggerPasteUpload) void triggerPasteUpload();
+            invokeGlobalPasteUpload();
           },
         },
         { type: "separator" },
@@ -189,16 +289,36 @@ function App() {
   );
 }
 
-mount(() => (
-  <Window
-    id="main"
-    title="Rpic"
-    backdrop="sidebar"
-    titleBar={{ style: "hidden", height: 44, controls: "system" }}
-    defaultSize={{ width: 1020, height: 680 }}
-    minSize={{ width: 800, height: 540 }}
-    restoreBounds
-  >
-    {App}
-  </Window>
-));
+function Root() {
+  const settings = signal<AppSettings>(DEFAULT_SETTINGS);
+  let mainWin: WindowRef | null = null;
+
+  effect(() => {
+    Application.setQuitMode(settings().closeToTray ? "explicit" : "platform");
+  });
+
+  return (
+    <Window
+      id="main"
+      title="Rpic"
+      backdrop="sidebar"
+      titleBar={{ style: "hidden", height: 44, controls: "system" }}
+      defaultSize={{ width: 1020, height: 680 }}
+      minSize={{ width: 800, height: 540 }}
+      restoreBounds
+      closeOnPress={!settings().closeToTray}
+      ref={(w) => {
+        mainWin = w;
+      }}
+      onClosePress={() => {
+        if (settings().closeToTray) {
+          (mainWin ?? Window.get("main"))?.hide();
+        }
+      }}
+    >
+      {() => <App settings={settings} />}
+    </Window>
+  );
+}
+
+mount(() => <Root />);

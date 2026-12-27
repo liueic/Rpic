@@ -3,18 +3,22 @@
 
 pub mod server;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use rpic_compress::{compress_image, generate_thumbnail, sniff_format, CompressOptions};
 use rpic_gallery::{AppSettings, GalleryError, GalleryItem, GalleryQuery, GalleryStore};
 use rpic_storage::{delete_object, put_object, test_connection, S3Profile, StorageError};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+
+const MAX_REMOTE_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -28,6 +32,10 @@ pub enum CoreError {
     Storage(#[from] StorageError),
     #[error("{0}")]
     Gallery(#[from] GalleryError),
+    #[error("下载网络图片失败: {0}")]
+    Download(String),
+    #[error("导入配置失败: {0}")]
+    Import(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +45,7 @@ pub struct UploadOutcome {
     pub formatted_link: String,
     pub saved_percent: f64,
     pub was_compression_skipped: bool,
+    pub was_deduplicated: bool,
     pub is_hdr_input: bool,
     pub hdr_preserved: bool,
     pub hdr_label: Option<String>,
@@ -192,6 +201,40 @@ impl RpicCore {
 
         let sha256 = sha256_hex(&raw_bytes);
         let hash8 = &sha256[..8];
+        let stem = Path::new(original_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+
+        if settings.deduplicate_by_sha256 {
+            if let Some(existing) = self.store.find_upload_by_sha256(&profile.id, &sha256)? {
+                let fmt = link_format_override.unwrap_or(&settings.default_link_format);
+                let formatted_link = format_link(
+                    fmt,
+                    &existing.public_url,
+                    stem,
+                    &settings.custom_link_template,
+                );
+                let saved_percent = if existing.original_size > 0 {
+                    ((existing.original_size as f64 - existing.uploaded_size as f64)
+                        / existing.original_size as f64)
+                        * 100.0
+                } else {
+                    0.0
+                };
+                return Ok(UploadOutcome {
+                    item: existing,
+                    formatted_link,
+                    saved_percent,
+                    was_compression_skipped: false,
+                    was_deduplicated: true,
+                    is_hdr_input: false,
+                    hdr_preserved: false,
+                    hdr_label: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
 
         let ext_hint_owned = ext_hint.to_owned();
         let compress_opts = settings.compress.clone();
@@ -207,10 +250,6 @@ impl RpicCore {
             message: format!("后台压缩线程异常: {e}"),
         })??;
 
-        let stem = Path::new(original_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("image");
         let object_key = render_path_template(
             &profile.path_template,
             stem,
@@ -284,11 +323,121 @@ impl RpicCore {
             formatted_link,
             saved_percent,
             was_compression_skipped: compressed.was_skipped,
+            was_deduplicated: false,
             is_hdr_input: compressed.is_hdr_input,
             hdr_preserved: compressed.hdr_preserved,
             hdr_label: compressed.hdr_label,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    /// Downloads an `http://` or `https://` image (up to 50 MB), derives its filename from the URL
+    /// or `Content-Type` header, and runs it through `upload_bytes`.
+    pub async fn upload_from_url(
+        &self,
+        url: &str,
+        profile_id: Option<&str>,
+        link_format_override: Option<&str>,
+    ) -> Result<UploadOutcome, CoreError> {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return Err(CoreError::Download(
+                "仅支持 http:// 或 https:// 图片链接".to_owned(),
+            ));
+        }
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| CoreError::Download(format!("初始化 HTTP 客户端失败: {e}")))?;
+
+        let mut resp = client
+            .get(trimmed)
+            .send()
+            .await
+            .map_err(|e| CoreError::Download(format!("请求失败: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(CoreError::Download(format!(
+                "服务器返回异常状态码: {}",
+                resp.status()
+            )));
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len > MAX_REMOTE_IMAGE_BYTES as u64 {
+                return Err(CoreError::Download(format!(
+                    "远程图片体积超过 50 MB 上限（{:.1} MB）",
+                    len as f64 / (1024.0 * 1024.0)
+                )));
+            }
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_owned());
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CoreError::Download(format!("读取响应内容失败: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
+                return Err(CoreError::Download(
+                    "远程图片体积超过 50 MB 上限".to_owned(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        if bytes.is_empty() {
+            return Err(CoreError::Download("下载到的图片内容为空".to_owned()));
+        }
+
+        let filename = derive_filename_from_url(trimmed, content_type.as_deref(), &bytes);
+        self.upload_bytes(bytes, &filename, profile_id, link_format_override)
+            .await
+    }
+
+    /// Imports S3-compatible profiles from a PicList or PicGo `data.json` file path or raw JSON text.
+    /// Supports `picBed` entries (`aws-s3`, `s3`, `aws-s3-plist`, `aliyun`, `tcyun`, `qiniu`) as well
+    /// as PicList's `uploader.<type>.configList[]` arrays.
+    pub fn import_piclist_config(&self, path_or_json: &str) -> Result<Vec<S3Profile>, CoreError> {
+        let trimmed = path_or_json.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            return Err(CoreError::Import(
+                "请提供 PicList / PicGo 配置文件路径或 JSON 内容".to_owned(),
+            ));
+        }
+
+        let raw_json = if trimmed.starts_with('{') {
+            trimmed.to_owned()
+        } else {
+            let path = decode_file_uri_or_path(trimmed);
+            fs::read_to_string(&path).map_err(|e| {
+                CoreError::Import(format!("无法读取配置文件 ({}): {e}", path.display()))
+            })?
+        };
+
+        let parsed = parse_piclist_profiles(raw_json.trim_start_matches('\u{feff}'))?;
+        if parsed.is_empty() {
+            return Err(CoreError::Import(
+                "未在配置中找到有效的 S3 / OSS / COS / 七牛云图床配置（请确认 Bucket 与密钥已填写）"
+                    .to_owned(),
+            ));
+        }
+
+        let mut saved = Vec::with_capacity(parsed.len());
+        for profile in parsed {
+            saved.push(self.save_profile(profile)?);
+        }
+        Ok(saved)
     }
 
     /// Deletes a Gallery item locally and optionally removes the corresponding S3 object.
@@ -485,6 +634,450 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn extension_from_content_type(content_type: Option<&str>) -> Option<&'static str> {
+    let ct = content_type?.split(';').next()?.trim().to_ascii_lowercase();
+    match ct.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/avif" => Some("avif"),
+        "image/gif" => Some("gif"),
+        "image/svg+xml" => Some("svg"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/tiff" => Some("tiff"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        _ => None,
+    }
+}
+
+fn extension_from_sniff_label(label: &str) -> &'static str {
+    match label.to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "jpeg" | "jpg" => "jpg",
+        "webp" => "webp",
+        "avif" => "avif",
+        "gif" => "gif",
+        "svg" => "svg",
+        "bmp" => "bmp",
+        "tiff" => "tiff",
+        "ico" => "ico",
+        _ => "png",
+    }
+}
+
+fn derive_filename_from_url(url: &str, content_type: Option<&str>, bytes: &[u8]) -> String {
+    let without_query = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url);
+
+    // Strip `scheme://host` so we only inspect the path component
+    let path_part = without_query
+        .find("://")
+        .and_then(|i| without_query[i + 3..].find('/').map(|j| &without_query[i + 3 + j..]))
+        .unwrap_or("");
+
+    let last_seg = path_part
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .map(percent_decode)
+        .unwrap_or_default();
+
+    let known_exts = [
+        "png", "jpg", "jpeg", "webp", "avif", "gif", "svg", "bmp", "tiff", "tif", "ico",
+    ];
+
+    if !last_seg.is_empty() {
+        let p = Path::new(&last_seg);
+        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let ext_low = ext.to_ascii_lowercase();
+            if known_exts.contains(&ext_low.as_str()) {
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| "web-image".to_owned());
+                return format!("{stem}.{ext_low}");
+            }
+        }
+    }
+
+    let fallback_ext = extension_from_content_type(content_type).unwrap_or_else(|| {
+        let (_, label, _) = sniff_format(bytes, "");
+        extension_from_sniff_label(label)
+    });
+
+    let stem = if last_seg.is_empty() {
+        "web-image".to_owned()
+    } else {
+        let raw_stem = Path::new(&last_seg)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&last_seg);
+        sanitize_filename(raw_stem)
+    };
+
+    format!("{stem}.{fallback_ext}")
+}
+
+const PICLIST_SUPPORTED_TYPES: &[&str] = &[
+    "aws-s3",
+    "s3",
+    "aws-s3-plist",
+    "aliyun",
+    "tcyun",
+    "qiniu",
+];
+
+fn parse_piclist_profiles(raw_json: &str) -> Result<Vec<S3Profile>, CoreError> {
+    let root: Value = serde_json::from_str(raw_json)
+        .map_err(|e| CoreError::Import(format!("JSON 解析失败: {e}")))?;
+    let Some(root_obj) = root.as_object() else {
+        return Err(CoreError::Import("配置文件根节点必须是 JSON 对象".to_owned()));
+    };
+
+    let mut profiles = Vec::new();
+    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    let mut push_unique = |profile: S3Profile| {
+        let dedup_key = (
+            profile.endpoint.trim().trim_end_matches('/').to_ascii_lowercase(),
+            profile.bucket.trim().to_owned(),
+            profile.access_key_id.trim().to_owned(),
+        );
+        if seen_keys.insert(dedup_key) {
+            profiles.push(profile);
+        }
+    };
+
+    // 1. PicList multi-config arrays: `uploader.<type>.configList[]`
+    //    (also check `picBed.uploader.<type>.configList[]` if an object)
+    let uploader_containers: Vec<&Map<String, Value>> = [
+        root_obj.get("uploader").and_then(Value::as_object),
+        root_obj
+            .get("picBed")
+            .and_then(Value::as_object)
+            .and_then(|pb| pb.get("uploader"))
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for uploader_map in uploader_containers {
+        for &kind in PICLIST_SUPPORTED_TYPES {
+            if let Some(list) = uploader_map
+                .get(kind)
+                .and_then(Value::as_object)
+                .and_then(|u| u.get("configList"))
+                .and_then(Value::as_array)
+            {
+                for entry in list {
+                    if let Some(obj) = entry.as_object() {
+                        if let Some(profile) = map_piclist_entry(kind, obj) {
+                            push_unique(profile);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Classic PicGo / PicList active entries: `picBed.<type>`
+    if let Some(pic_bed) = root_obj.get("picBed").and_then(Value::as_object) {
+        for &kind in PICLIST_SUPPORTED_TYPES {
+            if let Some(obj) = pic_bed.get(kind).and_then(Value::as_object) {
+                if let Some(profile) = map_piclist_entry(kind, obj) {
+                    push_unique(profile);
+                }
+            }
+        }
+    }
+
+    Ok(profiles)
+}
+
+fn json_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(v) = obj.get(k) {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t.to_owned();
+                }
+            } else if let Some(n) = v.as_i64() {
+                return n.to_string();
+            } else if let Some(n) = v.as_u64() {
+                return n.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn json_bool(obj: &Map<String, Value>, keys: &[&str], default: bool) -> bool {
+    for &k in keys {
+        if let Some(v) = obj.get(k) {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+            if let Some(s) = v.as_str() {
+                let low = s.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "true" | "1" | "yes") {
+                    return true;
+                }
+                if matches!(low.as_str(), "false" | "0" | "no") {
+                    return false;
+                }
+            }
+        }
+    }
+    default
+}
+
+fn ensure_http_scheme(url: &str) -> String {
+    let t = url.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_owned()
+    } else {
+        format!("https://{t}")
+    }
+}
+
+fn convert_piclist_path_template(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return rpic_storage::default_path_template();
+    }
+
+    let converted = trimmed
+        .replace("{fullName}", "{filename}.{ext}")
+        .replace("{fileName}", "{filename}")
+        .replace("{extName}", "{ext}")
+        .replace("{md5-16}", "{hash8}")
+        .replace("{md5}", "{hash8}")
+        .replace("{sha256-n}", "{hash8}")
+        .replace("{sha256}", "{hash8}")
+        .replace("{rand:6}", "{hash8}")
+        .replace("{rand:8}", "{hash8}");
+
+    if converted.contains("{filename}") || converted.contains("{ext}") || converted.contains("{uuid}") {
+        converted
+    } else {
+        let prefix = converted.trim_end_matches('/');
+        format!("{prefix}/{{year}}/{{month}}/{{hash8}}_{{filename}}.{{ext}}")
+    }
+}
+
+fn map_qiniu_area_to_region(area: &str) -> String {
+    match area.trim().to_ascii_lowercase().as_str() {
+        "" | "z0" | "ecn" => "cn-east-1".to_owned(),
+        "z1" | "ncn" => "cn-north-1".to_owned(),
+        "z2" | "scn" => "cn-south-1".to_owned(),
+        "na0" | "na" => "us-north-1".to_owned(),
+        "as0" | "ap-southeast-1" => "ap-southeast-1".to_owned(),
+        "cn-east-2" => "cn-east-2".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn map_piclist_entry(kind: &str, obj: &Map<String, Value>) -> Option<S3Profile> {
+    let config_name = json_str(obj, &["_configName", "configName", "name"]);
+
+    let profile = match kind {
+        "aws-s3" | "s3" | "aws-s3-plist" => {
+            let bucket = json_str(obj, &["bucketName", "bucket"]);
+            let access_key_id = json_str(obj, &["accessKeyID", "accessKeyId", "accessKey"]);
+            let secret_access_key = json_str(obj, &["secretAccessKey", "secretKey"]);
+            if bucket.is_empty() || access_key_id.is_empty() || secret_access_key.is_empty() {
+                return None;
+            }
+            let raw_endpoint = json_str(obj, &["endpoint", "customEndpoint"]);
+            let mut region = json_str(obj, &["region"]);
+            if region.is_empty() {
+                if raw_endpoint.to_ascii_lowercase().contains("r2.cloudflarestorage.com") {
+                    region = "auto".to_owned();
+                } else {
+                    region = "us-east-1".to_owned();
+                }
+            }
+            let endpoint = if raw_endpoint.is_empty() {
+                format!("https://s3.{region}.amazonaws.com")
+            } else {
+                ensure_http_scheme(&raw_endpoint)
+            };
+            let force_path_style =
+                json_bool(obj, &["forcePathStyle", "pathStyleAccess"], false);
+            let custom_domain = json_str(obj, &["urlPrefix", "customUrl", "customDomain"]);
+            let upload_path = json_str(obj, &["uploadPath", "path"]);
+            let url_suffix = json_str(obj, &["urlSuffix", "options"]);
+            let name = if config_name.is_empty() {
+                format!("PicList S3 ({bucket})")
+            } else {
+                config_name
+            };
+
+            S3Profile {
+                id: String::new(),
+                name,
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                force_path_style,
+                custom_domain,
+                path_template: convert_piclist_path_template(&upload_path),
+                url_suffix,
+                is_default: false,
+            }
+        }
+        "aliyun" => {
+            let bucket = json_str(obj, &["bucket", "bucketName"]);
+            let access_key_id = json_str(obj, &["accessKeyId", "accessKeyID"]);
+            let secret_access_key = json_str(obj, &["accessKeySecret", "secretAccessKey"]);
+            if bucket.is_empty() || access_key_id.is_empty() || secret_access_key.is_empty() {
+                return None;
+            }
+            let raw_area = json_str(obj, &["area", "region"]);
+            let region = if raw_area.is_empty() {
+                "oss-cn-hangzhou".to_owned()
+            } else {
+                raw_area
+            };
+            let raw_endpoint = json_str(obj, &["endpoint"]);
+            let endpoint = if raw_endpoint.is_empty() {
+                let host = if region.starts_with("oss-") {
+                    format!("{region}.aliyuncs.com")
+                } else {
+                    format!("oss-{region}.aliyuncs.com")
+                };
+                format!("https://{host}")
+            } else {
+                ensure_http_scheme(&raw_endpoint)
+            };
+            let custom_domain = json_str(obj, &["customUrl", "customDomain"]);
+            let path = json_str(obj, &["path", "uploadPath"]);
+            let url_suffix = json_str(obj, &["options", "urlSuffix"]);
+            let name = if config_name.is_empty() {
+                format!("阿里云 OSS ({bucket})")
+            } else {
+                config_name
+            };
+
+            S3Profile {
+                id: String::new(),
+                name,
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                force_path_style: false,
+                custom_domain,
+                path_template: convert_piclist_path_template(&path),
+                url_suffix,
+                is_default: false,
+            }
+        }
+        "tcyun" => {
+            let mut bucket = json_str(obj, &["bucket", "bucketName"]);
+            let app_id = json_str(obj, &["appId"]);
+            if !bucket.is_empty() && !app_id.is_empty() && !bucket.ends_with(&format!("-{app_id}")) {
+                bucket = format!("{bucket}-{app_id}");
+            }
+            let access_key_id = json_str(obj, &["secretId", "accessKeyId"]);
+            let secret_access_key = json_str(obj, &["secretKey", "secretAccessKey"]);
+            if bucket.is_empty() || access_key_id.is_empty() || secret_access_key.is_empty() {
+                return None;
+            }
+            let raw_area = json_str(obj, &["area", "region"]);
+            let region = if raw_area.is_empty() {
+                "ap-shanghai".to_owned()
+            } else {
+                raw_area
+            };
+            let raw_endpoint = json_str(obj, &["endpoint"]);
+            let endpoint = if raw_endpoint.is_empty() {
+                format!("https://cos.{region}.myqcloud.com")
+            } else {
+                ensure_http_scheme(&raw_endpoint)
+            };
+            let custom_domain = json_str(obj, &["customUrl", "customDomain"]);
+            let path = json_str(obj, &["path", "uploadPath"]);
+            let url_suffix = json_str(obj, &["options", "urlSuffix"]);
+            let name = if config_name.is_empty() {
+                format!("腾讯云 COS ({bucket})")
+            } else {
+                config_name
+            };
+
+            S3Profile {
+                id: String::new(),
+                name,
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                force_path_style: false,
+                custom_domain,
+                path_template: convert_piclist_path_template(&path),
+                url_suffix,
+                is_default: false,
+            }
+        }
+        "qiniu" => {
+            let bucket = json_str(obj, &["bucket", "bucketName"]);
+            let access_key_id = json_str(obj, &["accessKey", "accessKeyId"]);
+            let secret_access_key = json_str(obj, &["secretKey", "secretAccessKey"]);
+            if bucket.is_empty() || access_key_id.is_empty() || secret_access_key.is_empty() {
+                return None;
+            }
+            let raw_area = json_str(obj, &["area", "region"]);
+            let region = map_qiniu_area_to_region(&raw_area);
+            let raw_endpoint = json_str(obj, &["endpoint"]);
+            let endpoint = if raw_endpoint.is_empty() {
+                format!("https://s3.{region}.qiniucs.com")
+            } else {
+                ensure_http_scheme(&raw_endpoint)
+            };
+            let custom_domain = json_str(obj, &["url", "customUrl", "customDomain"]);
+            let path = json_str(obj, &["path", "uploadPath"]);
+            let url_suffix = json_str(obj, &["options", "urlSuffix"]);
+            let name = if config_name.is_empty() {
+                format!("七牛云 Kodo ({bucket})")
+            } else {
+                config_name
+            };
+
+            S3Profile {
+                id: String::new(),
+                name,
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                force_path_style: false,
+                custom_domain,
+                path_template: convert_piclist_path_template(&path),
+                url_suffix,
+                is_default: false,
+            }
+        }
+        _ => return None,
+    };
+
+    Some(profile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,5 +1102,242 @@ mod tests {
         assert_eq!(format_link("html", u, "pic", ""), "<img src=\"https://cdn.example.com/a.webp\" alt=\"pic\" />");
         assert_eq!(format_link("ubb", u, "pic", ""), "[IMG]https://cdn.example.com/a.webp[/IMG]");
         assert_eq!(format_link("custom", u, "pic", "[[{url}|{alt}]]"), "[[https://cdn.example.com/a.webp|pic]]");
+    }
+
+    #[tokio::test]
+    async fn upload_bytes_deduplicates_by_sha256_when_enabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpic-core-dedup-{}",
+            Uuid::new_v4()
+        ));
+        let core = RpicCore::open_in(dir.clone(), false).unwrap();
+
+        let profile = core
+            .save_profile(S3Profile {
+                id: "p-dedup".into(),
+                name: "Test R2".into(),
+                endpoint: "https://acc.r2.cloudflarestorage.com".into(),
+                region: "auto".into(),
+                bucket: "images".into(),
+                access_key_id: "ak-test".into(),
+                secret_access_key: "sk-test".into(),
+                force_path_style: true,
+                custom_domain: "https://img.example.com".into(),
+                path_template: rpic_storage::default_path_template(),
+                url_suffix: String::new(),
+                is_default: true,
+            })
+            .unwrap();
+
+        let payload = b"sample-image-bytes-for-dedup".to_vec();
+        let digest = sha256_hex(&payload);
+        let existing = GalleryItem {
+            id: "existing-id-1".into(),
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            object_key: "rpic/2026/12/existing.webp".into(),
+            public_url: "https://img.example.com/rpic/2026/12/existing.webp".into(),
+            original_name: "orig.png".into(),
+            original_format: "PNG".into(),
+            original_size: 1000,
+            uploaded_format: "WebP".into(),
+            uploaded_size: 250,
+            width: 640,
+            height: 480,
+            thumb_path: None,
+            thumb_uri: None,
+            sha256: digest,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        core.store().insert_upload(&existing).unwrap();
+
+        let mut settings = core.load_settings().unwrap();
+        settings.deduplicate_by_sha256 = true;
+        core.save_settings(&settings).unwrap();
+
+        let outcome = core
+            .upload_bytes(payload, "reupload.png", Some(&profile.id), Some("markdown"))
+            .await
+            .unwrap();
+
+        assert!(outcome.was_deduplicated);
+        assert_eq!(outcome.item.id, "existing-id-1");
+        assert_eq!(
+            outcome.formatted_link,
+            "![reupload](https://img.example.com/rpic/2026/12/existing.webp)"
+        );
+        assert!((outcome.saved_percent - 75.0).abs() < 0.01);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn upload_from_url_rejects_non_http_scheme() {
+        let dir = std::env::temp_dir().join(format!("rpic-core-url-{}", Uuid::new_v4()));
+        let core = RpicCore::open_in(dir.clone(), false).unwrap();
+        let err = core
+            .upload_from_url("ftp://example.com/test.png", None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("http://"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn derives_filename_from_url_and_content_type() {
+        assert_eq!(
+            derive_filename_from_url(
+                "https://cdn.example.com/uploads/my%20photo.webp?width=800#top",
+                Some("image/webp"),
+                b""
+            ),
+            "my_photo.webp"
+        );
+        assert_eq!(
+            derive_filename_from_url(
+                "https://cdn.example.com/image/12345",
+                Some("image/jpeg; charset=binary"),
+                b""
+            ),
+            "12345.jpg"
+        );
+        assert_eq!(
+            derive_filename_from_url("https://cdn.example.com/", Some("image/png"), b""),
+            "web-image.png"
+        );
+    }
+
+    #[test]
+    fn imports_piclist_and_picgo_data_json() {
+        let dir = std::env::temp_dir().join(format!("rpic-core-import-{}", Uuid::new_v4()));
+        let core = RpicCore::open_in(dir.clone(), false).unwrap();
+
+        let sample_json = r#"{
+            "picBed": {
+                "current": "aws-s3",
+                "uploader": "aws-s3",
+                "aws-s3": {
+                    "accessKeyID": "ak-r2",
+                    "secretAccessKey": "sk-r2",
+                    "bucketName": "blog-r2",
+                    "region": "auto",
+                    "endpoint": "https://acct.r2.cloudflarestorage.com",
+                    "forcePathStyle": true,
+                    "urlPrefix": "https://img.r2.example.com",
+                    "uploadPath": "blog/{year}/{month}/{md5}.{extName}"
+                },
+                "aliyun": {
+                    "accessKeyId": "ak-oss",
+                    "accessKeySecret": "sk-oss",
+                    "bucket": "my-oss",
+                    "area": "oss-cn-hangzhou",
+                    "path": "notes/",
+                    "customUrl": "https://oss.example.com",
+                    "options": "?x-oss-process=style/webp"
+                },
+                "tcyun": {
+                    "secretId": "ak-cos",
+                    "secretKey": "sk-cos",
+                    "bucket": "my-cos",
+                    "appId": "1250000001",
+                    "area": "ap-shanghai",
+                    "path": "img/"
+                },
+                "qiniu": {
+                    "accessKey": "ak-qn",
+                    "secretKey": "sk-qn",
+                    "bucket": "my-qiniu",
+                    "area": "z0",
+                    "url": "https://qn.example.com",
+                    "path": "qiniu/"
+                },
+                "s3": {
+                    "accessKeyID": "",
+                    "secretAccessKey": "",
+                    "bucketName": ""
+                }
+            },
+            "uploader": {
+                "aws-s3": {
+                    "configList": [
+                        {
+                            "_configName": "Cloudflare R2 Primary",
+                            "accessKeyID": "ak-r2",
+                            "secretAccessKey": "sk-r2",
+                            "bucketName": "blog-r2",
+                            "region": "auto",
+                            "endpoint": "https://acct.r2.cloudflarestorage.com",
+                            "forcePathStyle": true,
+                            "urlPrefix": "https://img.r2.example.com",
+                            "uploadPath": "blog/{year}/{month}/{md5}.{extName}"
+                        },
+                        {
+                            "_configName": "Local MinIO",
+                            "accessKeyID": "minioadmin",
+                            "secretAccessKey": "miniosecret",
+                            "bucketName": "media",
+                            "endpoint": "http://127.0.0.1:9000",
+                            "pathStyleAccess": true,
+                            "uploadPath": "{year}/{fullName}"
+                        }
+                    ]
+                },
+                "aws-s3-plist": {
+                    "configList": [
+                        {
+                            "_configName": "Plist S3",
+                            "accessKeyID": "ak-plist",
+                            "secretAccessKey": "sk-plist",
+                            "bucketName": "plist-bucket",
+                            "region": "us-west-2",
+                            "forcePathStyle": false
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        // Import from raw JSON
+        let imported = core.import_piclist_config(sample_json).unwrap();
+        // Expect 6 unique profiles: R2 (deduped between configList and picBed), MinIO, Plist S3, Aliyun, Tcyun, Qiniu
+        assert_eq!(imported.len(), 6);
+
+        let r2 = imported.iter().find(|p| p.bucket == "blog-r2").unwrap();
+        assert_eq!(r2.name, "Cloudflare R2 Primary");
+        assert!(r2.force_path_style);
+        assert_eq!(r2.path_template, "blog/{year}/{month}/{hash8}.{ext}");
+
+        let minio = imported.iter().find(|p| p.bucket == "media").unwrap();
+        assert_eq!(minio.endpoint, "http://127.0.0.1:9000");
+        assert!(minio.force_path_style);
+        assert_eq!(minio.path_template, "{year}/{filename}.{ext}");
+
+        let plist = imported.iter().find(|p| p.bucket == "plist-bucket").unwrap();
+        assert_eq!(plist.endpoint, "https://s3.us-west-2.amazonaws.com");
+
+        let oss = imported.iter().find(|p| p.bucket == "my-oss").unwrap();
+        assert_eq!(oss.endpoint, "https://oss-cn-hangzhou.aliyuncs.com");
+        assert_eq!(oss.url_suffix, "?x-oss-process=style/webp");
+
+        let cos = imported.iter().find(|p| p.bucket == "my-cos-1250000001").unwrap();
+        assert_eq!(cos.endpoint, "https://cos.ap-shanghai.myqcloud.com");
+
+        let qn = imported.iter().find(|p| p.bucket == "my-qiniu").unwrap();
+        assert_eq!(qn.endpoint, "https://s3.cn-east-1.qiniucs.com");
+        assert_eq!(qn.custom_domain, "https://qn.example.com");
+
+        // Also test importing from a local file path
+        let json_file = dir.join("data.json");
+        fs::write(&json_file, sample_json).unwrap();
+        let dir2 = std::env::temp_dir().join(format!("rpic-core-import-file-{}", Uuid::new_v4()));
+        let core2 = RpicCore::open_in(dir2.clone(), false).unwrap();
+        let from_file = core2
+            .import_piclist_config(&json_file.to_string_lossy())
+            .unwrap();
+        assert_eq!(from_file.len(), 6);
+        assert_eq!(core2.list_profiles().unwrap().len(), 6);
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir2);
     }
 }

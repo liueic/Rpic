@@ -7,3 +7,20 @@ members = [
     "rpic-core",
     "rpic-cli",
 ]
+
+[profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.oxipng]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.webp]
+opt-level = 3
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

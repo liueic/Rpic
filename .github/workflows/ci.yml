@@ -1,0 +1,260 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-core:
+    name: Rust Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libsecret-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates -> crates/target
+          key: rust-core-${{ matrix.os }}
+
+      - name: Run Rust core tests
+        run: cargo test --manifest-path crates/Cargo.toml
+
+      - name: Build release rpic-cli
+        run: cargo build --manifest-path crates/Cargo.toml --release --bin rpic-cli
+
+      - name: Verify rpic-cli binary
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ./crates/target/release/rpic-cli.exe --help
+          else
+            ./crates/target/release/rpic-cli --help
+          fi
+
+  nsh-verify:
+    name: NSH Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK 4 & desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libgdk-pixbuf-2.0-dev \
+            libglib2.0-dev \
+            libgraphene-1.0-dev \
+            pkg-config \
+            libdbus-1-dev \
+            libsecret-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install NSH CLI (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Install NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:USERPROFILE\.nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify NSH CLI version
+        run: nsh --version
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates -> crates/target
+            ext/rpic-native -> ext/rpic-native/target
+          key: nsh-verify-${{ matrix.os }}
+
+      - name: Run NSH type check
+        run: nsh check
+
+      - name: Run NSH headless tests
+        run: nsh test
+
+  package-release:
+    name: Package Release (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [rust-core, nsh-verify]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows
+            artifact_name: rpic-windows-x86_64
+            cli_bin: rpic-cli.exe
+          - os: macos-latest
+            target: macos
+            artifact_name: rpic-macos-arm64
+            cli_bin: rpic-cli
+          - os: ubuntu-latest
+            target: linux
+            artifact_name: rpic-linux-x86_64
+            cli_bin: rpic-cli
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK 4 & desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libgdk-pixbuf-2.0-dev \
+            libglib2.0-dev \
+            libgraphene-1.0-dev \
+            pkg-config \
+            libdbus-1-dev \
+            libsecret-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install NSH CLI (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Install NSH CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:USERPROFILE\.nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates -> crates/target
+            ext/rpic-native -> ext/rpic-native/target
+          key: release-${{ matrix.os }}
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "app_version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "app_version=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release rpic-cli
+        run: cargo build --manifest-path crates/Cargo.toml --release --bin rpic-cli
+
+      - name: Package NSH app (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $argsList = @("package", "--target", "windows", "--out", "dist/app")
+          if ("${{ steps.version.outputs.app_version }}" -ne "") {
+            $argsList += @("--app-version", "${{ steps.version.outputs.app_version }}")
+          }
+          nsh @argsList
+
+      - name: Package NSH app (macOS)
+        if: matrix.target == 'macos'
+        shell: bash
+        run: |
+          ARGS=(package --target macos --sign - --out dist/app)
+          if [ -n "${{ steps.version.outputs.app_version }}" ]; then
+            ARGS+=(--app-version "${{ steps.version.outputs.app_version }}")
+          fi
+          nsh "${ARGS[@]}"
+
+      - name: Package NSH app (Linux)
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          ARGS=(package --target linux --out dist/app)
+          if [ -n "${{ steps.version.outputs.app_version }}" ]; then
+            ARGS+=(--app-version "${{ steps.version.outputs.app_version }}")
+          fi
+          nsh "${ARGS[@]}"
+
+      - name: Bundle packaged app with rpic-cli
+        shell: bash
+        run: |
+          mkdir -p dist/release
+          cp -R dist/app/. dist/release/
+          cp "crates/target/release/${{ matrix.cli_bin }}" "dist/release/${{ matrix.cli_bin }}"
+          if [ "${RUNNER_OS}" != "Windows" ]; then
+            chmod +x "dist/release/${{ matrix.cli_bin }}"
+          fi
+          ls -la dist/release
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30

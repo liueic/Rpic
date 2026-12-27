@@ -65,6 +65,14 @@ pub struct AppSettings {
     pub typora_server_enabled: bool,
     #[serde(default = "default_typora_port")]
     pub typora_server_port: u16,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: String,
+    #[serde(default = "default_true")]
+    pub enable_notifications: bool,
+    #[serde(default)]
+    pub deduplicate_by_sha256: bool,
 }
 
 fn default_link_format() -> String {
@@ -75,6 +83,9 @@ fn default_true() -> bool {
 }
 fn default_typora_port() -> u16 {
     36677
+}
+fn default_global_shortcut() -> String {
+    "ctrl+alt+u".to_owned()
 }
 
 impl Default for AppSettings {
@@ -87,6 +98,10 @@ impl Default for AppSettings {
             delete_remote_by_default: false,
             typora_server_enabled: true,
             typora_server_port: default_typora_port(),
+            close_to_tray: true,
+            global_shortcut: default_global_shortcut(),
+            enable_notifications: true,
+            deduplicate_by_sha256: false,
         }
     }
 }
@@ -179,6 +194,7 @@ impl GalleryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_uploads_created ON uploads(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_uploads_profile ON uploads(profile_id);
+            CREATE INDEX IF NOT EXISTS idx_uploads_profile_sha256 ON uploads(profile_id, sha256);
 
             CREATE TABLE IF NOT EXISTS profiles (
                 id TEXT PRIMARY KEY,
@@ -257,6 +273,33 @@ impl GalleryStore {
             FROM uploads WHERE id = ?1
             "#,
             params![id],
+            row_to_gallery_item,
+        )
+        .optional()
+        .map_err(GalleryError::Db)
+    }
+
+    pub fn find_upload_by_sha256(
+        &self,
+        profile_id: &str,
+        sha256: &str,
+    ) -> Result<Option<GalleryItem>, GalleryError> {
+        if sha256.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.connect()?;
+        conn.query_row(
+            r#"
+            SELECT id, profile_id, profile_name, object_key, public_url,
+                   original_name, original_format, original_size,
+                   uploaded_format, uploaded_size, width, height,
+                   thumb_path, sha256, created_at
+            FROM uploads
+            WHERE profile_id = ?1 AND sha256 = ?2
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+            params![profile_id, sha256],
             row_to_gallery_item,
         )
         .optional()
@@ -644,6 +687,60 @@ mod tests {
         settings.compress.quality = 85;
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings().unwrap().compress.quality, 85);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finds_upload_by_sha256_and_migrates_legacy_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "rpic-dedup-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+
+        let item1 = GalleryItem {
+            id: "u-older".into(),
+            profile_id: "p1".into(),
+            profile_name: "R2".into(),
+            object_key: "rpic/a.webp".into(),
+            public_url: "https://cdn.example.com/rpic/a.webp".into(),
+            original_name: "a.png".into(),
+            original_format: "PNG".into(),
+            original_size: 1000,
+            uploaded_format: "WebP".into(),
+            uploaded_size: 200,
+            width: 100,
+            height: 100,
+            thumb_path: None,
+            thumb_uri: None,
+            sha256: "deadbeef01".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let item2 = GalleryItem {
+            id: "u-newer".into(),
+            created_at: "2026-06-01T00:00:00Z".into(),
+            public_url: "https://cdn.example.com/rpic/a-new.webp".into(),
+            ..item1.clone()
+        };
+        store.insert_upload(&item1).unwrap();
+        store.insert_upload(&item2).unwrap();
+
+        let matched = store.find_upload_by_sha256("p1", "deadbeef01").unwrap();
+        assert_eq!(matched.as_ref().map(|i| i.id.as_str()), Some("u-newer"));
+        assert!(store.find_upload_by_sha256("p2", "deadbeef01").unwrap().is_none());
+        assert!(store.find_upload_by_sha256("p1", "otherhash").unwrap().is_none());
+        assert!(store.find_upload_by_sha256("p1", "").unwrap().is_none());
+
+        // Legacy settings JSON missing the 4 new fields should deserialize with defaults
+        let legacy_json = r#"{"defaultLinkFormat":"url","autoCopy":false}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.default_link_format, "url");
+        assert!(!parsed.auto_copy);
+        assert!(parsed.close_to_tray);
+        assert_eq!(parsed.global_shortcut, "ctrl+alt+u");
+        assert!(parsed.enable_notifications);
+        assert!(!parsed.deduplicate_by_sha256);
 
         let _ = fs::remove_dir_all(dir);
     }

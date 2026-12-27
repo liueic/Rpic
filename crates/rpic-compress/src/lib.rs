@@ -2,6 +2,7 @@
 //! EXIF orientation correction, SIMD resizing, and local thumbnail generation for Rpic.
 
 pub mod hdr;
+pub mod icc;
 
 use std::io::Cursor;
 
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use hdr::{build_sample_hdr_png, detect_hdr_info, Cicp, HdrInfo, HdrMode};
+pub use icc::{extract_icc_profile, mux_webp_with_icc};
 
 #[derive(Debug, Error)]
 pub enum CompressError {
@@ -368,9 +370,14 @@ pub fn compress_image(
     };
 
     let quality = opts.quality.clamp(1, 100);
+    let icc_profile = if resolved_target == TargetFormat::Webp {
+        extract_icc_profile(input)
+    } else {
+        None
+    };
     let (encoded, out_ext, out_label, out_mime) = match resolved_target {
         TargetFormat::Webp => (
-            encode_webp(&img, quality, opts.lossless_webp)?,
+            encode_webp(&img, quality, opts.lossless_webp, icc_profile.as_deref())?,
             "webp",
             "WebP",
             "image/webp",
@@ -441,9 +448,10 @@ pub fn generate_thumbnail(input: &[u8], max_edge: u32) -> Result<Vec<u8>, Compre
     if input.is_empty() {
         return Err(CompressError::EmptyInput);
     }
+    let icc = extract_icc_profile(input).filter(|p| p.len() <= 16 * 1024);
     let img = decode_with_exif_orient(input)?;
     let thumb = maybe_resize(&img, Some(max_edge), Some(max_edge))?.unwrap_or(img);
-    encode_webp(&thumb, 76, false)
+    encode_webp(&thumb, 76, false, icc.as_deref())
 }
 
 fn decode_with_exif_orient(input: &[u8]) -> Result<DynamicImage, CompressError> {
@@ -545,7 +553,12 @@ fn maybe_resize_preserve_depth(
     Ok(Some(dst_16))
 }
 
-fn encode_webp(img: &DynamicImage, quality: u8, lossless: bool) -> Result<Vec<u8>, CompressError> {
+fn encode_webp(
+    img: &DynamicImage,
+    quality: u8,
+    lossless: bool,
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>, CompressError> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let encoder = webp::Encoder::from_rgba(&rgba, w, h);
@@ -554,7 +567,12 @@ fn encode_webp(img: &DynamicImage, quality: u8, lossless: bool) -> Result<Vec<u8
     } else {
         encoder.encode(quality as f32)
     };
-    Ok(mem.to_vec())
+    let raw_webp = mem.to_vec();
+    if let Some(icc) = icc_profile.filter(|p| !p.is_empty()) {
+        mux_webp_with_icc(&raw_webp, icc, w, h)
+    } else {
+        Ok(raw_webp)
+    }
 }
 
 fn encode_avif(img: &DynamicImage, quality: u8, speed: u8) -> Result<Vec<u8>, CompressError> {
@@ -751,5 +769,264 @@ mod tests {
         assert!(out_png_hdr.is_hdr);
         assert_eq!(out_png_hdr.bit_depth, 16);
         assert!(out_png_hdr.has_clli);
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn inject_png_iccp(png: &[u8], profile_name: &str, icc_bytes: &[u8]) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(icc_bytes).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut payload = Vec::with_capacity(profile_name.len() + 2 + compressed.len());
+        payload.extend_from_slice(profile_name.as_bytes());
+        payload.push(0); // NUL terminator
+        payload.push(0); // Compression method 0 (zlib/deflate)
+        payload.extend_from_slice(&compressed);
+
+        let mut chunk = Vec::with_capacity(12 + payload.len());
+        chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"iCCP");
+        chunk.extend_from_slice(&payload);
+        let crc = crc32_ieee(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+
+        // Insert immediately after PNG signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25)
+        let insert_at = 33;
+        let mut out = Vec::with_capacity(png.len() + chunk.len());
+        out.extend_from_slice(&png[..insert_at]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[insert_at..]);
+        out
+    }
+
+    fn inject_jpeg_icc_multichunk(jpeg: &[u8], icc_bytes: &[u8], parts: usize) -> Vec<u8> {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let chunk_len = icc_bytes.len().div_ceil(parts);
+        let slices: Vec<&[u8]> = icc_bytes.chunks(chunk_len).collect();
+        let total = slices.len() as u8;
+
+        // Emit chunks out of order (2, 1, 3, ...) to verify sequence reassembly
+        let mut order: Vec<usize> = (0..slices.len()).collect();
+        if order.len() >= 2 {
+            order.swap(0, 1);
+        }
+
+        let mut out = Vec::with_capacity(jpeg.len() + icc_bytes.len() + parts * 20);
+        out.extend_from_slice(&jpeg[..2]); // SOI
+        for idx in order {
+            let slice = slices[idx];
+            let seg_payload_len = 12 + 2 + slice.len();
+            let seg_len = (seg_payload_len + 2) as u16;
+            out.extend_from_slice(&[0xFF, 0xE2]); // APP2
+            out.extend_from_slice(&seg_len.to_be_bytes());
+            out.extend_from_slice(b"ICC_PROFILE\0");
+            out.push((idx + 1) as u8); // 1-based sequence number
+            out.push(total);
+            out.extend_from_slice(slice);
+        }
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn parse_webp_chunks(data: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert!(data.len() >= 12);
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WEBP");
+        let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        assert_eq!(riff_size, data.len() - 8, "RIFF size must equal file len - 8");
+
+        let mut chunks = Vec::new();
+        let mut pos = 12usize;
+        while pos < data.len() {
+            assert!(pos + 8 <= data.len());
+            let fourcc: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+            let size =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                    as usize;
+            let payload_end = pos + 8 + size;
+            assert!(payload_end <= data.len());
+            chunks.push((fourcc, data[pos + 8..payload_end].to_vec()));
+            pos = payload_end + (size & 1);
+        }
+        chunks
+    }
+
+    fn sample_display_p3_icc() -> Vec<u8> {
+        // Synthetic odd-length (537 bytes) ICC-like profile to also exercise RIFF odd-byte padding
+        let mut icc = vec![0u8; 537];
+        icc[0..4].copy_from_slice(&(537u32).to_be_bytes());
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[40..44].copy_from_slice(b"APPL");
+        let tag = b"Display P3 Synthetic Test Profile";
+        icc[128..128 + tag.len()].copy_from_slice(tag);
+        for (i, b) in icc[200..].iter_mut().enumerate() {
+            *b = ((i * 37 + 11) % 251) as u8;
+        }
+        icc
+    }
+
+    #[test]
+    fn preserves_png_icc_profile_in_lossy_and_lossless_webp() {
+        use image::codecs::webp::WebPDecoder;
+        use image::ImageDecoder;
+
+        let base_png = sample_png(96, 64);
+        let expected_icc = sample_display_p3_icc();
+        let p3_png = inject_png_iccp(&base_png, "Display P3", &expected_icc);
+
+        assert_eq!(extract_icc_profile(&p3_png).as_deref(), Some(expected_icc.as_slice()));
+
+        for lossless in [false, true] {
+            let opts = CompressOptions {
+                target_format: TargetFormat::Webp,
+                quality: 82,
+                lossless_webp: lossless,
+                skip_if_larger: false,
+                ..Default::default()
+            };
+            let out = compress_image(&p3_png, "png", &opts).expect("WebP compression succeeds");
+            assert_eq!(out.extension, "webp");
+            assert_eq!((out.width, out.height), (96, 64));
+
+            let chunks = parse_webp_chunks(&out.bytes);
+            assert_eq!(&chunks[0].0, b"VP8X", "First chunk must be VP8X");
+            assert_eq!(chunks[0].1.len(), 10);
+            assert_ne!(
+                chunks[0].1[0] & icc::VP8X_FLAG_ICC,
+                0,
+                "VP8X must set ICC flag (0x20)"
+            );
+            let w_m1 = u32::from_le_bytes([chunks[0].1[4], chunks[0].1[5], chunks[0].1[6], 0]);
+            let h_m1 = u32::from_le_bytes([chunks[0].1[7], chunks[0].1[8], chunks[0].1[9], 0]);
+            assert_eq!((w_m1 + 1, h_m1 + 1), (96, 64));
+
+            assert_eq!(&chunks[1].0, b"ICCP", "Second chunk must be ICCP");
+            assert_eq!(chunks[1].1, expected_icc, "ICCP bytes must match input ICC");
+
+            let expected_img_chunk = if lossless { b"VP8L" } else { b"VP8 " };
+            assert!(
+                chunks.iter().any(|(tag, _)| tag == expected_img_chunk),
+                "Expected bitstream chunk {:?}",
+                std::str::from_utf8(expected_img_chunk)
+            );
+
+            // Independently verify with `image`'s WebPDecoder that pixels & ICC profile decode cleanly
+            let mut decoder = WebPDecoder::new(Cursor::new(&out.bytes)).expect("valid extended WebP");
+            assert_eq!(decoder.dimensions(), (96, 64));
+            assert_eq!(
+                decoder.icc_profile().expect("read icc").as_deref(),
+                Some(expected_icc.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_icc_and_alpha_in_extended_webp() {
+        use image::codecs::webp::WebPDecoder;
+        use image::ImageDecoder;
+
+        // Semi-transparent RGBA PNG -> triggers ALPH + VP8 (lossy) and VP8L alpha (lossless)
+        let img = ImageBuffer::from_fn(64, 48, |x, y| {
+            Rgba([
+                ((x * 4) % 255) as u8,
+                ((y * 5) % 255) as u8,
+                180,
+                if x < 32 { 128 } else { 255 },
+            ])
+        });
+        let mut base_png = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut base_png), ImageFormat::Png)
+            .unwrap();
+
+        let expected_icc = sample_display_p3_icc();
+        let p3_alpha_png = inject_png_iccp(&base_png, "Display P3", &expected_icc);
+
+        for lossless in [false, true] {
+            let opts = CompressOptions {
+                target_format: TargetFormat::Webp,
+                quality: 80,
+                lossless_webp: lossless,
+                skip_if_larger: false,
+                ..Default::default()
+            };
+            let out = compress_image(&p3_alpha_png, "png", &opts).expect("alpha WebP succeeds");
+            let chunks = parse_webp_chunks(&out.bytes);
+            assert_eq!(&chunks[0].0, b"VP8X");
+            assert_ne!(chunks[0].1[0] & icc::VP8X_FLAG_ICC, 0, "ICC flag set");
+            assert_ne!(chunks[0].1[0] & icc::VP8X_FLAG_ALPHA, 0, "Alpha flag set");
+            assert_eq!(&chunks[1].0, b"ICCP");
+            assert_eq!(chunks[1].1, expected_icc);
+
+            if !lossless {
+                assert_eq!(&chunks[2].0, b"ALPH");
+                assert_eq!(&chunks[3].0, b"VP8 ");
+            } else {
+                assert_eq!(&chunks[2].0, b"VP8L");
+            }
+
+            let mut decoder = WebPDecoder::new(Cursor::new(&out.bytes)).expect("valid alpha WebP");
+            assert_eq!(decoder.dimensions(), (64, 48));
+            assert_eq!(
+                decoder.icc_profile().expect("read icc").as_deref(),
+                Some(expected_icc.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_jpeg_multichunk_icc_profile_in_webp() {
+        let base_png = sample_png(80, 60);
+        let jpg_out = compress_image(
+            &base_png,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Jpeg,
+                quality: 85,
+                skip_if_larger: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let expected_icc = sample_display_p3_icc();
+        let p3_jpeg = inject_jpeg_icc_multichunk(&jpg_out.bytes, &expected_icc, 3);
+        assert_eq!(
+            extract_icc_profile(&p3_jpeg).as_deref(),
+            Some(expected_icc.as_slice())
+        );
+
+        let webp_out = compress_image(
+            &p3_jpeg,
+            "jpg",
+            &CompressOptions {
+                target_format: TargetFormat::Webp,
+                quality: 80,
+                skip_if_larger: false,
+                ..Default::default()
+            },
+        )
+        .expect("JPEG->WebP with ICC succeeds");
+
+        let chunks = parse_webp_chunks(&webp_out.bytes);
+        assert_eq!(&chunks[0].0, b"VP8X");
+        assert_ne!(chunks[0].1[0] & icc::VP8X_FLAG_ICC, 0);
+        assert_eq!(&chunks[1].0, b"ICCP");
+        assert_eq!(chunks[1].1, expected_icc);
     }
 }

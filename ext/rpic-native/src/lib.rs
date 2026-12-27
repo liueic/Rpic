@@ -180,6 +180,22 @@ impl RpicEngine {
         core.test_profile(profile).await.map_err(|e| e.to_string())
     }
 
+    /// Imports S3/OSS/COS/Qiniu profiles from a PicList or PicGo `data.json` path or raw JSON text.
+    pub async fn import_piclist_config(path_or_json: String) -> Result<String, String> {
+        blocking(move || {
+            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let imported: Vec<ProfileSummary> = core
+                .import_piclist_config(&path_or_json)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(ProfileSummary::from)
+                .collect();
+            serde_json::to_string(&imported).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+    }
+
     // ---- App & Compression Settings ----
 
     /// Loads persisted compression and link settings.
@@ -266,6 +282,30 @@ impl RpicEngine {
         };
         let outcome = core
             .upload_bytes(bytes, &suggested_name, pid, fmt)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&outcome).map_err(|e| e.to_string())
+    }
+
+    /// Downloads a remote HTTP/HTTPS image URL, compresses and uploads it to S3, and saves it in Gallery.
+    pub async fn upload_url(
+        url: String,
+        profile_id: String,
+        link_format: String,
+    ) -> Result<String, String> {
+        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        let fmt = if link_format.trim().is_empty() {
+            None
+        } else {
+            Some(link_format.as_str())
+        };
+        let outcome = core
+            .upload_from_url(&url, pid, fmt)
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&outcome).map_err(|e| e.to_string())

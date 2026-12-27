@@ -2359,6 +2359,7 @@ version = "0.1.0"
 dependencies = [
  "avif-serialize",
  "fast_image_resize",
+ "flate2",
  "image",
  "jpeg-encoder",
  "kamadak-exif",
@@ -2376,6 +2377,7 @@ name = "rpic-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "reqwest",
  "rpic-compress",
  "rpic-gallery",
  "rpic-storage",

@@ -463,12 +463,48 @@ export function SettingsPage(props: SettingsPageProps) {
           />
 
           <FluentToggleRow
+            icon="check"
+            title="启用 SHA-256 重复图片检测（秒传复用已有外链）"
+            description="上传前比对当前 S3 图床的本地记录，相同图片直接复用已有外链并跳过重复上传"
+            checked={props.settings().deduplicateBySha256}
+            onChange={(deduplicateBySha256) => patchApp({ deduplicateBySha256 })}
+          />
+
+          <FluentToggleRow
             icon="delete"
             title="相册删除时默认勾选「同步删除 S3 云端文件」"
             description="开启后在相册详情中删除图片会默认同步清理远端对象存储文件"
             checked={props.settings().deleteRemoteByDefault}
             onChange={(deleteRemoteByDefault) => patchApp({ deleteRemoteByDefault })}
           />
+
+          <FluentSectionTitle title="桌面托盘、通知与快捷键" />
+
+          <FluentToggleRow
+            icon="cloud"
+            title="关闭窗口时最小化到系统托盘"
+            description="点击窗口关闭按钮时隐藏到系统托盘而非退出，保持内置 Typora 服务与全局快捷键持续可用"
+            checked={props.settings().closeToTray}
+            onChange={(closeToTray) => patchApp({ closeToTray })}
+          />
+
+          <FluentToggleRow
+            icon="info"
+            title="上传完成弹出系统通知"
+            description="拖拽、粘贴或通过全局快捷键完成上传后弹出系统原生通知"
+            checked={props.settings().enableNotifications}
+            onChange={(enableNotifications) => patchApp({ enableNotifications })}
+          />
+
+          <FluentCard style={{ padding: 14, gap: 10 }}>
+            <FluentTextBox
+              label="全局快捷键粘贴上传"
+              hint="在任意应用中按下此快捷键立即上传剪贴板截图（例如 ctrl+alt+u 或 mod+shift+u，留空可禁用）"
+              value={props.settings().globalShortcut}
+              placeholder="ctrl+alt+u"
+              onChange={(globalShortcut) => patchApp({ globalShortcut })}
+            />
+          </FluentCard>
 
           <FluentSectionTitle title="Typora / PicGo 协议兼容" />
 

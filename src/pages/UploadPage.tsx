@@ -36,14 +36,27 @@ import { FluentIcon } from "../ui/FluentIcon";
 export interface UploadTaskItem {
   id: string;
   name: string;
-  source: "file" | "clipboard";
+  source: "file" | "clipboard" | "url";
   sourcePath?: string;
+  sourceUrl?: string;
   sourceBytes?: Uint8Array;
   previewSrc: string | null;
   status: "uploading" | "done" | "error";
   error?: string;
   outcome?: UploadOutcome;
 }
+
+export interface UploadBatchSummary {
+  succeededCount: number;
+  totalCount: number;
+  deduplicatedCount: number;
+  profileName: string;
+  autoCopied: boolean;
+  linkFormat: LinkFormat;
+  firstItemName?: string;
+}
+
+const CONCURRENCY = 3;
 
 const LINK_FORMATS: { id: LinkFormat; label: string }[] = [
   { id: "markdown", label: "Markdown" },
@@ -61,7 +74,7 @@ export interface UploadPageProps {
   onChangeLinkFormat: (fmt: LinkFormat) => void;
   tasks: () => UploadTaskItem[];
   onSetTasks: (updater: (prev: UploadTaskItem[]) => UploadTaskItem[]) => void;
-  onUploadComplete: () => Promise<void>;
+  onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onNavigateStorage: () => void;
   onNavigateSettings: () => void;
   registerPasteHandler: (fn: () => Promise<void>) => void;
@@ -151,23 +164,47 @@ function TaskRow(props: {
               {(out) => {
                 const badge = formatSavedBadge(out().item.originalSize, out().item.uploadedSize);
                 return (
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1,
-                      borderRadius: 4,
-                      backgroundColor: getFluentPalette().successBg,
-                    }}
-                  >
-                    <Text
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                    <View
                       style={{
-                        fontSize: 10,
-                        fontWeight: "600",
-                        color: getFluentPalette().successFg,
+                        paddingHorizontal: 6,
+                        paddingVertical: 1,
+                        borderRadius: 4,
+                        backgroundColor: getFluentPalette().successBg,
                       }}
                     >
-                      {`${out().item.uploadedFormat} ${badge}${out().hdrPreserved ? " · HDR" : ""}`}
-                    </Text>
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "600",
+                          color: getFluentPalette().successFg,
+                        }}
+                      >
+                        {`${out().item.uploadedFormat} ${badge}${out().hdrPreserved ? " · HDR" : ""}`}
+                      </Text>
+                    </View>
+                    <If when={out().wasDeduplicated === true}>
+                      <View
+                        style={{
+                          paddingHorizontal: 6,
+                          paddingVertical: 1,
+                          borderRadius: 4,
+                          backgroundColor: getFluentPalette().dropActiveBg,
+                          borderWidth: 1,
+                          borderColor: token("primary"),
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "600",
+                            color: token("primary"),
+                          }}
+                        >
+                          秒传复用
+                        </Text>
+                      </View>
+                    </If>
                   </View>
                 );
               }}
@@ -175,7 +212,9 @@ function TaskRow(props: {
           </View>
 
           <If when={props.task().status === "uploading"}>
-            <Text style={{ fontSize: 12, color: token("primary") }}>正在压缩并上传至 S3…</Text>
+            <Text style={{ fontSize: 12, color: token("primary") }}>
+              {props.task().source === "url" ? "正在拉取网络图片并上传至 S3…" : "正在压缩并上传至 S3…"}
+            </Text>
           </If>
 
           <If when={props.task().status === "error"}>
@@ -273,8 +312,32 @@ export function UploadPage(props: UploadPageProps) {
     }
   }
 
+  function extractUrlName(rawUrl: string): string {
+    try {
+      const parsed = new URL(rawUrl);
+      const last = parsed.pathname.split("/").filter(Boolean).pop();
+      if (last) {
+        try {
+          return decodeURIComponent(last);
+        } catch {
+          return last;
+        }
+      }
+      return parsed.hostname || "web-image";
+    } catch {
+      return "web-image";
+    }
+  }
+
   async function runUploadBatch(
-    entries: { name: string; source: "file" | "clipboard"; path?: string; bytes?: Uint8Array; previewSrc: string | null }[]
+    entries: {
+      name: string;
+      source: "file" | "clipboard" | "url";
+      path?: string;
+      url?: string;
+      bytes?: Uint8Array;
+      previewSrc: string | null;
+    }[]
   ) {
     if (entries.length === 0) return;
     const profile = activeProfile();
@@ -283,6 +346,8 @@ export function UploadPage(props: UploadPageProps) {
       statusBanner.set("尚未配置 S3 存储桶，请先前往「S3 图床」添加配置");
       return;
     }
+    const targetProfileId = profile.id;
+    const targetProfileName = profile.name;
 
     busy.set(true);
     const fmt = props.settings().defaultLinkFormat;
@@ -293,6 +358,7 @@ export function UploadPage(props: UploadPageProps) {
       name: e.name,
       source: e.source,
       sourcePath: e.path,
+      sourceUrl: e.url,
       sourceBytes: e.bytes,
       previewSrc: e.previewSrc,
       status: "uploading",
@@ -300,61 +366,93 @@ export function UploadPage(props: UploadPageProps) {
 
     props.onSetTasks((prev) => [...created, ...prev]);
 
-    const succeededLinks: string[] = [];
+    const linkSlots: (string | null)[] = new Array(created.length).fill(null);
+    let nextIndex = 0;
     let completedCount = 0;
+    let deduplicatedCount = 0;
     let firstSuccessId: string | null = null;
+    let firstSuccessName: string | undefined;
 
     win.set({ progress: { value: 0.05, state: "normal" } });
 
-    for (const task of created) {
-      try {
-        const outcome =
-          task.source === "file" && task.sourcePath
-            ? await RpicApi.uploadFile(task.sourcePath, profile.id, fmt)
-            : await RpicApi.uploadBytes(task.sourceBytes ?? new Uint8Array(), task.name, profile.id, fmt);
+    async function worker() {
+      while (true) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= created.length) return;
 
-        const formatted = RpicApi.formatLink(fmt, outcome.item.publicUrl, outcome.item.originalName, customTpl);
-        succeededLinks.push(formatted);
-        if (!firstSuccessId) firstSuccessId = task.id;
+        const task = created[idx];
+        try {
+          const outcome =
+            task.source === "file" && task.sourcePath
+              ? await RpicApi.uploadFile(task.sourcePath, targetProfileId, fmt)
+              : task.source === "url" && task.sourceUrl
+                ? await RpicApi.uploadUrl(task.sourceUrl, targetProfileId, fmt)
+                : await RpicApi.uploadBytes(task.sourceBytes ?? new Uint8Array(), task.name, targetProfileId, fmt);
 
-        props.onSetTasks((prev) =>
-          prev.map((it) =>
-            it.id === task.id
-              ? {
-                  ...it,
-                  status: "done",
-                  outcome,
-                  previewSrc: outcome.item.thumbUri ?? it.previewSrc,
-                  sourceBytes: undefined,
-                }
-              : it
-          )
-        );
-      } catch (err) {
-        props.onSetTasks((prev) =>
-          prev.map((it) =>
-            it.id === task.id ? { ...it, status: "error", error: String(err) } : it
-          )
-        );
+          const formatted = RpicApi.formatLink(fmt, outcome.item.publicUrl, outcome.item.originalName, customTpl);
+          linkSlots[idx] = formatted;
+          if (outcome.wasDeduplicated) deduplicatedCount += 1;
+          if (!firstSuccessId) {
+            firstSuccessId = task.id;
+            firstSuccessName = outcome.item.originalName || task.name;
+          }
+
+          props.onSetTasks((prev) =>
+            prev.map((it) =>
+              it.id === task.id
+                ? {
+                    ...it,
+                    name: outcome.item.originalName || it.name,
+                    status: "done",
+                    outcome,
+                    previewSrc: outcome.item.thumbUri ?? it.previewSrc,
+                    sourceBytes: undefined,
+                  }
+                : it
+            )
+          );
+        } catch (err) {
+          props.onSetTasks((prev) =>
+            prev.map((it) =>
+              it.id === task.id ? { ...it, status: "error", error: String(err) } : it
+            )
+          );
+        }
+
+        completedCount += 1;
+        win.set({ progress: { value: completedCount / created.length, state: "normal" } });
       }
-
-      completedCount += 1;
-      win.set({ progress: { value: completedCount / created.length, state: "normal" } });
     }
+
+    const workerCount = Math.min(CONCURRENCY, created.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    const succeededLinks = linkSlots.filter((l): l is string => l !== null);
 
     win.set({ progress: null });
     busy.set(false);
 
     if (succeededLinks.length > 0) {
-      await props.onUploadComplete();
-      if (props.settings().autoCopy) {
+      const autoCopied = props.settings().autoCopy;
+      if (autoCopied) {
         await Clipboard.writeText(succeededLinks.join("\n"));
         if (firstSuccessId) markCopied(firstSuccessId);
       }
+      await props.onUploadComplete({
+        succeededCount: succeededLinks.length,
+        totalCount: created.length,
+        deduplicatedCount,
+        profileName: targetProfileName,
+        autoCopied,
+        linkFormat: fmt,
+        firstItemName: firstSuccessName,
+      });
+      const dedupText = deduplicatedCount > 0 ? `（含 ${deduplicatedCount} 张秒传复用）` : "";
       statusKind.set("success");
       statusBanner.set(
-        `已成功上传 ${succeededLinks.length}/${created.length} 张图片到「${profile.name}」${
-          props.settings().autoCopy ? `，${fmt.toUpperCase()} 外链已复制到剪贴板` : ""
+        `已成功上传 ${succeededLinks.length}/${created.length} 张图片到「${targetProfileName}」${dedupText}${
+          autoCopied ? `，${fmt.toUpperCase()} 外链已复制到剪贴板` : ""
         }`
       );
     } else {
@@ -363,31 +461,60 @@ export function UploadPage(props: UploadPageProps) {
     }
   }
 
-  async function ingestLocalPaths(pathsOrUris: string[]) {
-    if (pathsOrUris.length === 0) return;
+  async function ingestDropPayload(pathsOrUris: string[], rawLinks: string[] = []) {
+    const entries: {
+      name: string;
+      source: "file" | "url";
+      path?: string;
+      url?: string;
+      previewSrc: string | null;
+    }[] = [];
+
     try {
-      const expanded = await RpicApi.expandPaths(pathsOrUris);
-      if (expanded.length === 0) {
+      if (pathsOrUris.length > 0) {
+        const expanded = await RpicApi.expandPaths(pathsOrUris);
+        for (const p of expanded) {
+          const uri = p.startsWith("file://")
+            ? p
+            : `file:///${p.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+          entries.push({
+            name: extractBaseName(p),
+            source: "file",
+            path: p,
+            previewSrc: uri,
+          });
+        }
+      }
+
+      const seenLinks = new Set<string>();
+      for (const raw of rawLinks) {
+        const link = raw.trim();
+        if (!/^https?:\/\//i.test(link) || seenLinks.has(link)) continue;
+        seenLinks.add(link);
+        entries.push({
+          name: extractUrlName(link),
+          source: "url",
+          url: link,
+          previewSrc: link,
+        });
+      }
+
+      if (entries.length === 0) {
         statusKind.set("warn");
-        statusBanner.set("未检测到可上传的图片文件");
+        statusBanner.set("未检测到可上传的图片文件或网络图片链接");
         return;
       }
-      const entries = expanded.map((p) => {
-        const uri = p.startsWith("file://")
-          ? p
-          : `file:///${p.replace(/\\/g, "/").replace(/^\/+/, "")}`;
-        return {
-          name: extractBaseName(p),
-          source: "file" as const,
-          path: p,
-          previewSrc: uri,
-        };
-      });
+
       await runUploadBatch(entries);
     } catch (err) {
       statusKind.set("warn");
       statusBanner.set(`处理文件失败：${String(err)}`);
     }
+  }
+
+  async function ingestLocalPaths(pathsOrUris: string[]) {
+    if (pathsOrUris.length === 0) return;
+    await ingestDropPayload(pathsOrUris, []);
   }
 
   async function handlePickFiles() {
@@ -447,6 +574,7 @@ export function UploadPage(props: UploadPageProps) {
         name: task.name,
         source: task.source,
         path: task.sourcePath,
+        url: task.sourceUrl,
         bytes: task.sourceBytes,
         previewSrc: task.previewSrc,
       },
@@ -485,7 +613,7 @@ export function UploadPage(props: UploadPageProps) {
         onFileDragLeave={() => isDragging.set(false)}
         onFileDrop={(e) => {
           isDragging.set(false);
-          void ingestLocalPaths(e.uris);
+          void ingestDropPayload(e.uris ?? [], e.links ?? []);
         }}
         style={{ flex: 1, paddingHorizontal: 28, paddingVertical: 20, gap: 14 }}
       >
@@ -693,7 +821,7 @@ export function UploadPage(props: UploadPageProps) {
             {isDragging() ? "松开鼠标立即压缩并上传" : "将图片拖拽到此处，或点击选择文件"}
           </Text>
           <Text style={{ fontSize: 12, color: token("muted-foreground"), userSelect: "none" }}>
-            支持多图/文件夹拖入 · 随时按 Ctrl+V 粘贴截屏或复制的图片文件
+            支持多图/文件夹/浏览器图片拖入（3 路并发）· 随时按 Ctrl+V 或全局快捷键粘贴截图
           </Text>
 
           <View
