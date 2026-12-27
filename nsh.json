@@ -1,0 +1,75 @@
+{
+  "name": "Rpic",
+  "id": "dev.rpic.app",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": {
+    "cssVars": {
+      "theme": {
+        "radius": "0.5rem",
+        "font-sans": "'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Microsoft YaHei UI', sans-serif"
+      },
+      "light": {
+        "background": "#f3f3f3",
+        "foreground": "#1b1b1b",
+        "card": "#ffffff",
+        "card-foreground": "#1b1b1b",
+        "popover": "#fcfcfc",
+        "popover-foreground": "#1b1b1b",
+        "primary": "#0067c0",
+        "primary-foreground": "#ffffff",
+        "secondary": "#fbfbfb",
+        "secondary-foreground": "#1b1b1b",
+        "muted": "#eaeaea",
+        "muted-foreground": "#5d5d5d",
+        "accent": "#e9e9e9",
+        "accent-foreground": "#1b1b1b",
+        "destructive": "#c42b1c",
+        "border": "#e5e5e5",
+        "input": "#d1d1d1",
+        "ring": "#0067c0",
+        "sidebar": "#f3f3f3",
+        "sidebar-foreground": "#1b1b1b",
+        "sidebar-primary": "#0067c0",
+        "sidebar-primary-foreground": "#ffffff",
+        "sidebar-accent": "#e6e6e6",
+        "sidebar-accent-foreground": "#1b1b1b",
+        "sidebar-border": "#e5e5e5",
+        "sidebar-ring": "#0067c0"
+      },
+      "dark": {
+        "background": "#202020",
+        "foreground": "#ffffff",
+        "card": "#2b2b2b",
+        "card-foreground": "#ffffff",
+        "popover": "#2c2c2c",
+        "popover-foreground": "#ffffff",
+        "primary": "#4cc2ff",
+        "primary-foreground": "#000000",
+        "secondary": "#323232",
+        "secondary-foreground": "#ffffff",
+        "muted": "#383838",
+        "muted-foreground": "#c8c8c8",
+        "accent": "#373737",
+        "accent-foreground": "#ffffff",
+        "destructive": "#ff99a4",
+        "border": "#3a3a3a",
+        "input": "#454545",
+        "ring": "#4cc2ff",
+        "sidebar": "#202020",
+        "sidebar-foreground": "#ffffff",
+        "sidebar-primary": "#4cc2ff",
+        "sidebar-primary-foreground": "#000000",
+        "sidebar-accent": "#2d2d2d",
+        "sidebar-accent-foreground": "#ffffff",
+        "sidebar-border": "#353535",
+        "sidebar-ring": "#4cc2ff"
+      }
+    }
+  },
+  "dependencies": {
+    "rpic-native": {
+      "path": "ext/rpic-native"
+    }
+  }
+}

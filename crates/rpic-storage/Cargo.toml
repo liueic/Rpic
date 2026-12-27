@@ -1,0 +1,11 @@
+[package]
+name = "rpic-storage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+opendal = { version = "0.53", features = ["services-s3"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }

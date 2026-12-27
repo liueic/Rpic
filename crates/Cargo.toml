@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "rpic-compress",
+    "rpic-storage",
+    "rpic-gallery",
+    "rpic-core",
+]

@@ -1,0 +1,640 @@
+//! Local SQLite persistence for Gallery upload history, S3 profiles (with OS
+//! Keychain secret protection), application settings, and 320px thumbnail cache.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use directories::ProjectDirs;
+use rpic_compress::CompressOptions;
+use rpic_storage::S3Profile;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const KEYRING_SERVICE: &str = "dev.rpic.app.s3";
+
+#[derive(Debug, Error)]
+pub enum GalleryError {
+    #[error("数据库错误: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("文件读写错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON 序列化错误: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("记录不存在: {0}")]
+    NotFound(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryItem {
+    pub id: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub object_key: String,
+    pub public_url: String,
+    pub original_name: String,
+    pub original_format: String,
+    pub original_size: i64,
+    pub uploaded_format: String,
+    pub uploaded_size: i64,
+    pub width: i64,
+    pub height: i64,
+    pub thumb_path: Option<String>,
+    pub thumb_uri: Option<String>,
+    pub sha256: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default)]
+    pub compress: CompressOptions,
+    #[serde(default = "default_link_format")]
+    pub default_link_format: String,
+    #[serde(default)]
+    pub custom_link_template: String,
+    #[serde(default = "default_true")]
+    pub auto_copy: bool,
+    #[serde(default)]
+    pub delete_remote_by_default: bool,
+}
+
+fn default_link_format() -> String {
+    "markdown".to_owned()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            compress: CompressOptions::default(),
+            default_link_format: default_link_format(),
+            custom_link_template: "![{alt}]({url})".to_owned(),
+            auto_copy: true,
+            delete_remote_by_default: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryQuery {
+    #[serde(default)]
+    pub search: String,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+}
+
+fn default_limit() -> i64 {
+    200
+}
+
+pub struct GalleryStore {
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    thumbs_dir: PathBuf,
+    use_keyring: bool,
+}
+
+impl GalleryStore {
+    /// Opens the standard OS application data store for Rpic.
+    pub fn open_default() -> Result<Self, GalleryError> {
+        let data_dir = ProjectDirs::from("dev", "rpic", "Rpic")
+            .map(|p| p.data_local_dir().to_path_buf())
+            .unwrap_or_else(|| std::env::temp_dir().join("rpic-data"));
+        Self::open_in(data_dir, true)
+    }
+
+    /// Opens a store in an explicit directory (useful for isolated tests).
+    pub fn open_in(data_dir: PathBuf, use_keyring: bool) -> Result<Self, GalleryError> {
+        let thumbs_dir = data_dir.join("thumbs");
+        fs::create_dir_all(&thumbs_dir)?;
+        let db_path = data_dir.join("rpic.db");
+
+        let store = Self {
+            data_dir,
+            db_path,
+            thumbs_dir,
+            use_keyring,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn thumbs_dir(&self) -> &Path {
+        &self.thumbs_dir
+    }
+
+    fn connect(&self) -> Result<Connection, GalleryError> {
+        let conn = Connection::open(&self.db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Ok(conn)
+    }
+
+    fn migrate(&self) -> Result<(), GalleryError> {
+        let conn = self.connect()?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS uploads (
+                id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL,
+                profile_name TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                public_url TEXT NOT NULL,
+                original_name TEXT NOT NULL,
+                original_format TEXT NOT NULL,
+                original_size INTEGER NOT NULL,
+                uploaded_format TEXT NOT NULL,
+                uploaded_size INTEGER NOT NULL,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                thumb_path TEXT,
+                sha256 TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_uploads_created ON uploads(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_uploads_profile ON uploads(profile_id);
+
+            CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                region TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                access_key_id TEXT NOT NULL,
+                secret_fallback TEXT NOT NULL DEFAULT '',
+                force_path_style INTEGER NOT NULL DEFAULT 0,
+                custom_domain TEXT NOT NULL DEFAULT '',
+                path_template TEXT NOT NULL,
+                url_suffix TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    /// Saves a WebP thumbnail bytes blob under `thumbs/<id>.webp` and returns `(path, file_uri)`.
+    pub fn save_thumbnail(&self, id: &str, webp_bytes: &[u8]) -> Result<(String, String), GalleryError> {
+        let path = self.thumbs_dir.join(format!("{id}.webp"));
+        fs::write(&path, webp_bytes)?;
+        let path_str = path.to_string_lossy().into_owned();
+        let uri = path_to_file_uri(&path);
+        Ok((path_str, uri))
+    }
+
+    pub fn insert_upload(&self, item: &GalleryItem) -> Result<(), GalleryError> {
+        let conn = self.connect()?;
+        conn.execute(
+            r#"
+            INSERT INTO uploads (
+                id, profile_id, profile_name, object_key, public_url,
+                original_name, original_format, original_size,
+                uploaded_format, uploaded_size, width, height,
+                thumb_path, sha256, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "#,
+            params![
+                item.id,
+                item.profile_id,
+                item.profile_name,
+                item.object_key,
+                item.public_url,
+                item.original_name,
+                item.original_format,
+                item.original_size,
+                item.uploaded_format,
+                item.uploaded_size,
+                item.width,
+                item.height,
+                item.thumb_path,
+                item.sha256,
+                item.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_upload(&self, id: &str) -> Result<Option<GalleryItem>, GalleryError> {
+        let conn = self.connect()?;
+        conn.query_row(
+            r#"
+            SELECT id, profile_id, profile_name, object_key, public_url,
+                   original_name, original_format, original_size,
+                   uploaded_format, uploaded_size, width, height,
+                   thumb_path, sha256, created_at
+            FROM uploads WHERE id = ?1
+            "#,
+            params![id],
+            row_to_gallery_item,
+        )
+        .optional()
+        .map_err(GalleryError::Db)
+    }
+
+    pub fn query_uploads(&self, query: &GalleryQuery) -> Result<Vec<GalleryItem>, GalleryError> {
+        let conn = self.connect()?;
+        let mut sql = String::from(
+            "SELECT id, profile_id, profile_name, object_key, public_url, \
+             original_name, original_format, original_size, \
+             uploaded_format, uploaded_size, width, height, \
+             thumb_path, sha256, created_at FROM uploads WHERE 1=1",
+        );
+
+        let search_like = format!("%{}%", query.search.trim().to_lowercase());
+        let has_search = !query.search.trim().is_empty();
+        let has_profile = query
+            .profile_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_format = query
+            .format
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s != "all");
+
+        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+        if has_search {
+            sql.push_str(
+                " AND (LOWER(original_name) LIKE ? OR LOWER(public_url) LIKE ? OR LOWER(object_key) LIKE ?)",
+            );
+            dyn_params.push(search_like.clone().into());
+            dyn_params.push(search_like.clone().into());
+            dyn_params.push(search_like.into());
+        }
+        if has_profile {
+            sql.push_str(" AND profile_id = ?");
+            dyn_params.push(query.profile_id.clone().unwrap().into());
+        }
+        if has_format {
+            sql.push_str(" AND LOWER(uploaded_format) = LOWER(?)");
+            dyn_params.push(query.format.clone().unwrap().into());
+        }
+        sql.push_str(" ORDER BY created_at DESC LIMIT ? OFFSET ?");
+        dyn_params.push(query.limit.max(1).into());
+        dyn_params.push(query.offset.max(0).into());
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), row_to_gallery_item)?;
+        let mut items = Vec::new();
+        for r in rows {
+            items.push(r?);
+        }
+        Ok(items)
+    }
+
+    pub fn delete_upload(&self, id: &str) -> Result<GalleryItem, GalleryError> {
+        let item = self
+            .get_upload(id)?
+            .ok_or_else(|| GalleryError::NotFound(id.to_owned()))?;
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM uploads WHERE id = ?1", params![id])?;
+        if let Some(thumb) = &item.thumb_path {
+            let _ = fs::remove_file(thumb);
+        }
+        Ok(item)
+    }
+
+    pub fn count_uploads(&self) -> Result<i64, GalleryError> {
+        let conn = self.connect()?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0))?;
+        Ok(count)
+    }
+
+    // ---- S3 Profiles ----
+
+    pub fn list_profiles(&self) -> Result<Vec<S3Profile>, GalleryError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, name, endpoint, region, bucket, access_key_id,
+                   secret_fallback, force_path_style, custom_domain,
+                   path_template, url_suffix, is_default
+            FROM profiles
+            ORDER BY is_default DESC, updated_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let secret_fallback: String = row.get(6)?;
+            Ok((
+                S3Profile {
+                    id,
+                    name: row.get(1)?,
+                    endpoint: row.get(2)?,
+                    region: row.get(3)?,
+                    bucket: row.get(4)?,
+                    access_key_id: row.get(5)?,
+                    secret_access_key: String::new(),
+                    force_path_style: row.get::<_, i64>(7)? != 0,
+                    custom_domain: row.get(8)?,
+                    path_template: row.get(9)?,
+                    url_suffix: row.get(10)?,
+                    is_default: row.get::<_, i64>(11)? != 0,
+                },
+                secret_fallback,
+            ))
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            let (mut profile, fallback) = r?;
+            profile.secret_access_key = self.read_secret(&profile.id, &fallback);
+            list.push(profile);
+        }
+        Ok(list)
+    }
+
+    pub fn get_profile(&self, id: &str) -> Result<Option<S3Profile>, GalleryError> {
+        let profiles = self.list_profiles()?;
+        Ok(profiles.into_iter().find(|p| p.id == id))
+    }
+
+    pub fn get_default_profile(&self) -> Result<Option<S3Profile>, GalleryError> {
+        let profiles = self.list_profiles()?;
+        if let Some(def) = profiles.iter().find(|p| p.is_default) {
+            return Ok(Some(def.clone()));
+        }
+        Ok(profiles.into_iter().next())
+    }
+
+    pub fn save_profile(&self, profile: &S3Profile) -> Result<(), GalleryError> {
+        let conn = self.connect()?;
+        let existing_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        let make_default = profile.is_default || existing_count == 0;
+
+        if make_default {
+            conn.execute("UPDATE profiles SET is_default = 0", [])?;
+        }
+
+        // Preserve existing secret when UI submits blank secret during metadata-only edit
+        let secret_to_store = if profile.secret_access_key.is_empty() {
+            self.get_profile(&profile.id)?
+                .map(|p| p.secret_access_key)
+                .unwrap_or_default()
+        } else {
+            profile.secret_access_key.clone()
+        };
+
+        let fallback = self.write_secret(&profile.id, &secret_to_store);
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            r#"
+            INSERT INTO profiles (
+                id, name, endpoint, region, bucket, access_key_id,
+                secret_fallback, force_path_style, custom_domain,
+                path_template, url_suffix, is_default, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                endpoint = excluded.endpoint,
+                region = excluded.region,
+                bucket = excluded.bucket,
+                access_key_id = excluded.access_key_id,
+                secret_fallback = excluded.secret_fallback,
+                force_path_style = excluded.force_path_style,
+                custom_domain = excluded.custom_domain,
+                path_template = excluded.path_template,
+                url_suffix = excluded.url_suffix,
+                is_default = excluded.is_default,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                profile.id,
+                profile.name,
+                profile.endpoint,
+                profile.region,
+                profile.bucket,
+                profile.access_key_id,
+                fallback,
+                if profile.force_path_style { 1i64 } else { 0i64 },
+                profile.custom_domain,
+                if profile.path_template.trim().is_empty() {
+                    rpic_storage::default_path_template()
+                } else {
+                    profile.path_template.clone()
+                },
+                profile.url_suffix,
+                if make_default { 1i64 } else { 0i64 },
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_default_profile(&self, id: &str) -> Result<(), GalleryError> {
+        let conn = self.connect()?;
+        conn.execute("UPDATE profiles SET is_default = 0", [])?;
+        conn.execute("UPDATE profiles SET is_default = 1 WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_profile(&self, id: &str) -> Result<(), GalleryError> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        self.delete_secret(id);
+        // Ensure another profile becomes default if any remain
+        let has_default: i64 =
+            conn.query_row("SELECT COUNT(*) FROM profiles WHERE is_default = 1", [], |r| r.get(0))?;
+        if has_default == 0 {
+            conn.execute(
+                "UPDATE profiles SET is_default = 1 WHERE id = (SELECT id FROM profiles ORDER BY updated_at DESC LIMIT 1)",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---- Settings ----
+
+    pub fn load_settings(&self) -> Result<AppSettings, GalleryError> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), GalleryError> {
+        let conn = self.connect()?;
+        let json = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES ('app_settings', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    fn write_secret(&self, profile_id: &str, secret: &str) -> String {
+        if self.use_keyring && !secret.is_empty() {
+            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
+                if entry.set_password(secret).is_ok() {
+                    return String::new(); // Stored safely in OS Keychain
+                }
+            }
+        }
+        secret.to_owned()
+    }
+
+    fn read_secret(&self, profile_id: &str, fallback: &str) -> String {
+        if self.use_keyring {
+            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
+                if let Ok(pw) = entry.get_password() {
+                    if !pw.is_empty() {
+                        return pw;
+                    }
+                }
+            }
+        }
+        fallback.to_owned()
+    }
+
+    fn delete_secret(&self, profile_id: &str) {
+        if self.use_keyring {
+            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
+                let _ = entry.delete_credential();
+            }
+        }
+    }
+}
+
+fn row_to_gallery_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<GalleryItem> {
+    let thumb_path: Option<String> = row.get(12)?;
+    let thumb_uri = thumb_path
+        .as_deref()
+        .filter(|p| Path::new(p).exists())
+        .map(|p| path_to_file_uri(Path::new(p)));
+
+    Ok(GalleryItem {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        profile_name: row.get(2)?,
+        object_key: row.get(3)?,
+        public_url: row.get(4)?,
+        original_name: row.get(5)?,
+        original_format: row.get(6)?,
+        original_size: row.get(7)?,
+        uploaded_format: row.get(8)?,
+        uploaded_size: row.get(9)?,
+        width: row.get(10)?,
+        height: row.get(11)?,
+        thumb_path,
+        thumb_uri,
+        sha256: row.get(13)?,
+        created_at: row.get(14)?,
+    })
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.starts_with('/') {
+        format!("file://{out}")
+    } else {
+        format!("file:///{out}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crud_profiles_uploads_and_settings() {
+        let dir = std::env::temp_dir().join(format!("rpic-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+
+        let p = S3Profile {
+            id: "s3-1".into(),
+            name: "My R2".into(),
+            endpoint: "https://acc.r2.cloudflarestorage.com".into(),
+            region: "auto".into(),
+            bucket: "blog".into(),
+            access_key_id: "ak123".into(),
+            secret_access_key: "sk456".into(),
+            force_path_style: false,
+            custom_domain: "https://img.example.com".into(),
+            path_template: rpic_storage::default_path_template(),
+            url_suffix: "".into(),
+            is_default: true,
+        };
+        store.save_profile(&p).unwrap();
+        let list = store.list_profiles().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].secret_access_key, "sk456");
+
+        let item = GalleryItem {
+            id: "u1".into(),
+            profile_id: "s3-1".into(),
+            profile_name: "My R2".into(),
+            object_key: "rpic/2026/12/test.webp".into(),
+            public_url: "https://img.example.com/rpic/2026/12/test.webp".into(),
+            original_name: "test.png".into(),
+            original_format: "PNG".into(),
+            original_size: 204800,
+            uploaded_format: "WebP".into(),
+            uploaded_size: 24500,
+            width: 800,
+            height: 600,
+            thumb_path: None,
+            thumb_uri: None,
+            sha256: "abc".into(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        store.insert_upload(&item).unwrap();
+
+        let found = store
+            .query_uploads(&GalleryQuery {
+                search: "test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+
+        let mut settings = store.load_settings().unwrap();
+        settings.compress.quality = 85;
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.load_settings().unwrap().compress.quality, 85);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

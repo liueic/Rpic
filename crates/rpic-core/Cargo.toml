@@ -1,0 +1,16 @@
+[package]
+name = "rpic-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rpic-compress = { path = "../rpic-compress" }
+rpic-storage = { path = "../rpic-storage" }
+rpic-gallery = { path = "../rpic-gallery" }
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }

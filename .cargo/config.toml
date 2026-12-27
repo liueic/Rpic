@@ -1,0 +1,4 @@
+# Ensure MinGW (x86_64-pc-windows-gnu) exposes Windows 10 Win32 APIs
+# such as SystemTimeToTzSpecificLocalTimeEx needed by quickjs-jit-sys.
+[env]
+CFLAGS_x86_64_pc_windows_gnu = "-D_WIN32_WINNT=0x0A00"
