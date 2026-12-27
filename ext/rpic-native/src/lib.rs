@@ -433,7 +433,13 @@ impl RpicEngine {
 
     /// Previews what an S3 object key looks like for a given path template.
     pub fn preview_path_template(template: String, sample_name: String, ext: String) -> String {
-        render_path_template(&template, &sample_name, &ext, "a1b2c3d4")
+        render_path_template(
+            &template,
+            &sample_name,
+            &ext,
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "a1b2c3d4",
+        )
     }
 }
 
@@ -455,10 +461,10 @@ mod tests {
     #[test]
     fn previews_path_template() {
         let key = RpicEngine::preview_path_template(
-            "rpic/{year}/{month}/{hash8}_{filename}.{ext}".into(),
+            "{year}/{month}/{day}/{md5}.{ext}".into(),
             "screenshot".into(),
-            "webp".into(),
+            "avif".into(),
         );
-        assert!(key.ends_with("/a1b2c3d4_screenshot.webp"));
+        assert!(key.ends_with("/d41d8cd98f00b204e9800998ecf8427e.avif"));
     }
 }

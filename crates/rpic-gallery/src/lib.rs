@@ -216,6 +216,10 @@ impl GalleryStore {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            UPDATE profiles
+            SET path_template = '{year}/{month}/{day}/{md5}.{ext}'
+            WHERE path_template = 'rpic/{year}/{month}/{hash8}_{filename}.{ext}';
             "#,
         )?;
         Ok(())

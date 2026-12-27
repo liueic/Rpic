@@ -54,7 +54,7 @@ pub struct S3Profile {
 }
 
 pub fn default_path_template() -> String {
-    "rpic/{year}/{month}/{hash8}_{filename}.{ext}".to_owned()
+    "{year}/{month}/{day}/{md5}.{ext}".to_owned()
 }
 
 impl S3Profile {

@@ -2377,6 +2377,7 @@ name = "rpic-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "md-5",
  "reqwest",
  "rpic-compress",
  "rpic-gallery",

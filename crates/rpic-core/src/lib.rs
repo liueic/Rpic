@@ -14,6 +14,7 @@ use rpic_gallery::{AppSettings, GalleryError, GalleryItem, GalleryQuery, Gallery
 use rpic_storage::{delete_object, put_object, test_connection, S3Profile, StorageError};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use md5::Md5;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
@@ -250,10 +251,12 @@ impl RpicCore {
             message: format!("后台压缩线程异常: {e}"),
         })??;
 
+        let md5 = md5_hex(&compressed.bytes);
         let object_key = render_path_template(
             &profile.path_template,
             stem,
             compressed.extension,
+            &md5,
             hash8,
         );
 
@@ -489,24 +492,43 @@ impl RpicCore {
     }
 }
 
-pub fn render_path_template(template: &str, filename_stem: &str, ext: &str, hash8: &str) -> String {
+pub fn render_path_template(
+    template: &str,
+    filename_stem: &str,
+    ext: &str,
+    md5_hex: &str,
+    hash8: &str,
+) -> String {
     let tpl = if template.trim().is_empty() {
         rpic_storage::default_path_template()
     } else {
         template.trim().to_owned()
     };
     let now = Local::now();
+    let year = now.format("%Y").to_string();
+    let month = now.format("%m").to_string();
+    let day = now.format("%d").to_string();
+    let ts = now.timestamp().to_string();
     let safe_name = sanitize_filename(filename_stem);
     let uuid_short = Uuid::new_v4().simple().to_string();
+    let md5_16 = &md5_hex[..md5_hex.len().min(16)];
+    let clean_ext = ext.trim_start_matches('.');
 
-    tpl.replace("{year}", &now.format("%Y").to_string())
-        .replace("{month}", &now.format("%m").to_string())
-        .replace("{day}", &now.format("%d").to_string())
-        .replace("{timestamp}", &now.timestamp().to_string())
+    tpl.replace("{year}", &year)
+        .replace("{YYYY}", &year)
+        .replace("{month}", &month)
+        .replace("{MM}", &month)
+        .replace("{day}", &day)
+        .replace("{DD}", &day)
+        .replace("{timestamp}", &ts)
         .replace("{uuid}", &uuid_short)
+        .replace("{md5}", md5_hex)
+        .replace("{MD5}", md5_hex)
+        .replace("{md5_16}", md5_16)
+        .replace("{MD5_16}", md5_16)
         .replace("{hash8}", hash8)
         .replace("{filename}", &safe_name)
-        .replace("{ext}", ext.trim_start_matches('.'))
+        .replace("{ext}", clean_ext)
         .trim_start_matches('/')
         .to_owned()
 }
@@ -601,6 +623,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hasher.update(bytes);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+fn md5_hex(bytes: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
     for b in digest {
         hex.push_str(&format!("{b:02x}"));
     }
@@ -860,18 +893,22 @@ fn convert_piclist_path_template(raw: &str) -> String {
         .replace("{fullName}", "{filename}.{ext}")
         .replace("{fileName}", "{filename}")
         .replace("{extName}", "{ext}")
-        .replace("{md5-16}", "{hash8}")
-        .replace("{md5}", "{hash8}")
+        .replace("{md5-16}", "{md5_16}")
         .replace("{sha256-n}", "{hash8}")
         .replace("{sha256}", "{hash8}")
         .replace("{rand:6}", "{hash8}")
         .replace("{rand:8}", "{hash8}");
 
-    if converted.contains("{filename}") || converted.contains("{ext}") || converted.contains("{uuid}") {
+    if converted.contains("{filename}")
+        || converted.contains("{ext}")
+        || converted.contains("{uuid}")
+        || converted.contains("{md5}")
+        || converted.contains("{md5_16}")
+    {
         converted
     } else {
         let prefix = converted.trim_end_matches('/');
-        format!("{prefix}/{{year}}/{{month}}/{{hash8}}_{{filename}}.{{ext}}")
+        format!("{prefix}/{{year}}/{{month}}/{{day}}/{{md5}}.{{ext}}")
     }
 }
 
@@ -1084,14 +1121,27 @@ mod tests {
 
     #[test]
     fn renders_path_template_cleanly() {
-        let key = render_path_template(
+        let md5 = "d41d8cd98f00b204e9800998ecf8427e";
+        // Default YYYY/MM/DD/MD5.ext (no original filename kept)
+        let default_key = render_path_template("", "CafeStella_screenshot_2025", "avif", md5, "a1b2c3d4");
+        assert!(default_key.ends_with("/d41d8cd98f00b204e9800998ecf8427e.avif"));
+        assert!(!default_key.contains("CafeStella"));
+
+        // Uppercase alias support {YYYY}/{MM}/{DD}/{MD5}.{ext}
+        let upper_key = render_path_template("{YYYY}/{MM}/{DD}/{MD5}.{ext}", "ignored", "webp", md5, "a1b2c3d4");
+        assert_eq!(upper_key.split('/').count(), 4);
+        assert!(upper_key.ends_with("/d41d8cd98f00b204e9800998ecf8427e.webp"));
+
+        // Explicit custom template with filename
+        let custom_key = render_path_template(
             "img/{year}/{month}/{hash8}_{filename}.{ext}",
             "my photo (1)",
             "webp",
+            md5,
             "a1b2c3d4",
         );
-        assert!(key.starts_with("img/"));
-        assert!(key.ends_with("/a1b2c3d4_my_photo__1.webp"));
+        assert!(custom_key.starts_with("img/"));
+        assert!(custom_key.ends_with("/a1b2c3d4_my_photo__1.webp"));
     }
 
     #[test]
@@ -1305,7 +1355,7 @@ mod tests {
         let r2 = imported.iter().find(|p| p.bucket == "blog-r2").unwrap();
         assert_eq!(r2.name, "Cloudflare R2 Primary");
         assert!(r2.force_path_style);
-        assert_eq!(r2.path_template, "blog/{year}/{month}/{hash8}.{ext}");
+        assert_eq!(r2.path_template, "blog/{year}/{month}/{md5}.{ext}");
 
         let minio = imported.iter().find(|p| p.bucket == "media").unwrap();
         assert_eq!(minio.endpoint, "http://127.0.0.1:9000");

@@ -26,7 +26,15 @@ export interface StoragePageProps {
   onRefreshProfiles: () => Promise<void>;
 }
 
-const DEFAULT_PATH_TEMPLATE = "rpic/{year}/{month}/{hash8}_{filename}.{ext}";
+const DEFAULT_PATH_TEMPLATE = "{year}/{month}/{day}/{md5}.{ext}";
+
+const PATH_TEMPLATE_PRESETS: { label: string; template: string }[] = [
+  { label: "YYYY/MM/DD/MD5（默认）", template: "{year}/{month}/{day}/{md5}.{ext}" },
+  { label: "YYYY/MM/MD5短码", template: "{year}/{month}/{md5_16}.{ext}" },
+  { label: "YYYY/MM/DD/UUID", template: "{year}/{month}/{day}/{uuid}.{ext}" },
+  { label: "YYYY/MM/时间戳+短码", template: "{year}/{month}/{timestamp}_{hash8}.{ext}" },
+  { label: "仅 MD5 平铺", template: "{md5}.{ext}" },
+];
 
 function emptyDraft(): S3ProfileInput {
   return {
@@ -386,6 +394,15 @@ export function StoragePage(props: StoragePageProps) {
                         >
                           {`Bucket: ${profile().bucket} · Region: ${profile().region} · ${profile().endpoint}`}
                         </Text>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: token("muted-foreground"),
+                            numberOfLines: 1,
+                          }}
+                        >
+                          {`路径模板: ${profile().pathTemplate || DEFAULT_PATH_TEMPLATE}`}
+                        </Text>
                         <If when={profile().customDomain.trim().length > 0}>
                           <Text
                             style={{
@@ -550,9 +567,57 @@ export function StoragePage(props: StoragePageProps) {
                 />
               </View>
 
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: token("foreground") }}>
+                  常用路径格式预设（默认不保留原文件名）
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
+                    {(preset) => {
+                      const active = () => (draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template;
+                      return (
+                        <Button
+                          selected={active()}
+                          onPress={() => updateField("pathTemplate", preset().template)}
+                          style={{
+                            height: 26,
+                            paddingHorizontal: 10,
+                            borderRadius: 4,
+                            backgroundColor: active()
+                              ? token("primary")
+                              : getFluentPalette().controlBg,
+                            borderWidth: 1,
+                            borderColor: active()
+                              ? token("primary")
+                              : getFluentPalette().controlBorder,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            cursor: "pointer",
+                            transitionProperty: "background-color, transform",
+                            transitionDuration: "120ms",
+                            transitionTimingFunction: FLUENT_EASE,
+                          }}
+                          activeStyle={{ scale: 0.97 }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active() ? "600" : "400",
+                              color: active() ? token("primary-foreground") : token("foreground"),
+                            }}
+                          >
+                            {preset().label}
+                          </Text>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </View>
+
               <FluentTextBox
-                label="对象路径模板"
-                hint="可用变量：{year} {month} {day} {timestamp} {uuid} {hash8} {filename} {ext}"
+                label="对象路径模板（支持自定义）"
+                hint="可用变量：{year}/{YYYY} {month}/{MM} {day}/{DD} {md5}/{MD5} {md5_16} {uuid} {timestamp} {hash8} {filename} {ext}"
                 value={draft().pathTemplate}
                 onChange={(v) => updateField("pathTemplate", v)}
               />
