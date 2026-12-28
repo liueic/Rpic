@@ -521,6 +521,18 @@ export const RpicApi = {
       };
     }
   },
+
+  sfSymbolUri(name: string, pointSize = 16, weight: string = "regular"): string {
+    try {
+      const fn = (RpicEngine as unknown as {
+        sfSymbolUri?: (name: string, pointSize: number, weight: string) => string;
+      }).sfSymbolUri;
+      if (typeof fn !== "function") return "";
+      return fn(name, Math.round(pointSize), weight) || "";
+    } catch {
+      return "";
+    }
+  },
 };
 
 export function formatBytes(bytes: number): string {

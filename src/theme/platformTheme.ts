@@ -1,15 +1,67 @@
-import { accentColor, colorScheme, effect, platform, setTheme, type Theme } from "nsh";
+import {
+  accentColor,
+  colorScheme,
+  effect,
+  platform,
+  setColorScheme,
+  setTheme,
+  Storage,
+  signal,
+  type Theme,
+  type ViewStyle,
+} from "nsh";
 
-export interface FluentPalette {
-  /** Elevated content canvas fill over Mica/Mica Alt (`LayerFillColorDefault`) */
+export const isMacOS = platform.os === "macos";
+export const isWindowsOS = platform.os === "windows";
+export const isLinuxOS = platform.os === "linux";
+
+export const PLATFORM_BEZIER: readonly [number, number, number, number] = isMacOS
+  ? [0.22, 1.0, 0.36, 1.0]
+  : [0.1, 0.9, 0.2, 1.0];
+
+export const PLATFORM_EASE = isMacOS
+  ? ("cubic-bezier(0.22, 1.0, 0.36, 1.0)" as const)
+  : ("cubic-bezier(0.1, 0.9, 0.2, 1.0)" as const);
+
+export interface PlatformRadii {
+  /** Small tags, thumbnails, tiny badges */
+  xs: number;
+  /** Standard buttons, inputs, segmented items */
+  control: number;
+  /** Cards, list rows, drawers */
+  card: number;
+  /** Drop zone, modal panels, large surfaces */
+  panel: number;
+  /** Floating sidebar island & main canvas container */
+  island: number;
+  canvas: number;
+  /** Full capsule / pill */
+  pill: number;
+}
+
+export interface PlatformPalette {
+  os: "macos" | "windows" | "linux";
+  isMac: boolean;
+  isWindows: boolean;
+  isDark: boolean;
+  borderCurve: "continuous" | "circular";
+  radius: PlatformRadii;
+  /** Restrained translucent main content canvas fill */
   layerBg: string;
   layerBorder: string;
-  /** Standard Card (`CardBackgroundFillColorDefault`) */
+  layerShadow: string;
+  /** Floating island sidebar & toolbar glass surface */
+  glassIslandBg: string;
+  glassToolbarBg: string;
+  glassBorder: string;
+  glassRimTop: string;
+  glassShadow: string;
+  /** Standard card surface */
   cardBg: string;
   cardHoverBg: string;
   cardBorder: string;
   cardShadow: string;
-  /** WinUI 3 Standard Control (Button / ComboBox / Input) with 3D bevel */
+  /** Control surfaces (Button / Input / Segmented thumb) */
   controlBg: string;
   controlHoverBg: string;
   controlPressedBg: string;
@@ -17,29 +69,205 @@ export interface FluentPalette {
   controlBevelTop: string;
   controlBevelBottom: string;
   controlShadow: string;
-  /** Accent Button bevels */
+  /** Active segmented thumb */
+  segmentTrackBg: string;
+  segmentThumbBg: string;
+  segmentThumbBorder: string;
+  segmentThumbShadow: string;
+  /** Focus ring for inputs (used on macOS instead of WinUI bottom border) */
+  focusRingColor: string;
+  /** Accent button bevels / rim */
   accentBevelTop: string;
   accentBevelBottom: string;
-  /** Subtle interactive surfaces (NavItem / Icon buttons) */
+  /** Navigation item active / hover */
+  navSelectedBg: string;
+  navSelectedBorder: string;
+  navSelectedShadow: string;
+  /** Subtle interactive surfaces */
   subtleHoverBg: string;
   subtlePressedBg: string;
-  /** Segmented control / DropZone highlight tint */
+  /** Highlights & semantic pills */
   dropActiveBg: string;
   badgeBg: string;
   successFg: string;
   successBg: string;
+  dangerBg: string;
+  dangerBorder: string;
+  warningBg: string;
+  warningFg: string;
+  /** Native switch track & thumb */
+  switchOffBg: string;
+  switchOffBorder: string;
+  switchThumbOff: string;
+  switchThumbOn: string;
+  /** Slider track */
+  sliderTrackBg: string;
+  /** MiniDrop floating glass */
+  miniDropBg: string;
+  miniDropCardBg: string;
 }
 
+const MAC_RADII: PlatformRadii = {
+  xs: 5,
+  control: 6,
+  card: 10,
+  panel: 12,
+  island: 0,
+  canvas: 0,
+  pill: 999,
+};
+
+const WIN_RADII: PlatformRadii = {
+  xs: 4,
+  control: 4,
+  card: 6,
+  panel: 8,
+  island: 8,
+  canvas: 8,
+  pill: 999,
+};
+
+const LINUX_RADII: PlatformRadii = {
+  xs: 6,
+  control: 8,
+  card: 12,
+  panel: 14,
+  island: 12,
+  canvas: 12,
+  pill: 999,
+};
+
 /**
- * Reactive WinUI 3 / Fluent 2 elevation & bevel palette synced with Light/Dark mode.
- * Reads `colorScheme()` so any style function or component calling it updates automatically.
+ * Reactive platform-native elevation, corner curvature, and Liquid Glass palette
+ * synced automatically with Light/Dark mode.
+ *
+ * - macOS:   Direction A Tahoe Liquid Glass (floating island sidebar + glass toolbar pills
+ *            + restrained translucent content canvas for crisp thumbnail & text legibility).
+ * - Windows: Authentic WinUI 3 / Fluent 2 elevation & 3D bevels over Mica Alt.
+ * - Linux:   GTK 4 / Libadwaita crisp layered surfaces.
  */
-export function getFluentPalette(): FluentPalette {
+function computePlatformPalette(): PlatformPalette {
   const dark = colorScheme() === "dark";
+
+  if (isMacOS) {
+    const base = {
+      os: "macos" as const,
+      isMac: true as const,
+      isWindows: false as const,
+      borderCurve: "continuous" as const,
+      radius: MAC_RADII,
+      glassIslandBg: "transparent",
+      glassShadow: "none",
+      cardShadow: "none",
+      focusRingColor: dark ? "rgba(10, 132, 255, 0.38)" : "rgba(0, 122, 255, 0.28)",
+      accentBevelTop: "rgba(255, 255, 255, 0.20)",
+      accentBevelBottom: "rgba(0, 0, 0, 0.14)",
+      navSelectedBorder: "transparent",
+      navSelectedShadow: "none",
+      successFg: dark ? "#32d74b" : "#248a3d",
+      warningFg: dark ? "#ffd60a" : "#b25000",
+      switchThumbOff: "#ffffff",
+      switchThumbOn: "#ffffff",
+      miniDropCardBg: dark ? "rgba(255, 255, 255, 0.07)" : "rgba(255, 255, 255, 0.55)",
+    };
+
+    if (dark) {
+      return {
+        ...base,
+        isDark: true,
+        layerBg: "#1e1e20",
+        layerBorder: "rgba(255, 255, 255, 0.08)",
+        layerShadow: "none",
+        glassToolbarBg: "rgba(255, 255, 255, 0.06)",
+        glassBorder: "rgba(255, 255, 255, 0.10)",
+        glassRimTop: "rgba(255, 255, 255, 0.12)",
+        cardBg: "#2a2a2e",
+        cardHoverBg: "#323237",
+        cardBorder: "rgba(255, 255, 255, 0.075)",
+        controlBg: "rgba(255, 255, 255, 0.085)",
+        controlHoverBg: "rgba(255, 255, 255, 0.13)",
+        controlPressedBg: "rgba(255, 255, 255, 0.06)",
+        controlBorder: "rgba(255, 255, 255, 0.11)",
+        controlBevelTop: "rgba(255, 255, 255, 0.11)",
+        controlBevelBottom: "rgba(255, 255, 255, 0.11)",
+        controlShadow: "0 1px 1px rgba(0, 0, 0, 0.18)",
+        segmentTrackBg: "rgba(255, 255, 255, 0.085)",
+        segmentThumbBg: "#5b5b62",
+        segmentThumbBorder: "rgba(255, 255, 255, 0.08)",
+        segmentThumbShadow: "0 1px 3px rgba(0, 0, 0, 0.30)",
+        navSelectedBg: "rgba(255, 255, 255, 0.11)",
+        subtleHoverBg: "rgba(255, 255, 255, 0.065)",
+        subtlePressedBg: "rgba(255, 255, 255, 0.04)",
+        dropActiveBg: "rgba(10, 132, 255, 0.16)",
+        badgeBg: "rgba(255, 255, 255, 0.08)",
+        successBg: "rgba(50, 215, 75, 0.14)",
+        dangerBg: "rgba(255, 69, 58, 0.14)",
+        dangerBorder: "rgba(255, 69, 58, 0.38)",
+        warningBg: "rgba(255, 214, 10, 0.14)",
+        switchOffBg: "rgba(255, 255, 255, 0.20)",
+        switchOffBorder: "rgba(255, 255, 255, 0.08)",
+        sliderTrackBg: "rgba(255, 255, 255, 0.16)",
+        miniDropBg: "rgba(40, 40, 44, 0.45)",
+      };
+    }
+
+    return {
+      ...base,
+      isDark: false,
+      layerBg: "#f4f4f6",
+      layerBorder: "rgba(0, 0, 0, 0.08)",
+      layerShadow: "none",
+      glassToolbarBg: "rgba(255, 255, 255, 0.45)",
+      glassBorder: "rgba(0, 0, 0, 0.08)",
+      glassRimTop: "rgba(255, 255, 255, 0.55)",
+      cardBg: "#ffffff",
+      cardHoverBg: "#fafafc",
+      cardBorder: "rgba(0, 0, 0, 0.075)",
+      controlBg: "#ffffff",
+      controlHoverBg: "#f6f6f8",
+      controlPressedBg: "#ececef",
+      controlBorder: "rgba(0, 0, 0, 0.12)",
+      controlBevelTop: "rgba(0, 0, 0, 0.10)",
+      controlBevelBottom: "rgba(0, 0, 0, 0.10)",
+      controlShadow: "0 1px 1px rgba(0, 0, 0, 0.05)",
+      segmentTrackBg: "rgba(0, 0, 0, 0.065)",
+      segmentThumbBg: "#ffffff",
+      segmentThumbBorder: "rgba(0, 0, 0, 0.06)",
+      segmentThumbShadow: "0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04)",
+      navSelectedBg: "rgba(0, 0, 0, 0.075)",
+      subtleHoverBg: "rgba(0, 0, 0, 0.045)",
+      subtlePressedBg: "rgba(0, 0, 0, 0.075)",
+      dropActiveBg: "rgba(0, 122, 255, 0.10)",
+      badgeBg: "rgba(0, 0, 0, 0.05)",
+      successBg: "rgba(52, 199, 89, 0.12)",
+      dangerBg: "rgba(255, 59, 48, 0.10)",
+      dangerBorder: "rgba(255, 59, 48, 0.30)",
+      warningBg: "rgba(255, 149, 0, 0.12)",
+      switchOffBg: "rgba(120, 120, 128, 0.26)",
+      switchOffBorder: "rgba(0, 0, 0, 0.04)",
+      sliderTrackBg: "rgba(0, 0, 0, 0.14)",
+      miniDropBg: "rgba(255, 255, 255, 0.35)",
+    };
+  }
+
+  const radii = isLinuxOS ? LINUX_RADII : WIN_RADII;
+  const curve = isLinuxOS ? "continuous" : "circular";
   if (dark) {
     return {
+      os: isLinuxOS ? "linux" : "windows",
+      isMac: false,
+      isWindows: isWindowsOS,
+      isDark: true,
+      borderCurve: curve,
+      radius: radii,
       layerBg: "rgba(44, 44, 44, 0.52)",
       layerBorder: "rgba(255, 255, 255, 0.065)",
+      layerShadow: "0 0 0 rgba(0, 0, 0, 0)",
+      glassIslandBg: "transparent",
+      glassToolbarBg: "transparent",
+      glassBorder: "rgba(255, 255, 255, 0.065)",
+      glassRimTop: "rgba(255, 255, 255, 0.065)",
+      glassShadow: "0 0 0 rgba(0, 0, 0, 0)",
       cardBg: "rgba(255, 255, 255, 0.052)",
       cardHoverBg: "rgba(255, 255, 255, 0.078)",
       cardBorder: "rgba(255, 255, 255, 0.075)",
@@ -51,19 +279,51 @@ export function getFluentPalette(): FluentPalette {
       controlBevelTop: "rgba(255, 255, 255, 0.115)",
       controlBevelBottom: "rgba(255, 255, 255, 0.065)",
       controlShadow: "0 1px 2px rgba(0, 0, 0, 0.18)",
+      segmentTrackBg: "rgba(255, 255, 255, 0.075)",
+      segmentThumbBg: "rgba(255, 255, 255, 0.085)",
+      segmentThumbBorder: "rgba(255, 255, 255, 0.075)",
+      segmentThumbShadow: "0 1px 2px rgba(0, 0, 0, 0.18)",
+      focusRingColor: "rgba(96, 205, 255, 0.35)",
       accentBevelTop: "rgba(255, 255, 255, 0.14)",
       accentBevelBottom: "rgba(0, 0, 0, 0.28)",
+      navSelectedBg: "rgba(255, 255, 255, 0.06)",
+      navSelectedBorder: "transparent",
+      navSelectedShadow: "0 0 0 rgba(0, 0, 0, 0)",
       subtleHoverBg: "rgba(255, 255, 255, 0.06)",
       subtlePressedBg: "rgba(255, 255, 255, 0.04)",
       dropActiveBg: "rgba(76, 194, 255, 0.11)",
       badgeBg: "rgba(255, 255, 255, 0.075)",
       successFg: "#6ccb5f",
       successBg: "rgba(108, 203, 95, 0.14)",
+      dangerBg: "rgba(196, 43, 28, 0.16)",
+      dangerBorder: "rgba(255, 153, 164, 0.5)",
+      warningBg: "rgba(245, 158, 11, 0.2)",
+      warningFg: "#fcd34d",
+      switchOffBg: "transparent",
+      switchOffBorder: "#c8c8c8",
+      switchThumbOff: "#c8c8c8",
+      switchThumbOn: "#000000",
+      sliderTrackBg: "rgba(255, 255, 255, 0.12)",
+      miniDropBg: "rgba(44, 44, 44, 0.58)",
+      miniDropCardBg: "rgba(255, 255, 255, 0.055)",
     };
   }
+
   return {
+    os: isLinuxOS ? "linux" : "windows",
+    isMac: false,
+    isWindows: isWindowsOS,
+    isDark: false,
+    borderCurve: curve,
+    radius: radii,
     layerBg: "rgba(255, 255, 255, 0.56)",
     layerBorder: "rgba(0, 0, 0, 0.065)",
+    layerShadow: "0 0 0 rgba(0, 0, 0, 0)",
+    glassIslandBg: "transparent",
+    glassToolbarBg: "transparent",
+    glassBorder: "rgba(0, 0, 0, 0.065)",
+    glassRimTop: "rgba(0, 0, 0, 0.065)",
+    glassShadow: "0 0 0 rgba(0, 0, 0, 0)",
     cardBg: "rgba(255, 255, 255, 0.74)",
     cardHoverBg: "rgba(255, 255, 255, 0.92)",
     cardBorder: "rgba(0, 0, 0, 0.06)",
@@ -75,22 +335,100 @@ export function getFluentPalette(): FluentPalette {
     controlBevelTop: "rgba(0, 0, 0, 0.055)",
     controlBevelBottom: "rgba(0, 0, 0, 0.16)",
     controlShadow: "0 1px 2px rgba(0, 0, 0, 0.04)",
+    segmentTrackBg: "rgba(0, 0, 0, 0.05)",
+    segmentThumbBg: "rgba(255, 255, 255, 0.86)",
+    segmentThumbBorder: "rgba(0, 0, 0, 0.06)",
+    segmentThumbShadow: "0 1px 2px rgba(0, 0, 0, 0.05)",
+    focusRingColor: "rgba(0, 103, 192, 0.25)",
     accentBevelTop: "rgba(255, 255, 255, 0.18)",
     accentBevelBottom: "rgba(0, 0, 0, 0.25)",
+    navSelectedBg: "rgba(0, 0, 0, 0.042)",
+    navSelectedBorder: "transparent",
+    navSelectedShadow: "0 0 0 rgba(0, 0, 0, 0)",
     subtleHoverBg: "rgba(0, 0, 0, 0.042)",
     subtlePressedBg: "rgba(0, 0, 0, 0.028)",
     dropActiveBg: "rgba(0, 103, 192, 0.075)",
     badgeBg: "rgba(0, 0, 0, 0.05)",
     successFg: "#0f7b0f",
     successBg: "rgba(15, 123, 15, 0.1)",
+    dangerBg: "rgba(196, 43, 28, 0.12)",
+    dangerBorder: "rgba(196, 43, 28, 0.55)",
+    warningBg: "rgba(180, 83, 9, 0.14)",
+    warningFg: "#b45309",
+    switchOffBg: "transparent",
+    switchOffBorder: "#5d5d5d",
+    switchThumbOff: "#5d5d5d",
+    switchThumbOn: "#ffffff",
+    sliderTrackBg: "rgba(0, 0, 0, 0.12)",
+    miniDropBg: "rgba(255, 255, 255, 0.62)",
+    miniDropCardBg: "rgba(255, 255, 255, 0.78)",
+  };
+}
+
+/**
+ * Helper for native Apple Liquid Glass surfaces on macOS 26+ with `backdropFilter` blur fallback.
+ * Returns an empty object on Windows / Linux so native Mica / GTK surfaces remain clean.
+ */
+let cachedProxy: PlatformPalette | null = null;
+
+/**
+ * Live-reactive palette. Reading `getPlatformPalette().cardBg` inside a `style={{}}`
+ * expression subscribes the current render/style evaluation to `colorScheme()`,
+ * because the value is resolved lazily on every property access.
+ */
+export function getPlatformPalette(): PlatformPalette {
+  if (!cachedProxy) {
+    cachedProxy = new Proxy({} as PlatformPalette, {
+      get(_target, prop: keyof PlatformPalette) {
+        return computePlatformPalette()[prop];
+      },
+    });
+  }
+  return cachedProxy;
+}
+
+export type AppearancePreference = "system" | "light" | "dark";
+export const appearancePreference = signal<AppearancePreference>("system");
+let appearanceLoaded = false;
+
+export function applyAppearancePreference(pref: AppearancePreference): void {
+  appearancePreference.set(pref);
+  setColorScheme(pref);
+}
+
+export function setAppearancePreference(pref: AppearancePreference): void {
+  applyAppearancePreference(pref);
+  void Storage.setItem("rpic.appearance", pref).catch(() => {});
+}
+
+export function initAppearancePreference(): void {
+  if (appearanceLoaded) return;
+  appearanceLoaded = true;
+  void Storage.getItem("rpic.appearance").then((saved) => {
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      applyAppearancePreference(saved);
+    }
+  }).catch(() => {});
+}
+
+export function getGlassSurfaceStyle(
+  variant: "regular" | "clear" | "regular interactive" | "clear interactive" = "regular",
+  blurPx = 28
+): ViewStyle {
+  if (!isMacOS) return {};
+  return {
+    glassEffect: variant,
+    backdropFilter: `blur(${blurPx}px)`,
+    borderCurve: "continuous",
   };
 }
 
 /**
  * Builds platform-native design tokens:
+ * - macOS:   Apple HIG / Tahoe Liquid Glass (SF Pro, transparent window shell for native vibrancy,
+ *            restrained translucent surfaces, system accent)
  * - Windows: Fluent 2 (4px spacing grid, Mica translucency, Segoe UI Variable, system accent)
- * - macOS:   Apple HIG (SF Pro, vibrant sidebar, system accent)
- * - Linux:   GTK 4 / Libadwaita-inspired crisp opaque surfaces
+ * - Linux:   GTK 4 / Libadwaita crisp opaque surfaces
  */
 function buildPlatformTheme(sysAccent: string | null, isDark: boolean): Theme {
   if (platform.os === "macos") {
@@ -99,27 +437,27 @@ function buildPlatformTheme(sysAccent: string | null, isDark: boolean): Theme {
     return {
       cssVars: {
         theme: {
-          radius: "0.625rem",
+          radius: "0.5rem",
           "font-sans": "-apple-system, 'SF Pro Text', 'PingFang SC', sans-serif",
         },
         light: {
-          background: "#f5f5f7",
+          background: "#f4f4f6",
           foreground: "#1d1d1f",
           card: "#ffffff",
           "card-foreground": "#1d1d1f",
-          popover: "#ffffff",
+          popover: "#f6f6f8",
           "popover-foreground": "#1d1d1f",
           primary: primaryLight,
           "primary-foreground": "#ffffff",
-          secondary: "#f0f0f2",
+          secondary: "#ececef",
           "secondary-foreground": "#1d1d1f",
-          muted: "#e8e8ed",
+          muted: "#e9e9ed",
           "muted-foreground": "#6e6e73",
-          accent: "#e5e5ea",
+          accent: "rgba(0, 0, 0, 0.06)",
           "accent-foreground": "#1d1d1f",
-          destructive: "#ff3b30",
-          border: "#d2d2d7",
-          input: "#d2d2d7",
+          destructive: "#d70015",
+          border: "rgba(0, 0, 0, 0.09)",
+          input: "rgba(0, 0, 0, 0.14)",
           ring: primaryLight,
           sidebar: "transparent",
           "sidebar-foreground": "#1d1d1f",
@@ -127,35 +465,35 @@ function buildPlatformTheme(sysAccent: string | null, isDark: boolean): Theme {
           "sidebar-primary-foreground": "#ffffff",
           "sidebar-accent": "rgba(0, 0, 0, 0.06)",
           "sidebar-accent-foreground": "#1d1d1f",
-          "sidebar-border": "rgba(0, 0, 0, 0.08)",
+          "sidebar-border": "rgba(0, 0, 0, 0.07)",
           "sidebar-ring": primaryLight,
         },
         dark: {
-          background: "#1e1e1e",
+          background: "#1e1e20",
           foreground: "#f5f5f7",
-          card: "#28282a",
+          card: "#2a2a2e",
           "card-foreground": "#f5f5f7",
-          popover: "#2c2c2e",
+          popover: "#2c2c30",
           "popover-foreground": "#f5f5f7",
           primary: primaryDark,
           "primary-foreground": "#ffffff",
-          secondary: "#2c2c2e",
+          secondary: "#323237",
           "secondary-foreground": "#f5f5f7",
-          muted: "#3a3a3c",
-          "muted-foreground": "#98989d",
-          accent: "#3a3a3c",
+          muted: "#323237",
+          "muted-foreground": "#98989f",
+          accent: "rgba(255, 255, 255, 0.10)",
           "accent-foreground": "#f5f5f7",
           destructive: "#ff453a",
-          border: "#38383a",
-          input: "#48484a",
+          border: "rgba(255, 255, 255, 0.10)",
+          input: "rgba(255, 255, 255, 0.16)",
           ring: primaryDark,
           sidebar: "transparent",
           "sidebar-foreground": "#f5f5f7",
           "sidebar-primary": primaryDark,
           "sidebar-primary-foreground": "#ffffff",
-          "sidebar-accent": "rgba(255, 255, 255, 0.09)",
+          "sidebar-accent": "rgba(255, 255, 255, 0.11)",
           "sidebar-accent-foreground": "#f5f5f7",
-          "sidebar-border": "rgba(255, 255, 255, 0.08)",
+          "sidebar-border": "rgba(255, 255, 255, 0.11)",
           "sidebar-ring": primaryDark,
         },
       },
@@ -231,7 +569,6 @@ function buildPlatformTheme(sysAccent: string | null, isDark: boolean): Theme {
   }
 
   // Windows Fluent 2 Design System (WinUI 3):
-  // Let real Windows 11 Mica Alt show through the shell, while surfaces use Fluent 2 Layer fills.
   const primaryLight = sysAccent ?? "#0067c0";
   const primaryDark = sysAccent ?? "#60cdff";
   const primaryFgDark = isDark ? "#000000" : "#ffffff";

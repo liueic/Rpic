@@ -28,7 +28,7 @@
         "border": "#e5e5e5",
         "input": "#d1d1d1",
         "ring": "#0067c0",
-        "sidebar": "#f3f3f3",
+        "sidebar": "transparent",
         "sidebar-foreground": "#1b1b1b",
         "sidebar-primary": "#0067c0",
         "sidebar-primary-foreground": "#ffffff",
@@ -56,7 +56,7 @@
         "border": "#3a3a3a",
         "input": "#454545",
         "ring": "#4cc2ff",
-        "sidebar": "#202020",
+        "sidebar": "transparent",
         "sidebar-foreground": "#ffffff",
         "sidebar-primary": "#4cc2ff",
         "sidebar-primary-foreground": "#000000",
@@ -71,5 +71,9 @@
     "rpic-native": {
       "path": "ext/rpic-native"
     }
+  },
+  "window": {
+    "transparent": true,
+    "backdrop": "sidebar"
   }
 }

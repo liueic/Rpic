@@ -4,6 +4,8 @@
 //! OpenDAL S3 storage, SQLite gallery & thumbnail cache, and OS Keychain)
 //! to NSH TSX via typed async `#[module]` commands.
 
+mod sf_symbol;
+
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
@@ -783,6 +785,12 @@ impl RpicEngine {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "a1b2c3d4",
         )
+    }
+
+    /// Renders a native Apple SF Symbol to a monochrome template PNG data URI on macOS.
+    /// Returns an empty string on non-macOS platforms or if the symbol name is unavailable.
+    pub fn sf_symbol_uri(name: String, point_size: u32, weight: String) -> String {
+        sf_symbol::sf_symbol_uri(&name, point_size, &weight)
     }
 }
 

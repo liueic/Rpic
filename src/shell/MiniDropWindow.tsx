@@ -11,14 +11,15 @@ import {
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import {
+  formatTargetLabel,
   RpicApi,
   type AppSettings,
   type UploadOutcome,
 } from "../api/rpicApi";
 import type { UploadBatchSummary } from "../pages/UploadPage";
-import { getFluentPalette } from "../theme/platformTheme";
-import { FLUENT_EASE } from "../ui/FluentControls";
-import { FluentIcon } from "../ui/FluentIcon";
+import { getPlatformPalette } from "../theme/platformTheme";
+import { PLATFORM_EASE } from "../ui/NativeControls";
+import { NativeIcon } from "../ui/NativeIcon";
 
 export interface MiniDropWindowProps {
   visible: () => boolean;
@@ -304,21 +305,7 @@ function MiniDropContent(props: Omit<MiniDropWindowProps, "visible">) {
     }
   }
 
-  const pillBg = () => {
-    const k = statusKind();
-    if (k === "success") return getFluentPalette().successBg;
-    if (k === "error") return "rgba(196, 43, 28, 0.16)";
-    if (k === "compressing" || k === "uploading") return getFluentPalette().dropActiveBg;
-    return getFluentPalette().badgeBg;
-  };
-
-  const pillFg = () => {
-    const k = statusKind();
-    if (k === "success") return getFluentPalette().successFg;
-    if (k === "error") return token("destructive");
-    if (k === "compressing" || k === "uploading") return token("primary");
-    return token("muted-foreground");
-  };
+  const p = () => getPlatformPalette();
 
   const mainIcon = () => {
     const k = statusKind();
@@ -326,6 +313,14 @@ function MiniDropContent(props: Omit<MiniDropWindowProps, "visible">) {
     if (k === "error") return "warning" as const;
     if (k === "compressing") return "compress" as const;
     return "upload" as const;
+  };
+
+  const statusColor = (): string => {
+    const k = statusKind();
+    if (k === "success") return p().successFg;
+    if (k === "error") return token("destructive");
+    if (k === "compressing" || k === "uploading") return token("primary");
+    return token("foreground");
   };
 
   return (
@@ -338,156 +333,120 @@ function MiniDropContent(props: Omit<MiniDropWindowProps, "visible">) {
       }}
       style={{
         flex: 1,
-        backgroundColor: getFluentPalette().layerBg,
-        padding: 8,
-        gap: 6,
+        // Popover material comes from the Window backdrop; keep content layer transparent.
+        backgroundColor: "transparent",
+        borderRadius: p().isMac ? 12 : 8,
+        borderCurve: p().borderCurve,
+        paddingHorizontal: 12,
+        paddingTop: 4,
+        paddingBottom: 10,
+        gap: 8,
+        overflow: "hidden",
       }}
     >
       {/* Compact Draggable Header Bar */}
       <View
         desktop={{ windowDrag: true }}
         style={{
-          height: 24,
+          height: 26,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 6,
-          paddingHorizontal: 2,
+          gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-          <View
-            style={{
-              width: 16,
-              height: 16,
-              borderRadius: 4,
-              backgroundColor: token("primary"),
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
-            <Text
-              style={{
-                fontSize: 9,
-                fontWeight: "700",
-                color: token("primary-foreground"),
-                userSelect: "none",
-              }}
-            >
-              R
-            </Text>
-          </View>
-          <View
-            style={{
-              paddingHorizontal: 6,
-              paddingVertical: 1,
-              borderRadius: 4,
-              backgroundColor: getFluentPalette().badgeBg,
-              maxWidth: 180,
-            }}
-          >
-            <Text
-              style={{
-                fontSize: 10,
-                fontWeight: "600",
-                color: token("foreground"),
-                numberOfLines: 1,
-                userSelect: "none",
-              }}
-            >
-              {props.activeProfileName() || "未配置 S3"}
-            </Text>
-          </View>
-        </View>
+        <Text
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontSize: 11.5,
+            fontWeight: "500",
+            color: token("muted-foreground"),
+            numberOfLines: 1,
+            userSelect: "none",
+          }}
+        >
+          {props.activeProfileName() ? `拖入即传 · ${props.activeProfileName()}` : "拖入即传"}
+        </Text>
 
         <Button
           desktop={{ windowDrag: false }}
-          accessibilityLabel="关闭悬浮上传窗"
+          accessibilityLabel="关闭悬浮窗"
           onPress={props.onClose}
           style={{
             width: 22,
             height: 22,
-            borderRadius: 4,
+            borderRadius: 6,
+            backgroundColor: "transparent",
             alignItems: "center",
             justifyContent: "center",
             cursor: "pointer",
             transitionProperty: "background-color, transform",
             transitionDuration: "120ms",
-            transitionTimingFunction: FLUENT_EASE,
+            transitionTimingFunction: PLATFORM_EASE,
           }}
-          hoverStyle={{ backgroundColor: getFluentPalette().subtleHoverBg }}
-          activeStyle={{ backgroundColor: getFluentPalette().subtlePressedBg, scale: 0.92 }}
+          hoverStyle={{ backgroundColor: p().subtleHoverBg }}
+          activeStyle={{ backgroundColor: p().subtlePressedBg, scale: 0.92 }}
         >
-          <Text
-            style={{
-              fontSize: 13,
-              fontWeight: "600",
-              color: token("muted-foreground"),
-              userSelect: "none",
-            }}
-          >
-            ×
-          </Text>
+          <NativeIcon name="close" size={11} weight="medium" color={token("muted-foreground")} />
         </Button>
       </View>
 
-      {/* Main Drop / Click-to-Paste Capsule */}
+      {/* Main Drop / Click-to-Paste Target — floats directly on popover glass */}
       <Button
         disabled={busy()}
         accessibilityLabel="拖入图片或点击粘贴上传"
         onPress={() => void handleClipboardUpload()}
         style={{
           flex: 1,
-          borderRadius: 8,
-          borderWidth: isDragging() ? 2 : 1.5,
+          borderRadius: 10,
+          borderCurve: p().borderCurve,
+          borderWidth: isDragging() ? 1.5 : 1,
           borderStyle: "dashed",
           borderColor: isDragging()
             ? token("primary")
             : statusKind() === "error"
               ? token("destructive")
-              : getFluentPalette().controlBevelBottom,
+              : p().isMac
+                ? "rgba(128, 128, 128, 0.42)"
+                : p().controlBevelBottom,
           backgroundColor: isDragging()
-            ? getFluentPalette().dropActiveBg
-            : getFluentPalette().cardBg,
+            ? p().dropActiveBg
+            : p().isMac
+              ? "rgba(255, 255, 255, 0.05)"
+              : "transparent",
           alignItems: "center",
           justifyContent: "center",
-          paddingHorizontal: 10,
-          paddingVertical: 8,
-          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          gap: 6,
           cursor: "pointer",
-          transitionProperty: "background-color, border-color, transform",
+          transitionProperty: "background-color, border-color",
           transitionDuration: "150ms",
-          transitionTimingFunction: FLUENT_EASE,
+          transitionTimingFunction: PLATFORM_EASE,
         }}
         hoverStyle={{
           borderColor: token("primary"),
-          backgroundColor: getFluentPalette().cardHoverBg,
+          backgroundColor: isDragging() ? p().dropActiveBg : "rgba(128, 128, 128, 0.08)",
         }}
-        activeStyle={{ scale: 0.985 }}
-        disabledStyle={{ opacity: 0.78 }}
+        disabledStyle={{ opacity: 0.82 }}
       >
         <View
           style={{
-            width: 34,
-            height: 34,
-            borderRadius: 17,
-            backgroundColor: isDragging()
-              ? token("primary")
-              : getFluentPalette().badgeBg,
             alignItems: "center",
             justifyContent: "center",
             transform: [{ scale: iconScale }, { translateY: iconY }],
           }}
         >
-          <FluentIcon
+          <NativeIcon
             name={mainIcon()}
-            size={16}
+            size={24}
+            weight="medium"
             color={
               isDragging()
-                ? token("primary-foreground")
+                ? token("primary")
                 : statusKind() === "success"
-                  ? getFluentPalette().successFg
+                  ? p().successFg
                   : statusKind() === "error"
                     ? token("destructive")
                     : token("primary")
@@ -495,28 +454,54 @@ function MiniDropContent(props: Omit<MiniDropWindowProps, "visible">) {
           />
         </View>
 
-        <View
+        <Text
           style={{
-            paddingHorizontal: 10,
-            paddingVertical: 3,
-            borderRadius: 999,
-            backgroundColor: pillBg(),
+            fontSize: 12,
+            fontWeight: "500",
+            color: statusColor(),
+            textAlign: "center",
+            numberOfLines: 1,
             maxWidth: "100%",
+            userSelect: "none",
           }}
         >
-          <Text
-            style={{
-              fontSize: 11,
-              fontWeight: "600",
-              color: pillFg(),
-              numberOfLines: 1,
-              userSelect: "none",
-            }}
-          >
-            {isDragging() ? "松开立即上传" : statusText()}
-          </Text>
-        </View>
+          {isDragging() ? "松开立即上传" : statusKind() === "idle" ? "拖入图片或按 ⌘V" : statusText()}
+        </Text>
       </Button>
+
+      {/* Quiet footer: compression preset + auto-copy state */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: 2,
+        }}
+      >
+        <Text
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontSize: 10.5,
+            color: token("muted-foreground"),
+            numberOfLines: 1,
+            userSelect: "none",
+          }}
+        >
+          {formatTargetLabel(props.settings().compress)}
+        </Text>
+        <Text
+          style={{
+            fontSize: 10.5,
+            color: props.settings().autoCopy ? token("muted-foreground") : token("muted-foreground"),
+            numberOfLines: 1,
+            userSelect: "none",
+          }}
+        >
+          {props.settings().autoCopy ? "自动复制链接" : "不自动复制"}
+        </Text>
+      </View>
     </View>
   );
 }
@@ -529,8 +514,8 @@ export function MiniDropWindow(props: MiniDropWindowProps) {
         kind="panel"
         level="floating"
         title="Rpic 悬浮上传"
-        defaultSize={{ width: 268, height: 162 }}
-        minSize={{ width: 240, height: 150 }}
+        defaultSize={{ width: 272, height: 176 }}
+        minSize={{ width: 240, height: 160 }}
         maxSize={{ width: 320, height: 220 }}
         resizable={false}
         movable={true}

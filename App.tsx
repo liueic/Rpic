@@ -1,5 +1,5 @@
-import { cleanup, effect, lifecycle, mount, Notifications, signal, type Signal } from "nsh";
-import { Application, currentWindow, GlobalShortcut, Tray, Window, type WindowRef } from "nsh/desktop";
+import { cleanup, effect, lifecycle, mount, Notifications, platform, signal, type Signal } from "nsh";
+import { Application, currentWindow, GlobalShortcut, Menu, Tray, Window, type WindowRef } from "nsh/desktop";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WATERMARK_OPTIONS,
@@ -10,13 +10,19 @@ import {
   type TyporaServerStatus,
 } from "./src/api/rpicApi";
 import { AppShell, type NavPage } from "./src/shell/AppShell";
+import { initSidebarPrefs, sidebarHidden, toggleSidebarHidden } from "./src/shell/sidebarState";
 import { MiniDropWindow } from "./src/shell/MiniDropWindow";
 import { UploadPage, type UploadBatchSummary, type UploadTaskItem } from "./src/pages/UploadPage";
 import { GalleryPage } from "./src/pages/GalleryPage";
 import { CloudBrowserPage } from "./src/pages/CloudBrowserPage";
 import { StoragePage } from "./src/pages/StoragePage";
-import { SettingsPage } from "./src/pages/SettingsPage";
-import { usePlatformTheme } from "./src/theme/platformTheme";
+import { SettingsPage, settingsCategoryRequest, type SettingsCategory } from "./src/pages/SettingsPage";
+import {
+  appearancePreference,
+  initAppearancePreference,
+  setAppearancePreference,
+  usePlatformTheme,
+} from "./src/theme/platformTheme";
 
 const engineInfo = RpicApi.engineInfo();
 
@@ -34,6 +40,7 @@ interface AppProps {
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onToggleMiniDrop: () => void;
+  onOpenSettings: (initialCategory?: SettingsCategory) => void;
 }
 
 function App(props: AppProps) {
@@ -144,6 +151,7 @@ function App(props: AppProps) {
       menu: [
         {
           label: "打开主窗口",
+          symbol: platform.os === "macos" ? "macwindow" : undefined,
           onSelect: () => {
             win.show();
             win.focus();
@@ -151,6 +159,7 @@ function App(props: AppProps) {
         },
         {
           label: "悬浮上传窗",
+          symbol: platform.os === "macos" ? "macwindow.on.rectangle" : undefined,
           checked: miniDropOpen,
           onSelect: () => {
             props.onToggleMiniDrop();
@@ -158,6 +167,7 @@ function App(props: AppProps) {
         },
         {
           label: "粘贴并上传剪贴板",
+          symbol: platform.os === "macos" ? "doc.on.clipboard" : undefined,
           onSelect: () => {
             win.show();
             win.focus();
@@ -167,6 +177,7 @@ function App(props: AppProps) {
         { type: "separator" },
         {
           label: "退出 Rpic",
+          symbol: platform.os === "macos" ? "power" : undefined,
           onSelect: () => Application.quit(),
         },
       ],
@@ -180,6 +191,7 @@ function App(props: AppProps) {
       itemCount={galleryCount}
       miniDropOpen={() => Boolean(settings().showMiniDropWindow)}
       onToggleMiniDrop={props.onToggleMiniDrop}
+      onOpenSettings={props.onOpenSettings}
     >
       {() => (
         <>
@@ -194,7 +206,7 @@ function App(props: AppProps) {
               onSetTasks={(updater) => uploadTasks.update(updater)}
               onUploadComplete={props.onUploadComplete}
               onNavigateStorage={() => activePage.set("storage")}
-              onNavigateSettings={() => activePage.set("settings")}
+              onNavigateSettings={() => props.onOpenSettings("compress")}
               registerPasteHandler={(fn) => {
                 triggerPasteUpload = fn;
               }}
@@ -220,15 +232,7 @@ function App(props: AppProps) {
           <If when={activePage() === "storage"}>
             <StoragePage profiles={profiles} onRefreshProfiles={props.onRefreshProfiles} />
           </If>
-          <If when={activePage() === "settings"}>
-            <SettingsPage
-              settings={settings}
-              engineInfo={engineInfo}
-              typoraStatus={typoraStatus}
-              onUpdateSettings={props.onUpdateSettings}
-              onDataSynced={props.onDataSynced}
-            />
-          </If>
+
         </>
       )}
     </AppShell>
@@ -430,15 +434,93 @@ function Root() {
     }
   });
 
+  const settingsOpen = signal(false);
+
+  function openSettingsWindow(initialCategory?: SettingsCategory) {
+    if (initialCategory) settingsCategoryRequest.set(initialCategory);
+    const existing = Window.get("rpic-settings");
+    if (existing) {
+      existing.show();
+      existing.focus();
+      return;
+    }
+    settingsOpen.set(true);
+  }
+
+  initAppearancePreference();
+  initSidebarPrefs();
+
+  // Native macOS menu bar: Appearance menu (Follow System / Light / Dark) and Settings... (⌘,)
+  effect(() => {
+    const pref = appearancePreference();
+    const menus = [
+      {
+        label: "文件",
+        submenu: [
+          {
+            label: "打开主窗口",
+            shortcut: "mod+0",
+            onSelect: () => {
+              const main = Window.get("main");
+              main?.show();
+              main?.focus();
+            },
+          },
+          {
+            label: "设置…",
+            shortcut: "mod+,",
+            onSelect: openSettingsWindow,
+          },
+        ],
+      },
+      {
+        label: "显示",
+        submenu: [
+          {
+            label: "跟随系统",
+            checked: pref === "system",
+            onSelect: () => setAppearancePreference("system"),
+          },
+          {
+            label: "浅色",
+            checked: pref === "light",
+            onSelect: () => setAppearancePreference("light"),
+          },
+          {
+            label: "深色",
+            checked: pref === "dark",
+            onSelect: () => setAppearancePreference("dark"),
+          },
+          { type: "separator" as const },
+          {
+            label: sidebarHidden() ? "显示侧栏" : "隐藏侧栏",
+            shortcut: "ctrl+cmd+s",
+            checked: !sidebarHidden(),
+            onSelect: toggleSidebarHidden,
+          },
+          { type: "separator" as const },
+          { role: "toggleFullScreen" as const },
+        ],
+      },
+    ];
+    Menu.setApplicationMenu(menus);
+  });
+
   return (
     <>
       <Window
         id="main"
         title="Rpic"
+        transparent={platform.os === "macos"}
         backdrop="sidebar"
-        titleBar={{ style: "hidden", height: 44, controls: "system" }}
-        defaultSize={{ width: 1020, height: 680 }}
-        minSize={{ width: 800, height: 540 }}
+        titleBar={{
+          style: "hidden",
+          height: platform.os === "macos" ? 28 : 44,
+          controlsOffset: platform.os === "macos" ? { x: 14, y: 14 } : undefined,
+          controls: "system",
+        }}
+        defaultSize={{ width: 980, height: 660 }}
+        minSize={{ width: 760, height: 520 }}
         restoreBounds
         closeOnPress={!settings().closeToTray}
         ref={(w) => {
@@ -465,9 +547,44 @@ function Root() {
             onUpdateSettings={handleUpdateSettings}
             onUploadComplete={handleUploadComplete}
             onToggleMiniDrop={handleToggleMiniDrop}
+            onOpenSettings={openSettingsWindow}
           />
         )}
       </Window>
+      <If when={settingsOpen()}>
+        <Window
+          id="rpic-settings"
+          title="设置"
+          defaultSize={{ width: 780, height: 560 }}
+          minSize={{ width: 680, height: 460 }}
+          defaultPosition="center"
+          transparent={platform.os === "macos"}
+          backdrop="sidebar"
+          titleBar={{
+            style: "hidden",
+            height: 28,
+            controlsOffset: platform.os === "macos" ? { x: 14, y: 14 } : undefined,
+            controls: "system",
+          }}
+          closeOnPress
+          onOpenChange={(e) => {
+            if (!e.open) settingsOpen.set(false);
+          }}
+        >
+          {() => {
+            usePlatformTheme();
+            return (
+              <SettingsPage
+                settings={settings}
+                engineInfo={engineInfo}
+                typoraStatus={typoraStatus}
+                onUpdateSettings={handleUpdateSettings}
+                onDataSynced={handleDataSynced}
+              />
+            );
+          }}
+        </Window>
+      </If>
       <MiniDropWindow
         visible={() => Boolean(settings().showMiniDropWindow)}
         activeProfileId={activeProfileId}

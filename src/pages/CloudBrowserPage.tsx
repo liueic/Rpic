@@ -20,16 +20,17 @@ import {
   type CloudObject,
   type S3Profile,
 } from "../api/rpicApi";
-import { getFluentPalette } from "../theme/platformTheme";
+import { getPlatformPalette } from "../theme/platformTheme";
 import {
-  FLUENT_EASE,
-  FluentButton,
-  FluentCard,
-  FluentInfoBar,
-  FluentPageEnter,
-  FluentTextBox,
-} from "../ui/FluentControls";
-import { FluentIcon } from "../ui/FluentIcon";
+  NativeBadge,
+  NativeButton,
+  NativeGroup,
+  NativeInfoBar,
+  NativePageEnter,
+  NativeTextBox,
+  PLATFORM_EASE,
+} from "../ui/NativeControls";
+import { NativeIcon } from "../ui/NativeIcon";
 
 export interface CloudBrowserPageProps {
   profiles: () => S3Profile[];
@@ -330,150 +331,91 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
   }
 
   return (
-    <FluentPageEnter>
-      <View style={{ flex: 1, paddingHorizontal: 28, paddingVertical: 20, gap: 14, minHeight: 0 }}>
+    <NativePageEnter>
+      <View
+        style={{
+          flex: 1,
+          paddingTop: 44,
+          paddingHorizontal: 24,
+          paddingBottom: 18,
+          gap: 12,
+          minHeight: 0,
+        }}
+      >
         {/* Header */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
-            <Text style={{ fontSize: 22, fontWeight: "600", color: token("foreground") }}>
-              云端存储桶
+        <View desktop={{ windowDrag: true }} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10, flex: 1, minWidth: 0 }}>
+            <Text style={{ fontSize: 20, fontWeight: "600", color: token("foreground") }}>
+              云端桶
             </Text>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              {activeProfile()
-                ? `${activeProfile()!.name} (${activeProfile()!.bucket}) · ${visibleFolderCount()} 个目录 · ${visibleFileCount()} 个文件`
-                : "浏览、复制外链、删除或同步 S3 云端存储桶中的图片"}
-            </Text>
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <FluentButton
-              variant="accent"
-              icon="download"
-              label={batchSyncing() ? batchProgress() : "一键同步当前目录图片到相册"}
-              disabled={!activeProfile() || loading() || batchSyncing() || visibleImages().length === 0}
-              onPress={() => void handleBatchSyncCurrentDir()}
-            />
-            <FluentButton
-              variant="standard"
-              icon="refresh"
-              label={loading() ? "刷新中…" : "刷新"}
-              disabled={!activeProfile() || loading()}
-              onPress={handleRefresh}
-            />
-          </View>
-        </View>
-
-        {/* Profile Selector Card */}
-        <FluentCard
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            gap: 12,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-            <View
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: 6,
-                backgroundColor: getFluentPalette().badgeBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <FluentIcon
-                name="cloud"
-                size={17}
-                color={activeProfile() ? token("primary") : token("muted-foreground")}
-              />
-            </View>
-
-            <If
-              when={activeProfile()}
-              else={
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1 }}>
-                  <View style={{ gap: 2, flex: 1 }}>
-                    <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
-                      尚未配置 S3 对象存储
-                    </Text>
-                    <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                      请先添加 S3 / R2 / MinIO 配置，即可在线浏览与管理云端存储桶
-                    </Text>
-                  </View>
-                  <FluentButton
-                    variant="accent"
-                    icon="add"
-                    label="去配置 S3"
-                    onPress={props.onNavigateStorage}
-                    style={{ height: 28, paddingHorizontal: 12 }}
-                  />
-                </View>
-              }
-            >
+            <If when={activeProfile()}>
               {(prof) => (
-                <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
-                      {`当前存储桶：${prof().name}`}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                      {`(${prof().bucket})`}
-                    </Text>
-                    <If when={props.profiles().length > 1}>
-                      <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-                        <Each of={props.profiles()} key={(p) => p.id}>
-                          {(p) => {
-                            const selected = () => prof().id === p().id;
-                            return (
-                              <Button
-                                selected={selected()}
-                                onPress={() => props.onSelectProfileId(p().id)}
-                                style={{
-                                  height: 22,
-                                  paddingHorizontal: 8,
-                                  borderRadius: 4,
-                                  backgroundColor: selected()
-                                    ? token("primary")
-                                    : getFluentPalette().badgeBg,
-                                  alignItems: "center",
-                                  justifyContent: "center",
-                                  cursor: "pointer",
-                                  transitionProperty: "background-color",
-                                  transitionDuration: "120ms",
-                                  transitionTimingFunction: FLUENT_EASE,
-                                }}
-                              >
-                                <Text
-                                  style={{
-                                    fontSize: 11,
-                                    color: selected()
-                                      ? token("primary-foreground")
-                                      : token("muted-foreground"),
-                                    userSelect: "none",
-                                  }}
-                                >
-                                  {p().name}
-                                </Text>
-                              </Button>
-                            );
-                          }}
-                        </Each>
-                      </View>
-                    </If>
-                  </View>
-                </View>
+                <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                  {`${prof().bucket} · ${visibleFolderCount()} 个目录 · ${visibleFileCount()} 个文件`}
+                </Text>
               )}
             </If>
           </View>
-        </FluentCard>
+
+          <If when={activeProfile() !== null}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <NativeButton
+                variant="standard"
+                icon="download"
+                label={batchSyncing() ? batchProgress() : "同步本目录到相册"}
+                disabled={!activeProfile() || loading() || batchSyncing() || visibleImages().length === 0}
+                onPress={() => void handleBatchSyncCurrentDir()}
+              />
+              <NativeButton
+                variant="standard"
+                icon="refresh"
+                label={loading() ? "刷新中…" : "刷新"}
+                disabled={!activeProfile() || loading()}
+                onPress={handleRefresh}
+              />
+            </View>
+          </If>
+        </View>
+
+        {/* Compact profile selector chips (no card wrapper) */}
+        <If when={props.profiles().length > 0}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Each of={props.profiles()} key={(p) => p.id}>
+              {(pr) => (
+                <Button
+                  onPress={() => props.onSelectProfileId(pr().id)}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 4,
+                    borderRadius: 6,
+                    backgroundColor:
+                      activeProfile()?.id === pr().id
+                        ? getPlatformPalette().navSelectedBg
+                        : "transparent",
+                    cursor: "pointer",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: activeProfile()?.id === pr().id ? "600" : "400",
+                      color:
+                        activeProfile()?.id === pr().id
+                          ? token("foreground")
+                          : token("muted-foreground"),
+                    }}
+                  >
+                    {pr().name}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+          </View>
+        </If>
 
         <If when={feedback()}>
           {(fb) => (
-            <FluentInfoBar
+            <NativeInfoBar
               kind={fb().kind}
               message={fb().message}
               onDismiss={() => feedback.set(null)}
@@ -481,73 +423,41 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
           )}
         </If>
 
-        {/* Breadcrumb + Quick Filter Toolbar */}
+        {/* Breadcrumb + Filter row */}
         <If when={activeProfile() !== null}>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <View
-              style={{
-                flex: 1,
-                minWidth: 220,
-                flexDirection: "row",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 4,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 6,
-                backgroundColor: getFluentPalette().cardBg,
-                borderWidth: 1,
-                borderColor: getFluentPalette().cardBorder,
-              }}
-            >
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
               <If when={prefix() !== ""}>
-                <FluentButton
+                <NativeButton
                   variant="subtle"
-                  label="上级"
+                  icon="chevronLeft"
                   accessibilityLabel="返回上级目录"
+                  label="上级"
                   onPress={() => navigateToPrefix(parentPrefixOf(prefix()))}
-                  style={{ height: 24, paddingHorizontal: 8 }}
+                  style={{ height: 24, paddingHorizontal: 6 }}
                 />
               </If>
-
               <Each of={breadcrumbs()} key={(seg) => seg.prefix || "__root__"}>
                 {(seg) => {
                   const isLast = () => seg().prefix === prefix();
                   return (
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
                       <If when={seg().prefix !== ""}>
-                        <FluentIcon
-                          name="chevronRight"
-                          size={10}
-                          color={token("muted-foreground")}
-                        />
+                        <NativeIcon name="chevronRight" size={10} color={token("muted-foreground")} />
                       </If>
                       <Button
                         disabled={isLast()}
                         onPress={() => navigateToPrefix(seg().prefix)}
                         style={{
                           height: 24,
-                          paddingHorizontal: 7,
+                          paddingHorizontal: 6,
                           borderRadius: 4,
                           alignItems: "center",
                           justifyContent: "center",
                           cursor: isLast() ? "default" : "pointer",
-                          backgroundColor: isLast()
-                            ? getFluentPalette().badgeBg
-                            : "transparent",
                         }}
                         hoverStyle={
-                          isLast()
-                            ? undefined
-                            : { backgroundColor: getFluentPalette().subtleHoverBg }
+                          isLast() ? undefined : { backgroundColor: getPlatformPalette().subtleHoverBg }
                         }
                       >
                         <Text
@@ -567,334 +477,226 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
               </Each>
             </View>
 
-            <FluentTextBox
+            <NativeTextBox
               value={filterText()}
-              placeholder="筛选当前目录文件名或路径…"
+              placeholder="筛选当前目录…"
               onChange={(v) => filterText.set(v)}
-              style={{ width: 240 }}
+              style={{ width: 200 }}
             />
           </View>
         </If>
 
-        {/* Object List */}
-        <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 8, paddingBottom: 16 }}>
-          <If when={!activeProfile()}>
-            <FluentCard
-              style={{
-                padding: 36,
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 10,
-              }}
-            >
-              <FluentIcon name="cloud" size={28} color={token("muted-foreground")} />
-              <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
-                还没有可用的 S3 存储桶
-              </Text>
-              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                配置好 S3 / Cloudflare R2 / MinIO 后即可在此浏览云端文件
-              </Text>
-              <FluentButton
+        {/* Content */}
+        <If when={!activeProfile()}>
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, paddingBottom: 40 }}>
+            <NativeIcon name="cloud" size={38} weight="regular" color={token("muted-foreground")} />
+            <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground") }}>
+              还没有可用的存储桶
+            </Text>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+              添加 S3 / Cloudflare R2 / MinIO 配置后，即可在这里直接浏览和管理云端文件
+            </Text>
+            <View style={{ marginTop: 6 }}>
+              <NativeButton
                 variant="accent"
                 icon="add"
-                label="前往配置 S3"
+                label="配置图床"
                 onPress={props.onNavigateStorage}
               />
-            </FluentCard>
-          </If>
+            </View>
+          </View>
+        </If>
 
-          <If when={activeProfile() !== null && loading() && objects().length === 0}>
-            <FluentCard
+        <If when={activeProfile() !== null && loading() && objects().length === 0}>
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>正在列出云端对象…</Text>
+          </View>
+        </If>
+
+        <If when={activeProfile() !== null && !loading() && filteredObjects().length === 0}>
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8, paddingBottom: 40 }}>
+            <NativeIcon name="folder" size={32} color={token("muted-foreground")} />
+            <Text style={{ fontSize: 14, fontWeight: "500", color: token("foreground") }}>
+              {filterText().trim() ? "未找到匹配的文件" : "当前目录为空"}
+            </Text>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+              {filterText().trim() ? "换个关键词试试" : "拖入图片上传后会出现在这里"}
+            </Text>
+          </View>
+        </If>
+
+        <If when={activeProfile() !== null && filteredObjects().length > 0}>
+          <NativeGroup style={{ flex: 1, minHeight: 0 }}>
+            <View
               style={{
-                padding: 32,
+                flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
+                justifyContent: "space-between",
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                backgroundColor: token("card"),
               }}
             >
-              <FluentIcon name="refresh" size={22} color={token("primary")} />
-              <Text style={{ fontSize: 13, color: token("muted-foreground") }}>
-                正在列出云端对象…
-              </Text>
-            </FluentCard>
-          </If>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: token("muted-foreground") }}>名称</Text>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: token("muted-foreground") }}>操作</Text>
+            </View>
+            <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 0 }}>
+              <Each of={filteredObjects()} key={(obj) => `${obj.isDir ? "d:" : "f:"}${obj.key}`}>
+                {(obj) => {
+                  const isDir = () => obj().isDir;
+                  const isImg = () => isImageObject(obj());
+                  const isCopied = () => copiedKey() === obj().key;
+                  const isConfirmingDelete = () => confirmDeleteKey() === obj().key;
+                  const isDeleting = () => deletingKey() === obj().key;
+                  const isSyncing = () => syncingKey() === obj().key;
+                  const isSynced = () => syncedKeySet().has(obj().key);
 
-          <If when={activeProfile() !== null && !loading() && filteredObjects().length === 0}>
-            <FluentCard
-              style={{
-                padding: 36,
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
-              }}
-            >
-              <FluentIcon name="folder" size={26} color={token("muted-foreground")} />
-              <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
-                {filterText().trim() ? "未找到匹配的文件或目录" : "当前目录为空"}
-              </Text>
-              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                {filterText().trim()
-                  ? "请尝试清空筛选关键词，或切换到其他目录"
-                  : "上传图片到此存储桶后，将在此实时显示"}
-              </Text>
-            </FluentCard>
-          </If>
+                  return (
+                    <If
+                      when={isDir()}
+                      else={
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            backgroundColor: token("card"),
+                            borderBottomWidth: 0.5,
+                            borderBottomColor: token("border"),
+                            gap: 12,
+                          }}
+                          hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
+                            <View
+                              style={{
+                                width: 30,
+                                height: 30,
+                                borderRadius: 5,
+                                borderCurve: "continuous",
+                                backgroundColor: token("muted"),
+                                overflow: "hidden",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <If
+                                when={isImg() && obj().publicUrl ? obj().publicUrl : null}
+                                else={
+                                  <NativeIcon name={isImg() ? "image" : "cloud"} size={14} color={token("muted-foreground")} />
+                                }
+                              >
+                                {(src) => <Image src={src()} style={{ width: 30, height: 30, objectFit: "cover" }} />}
+                              </If>
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                <Text style={{ fontSize: 12.5, color: token("foreground"), numberOfLines: 1, flexShrink: 1 }}>
+                                  {obj().name || obj().key}
+                                </Text>
+                                <If when={isSynced()}>
+                                  <NativeBadge tone="success" label="已同步" />
+                                </If>
+                              </View>
+                              <Text style={{ fontSize: 11, color: token("muted-foreground"), numberOfLines: 1 }}>
+                                {`${formatBytes(obj().size)}${obj().lastModified ? ` · ${formatDateTime(obj().lastModified!)}` : ""} · ${obj().key}`}
+                              </Text>
+                            </View>
+                          </View>
 
-          <Each of={filteredObjects()} key={(obj) => `${obj.isDir ? "d:" : "f:"}${obj.key}`}>
-            {(obj) => {
-              const isDir = () => obj().isDir;
-              const isImg = () => isImageObject(obj());
-              const isCopied = () => copiedKey() === obj().key;
-              const isConfirmingDelete = () => confirmDeleteKey() === obj().key;
-              const isDeleting = () => deletingKey() === obj().key;
-              const isSyncing = () => syncingKey() === obj().key;
-              const isSynced = () => syncedKeySet().has(obj().key);
-
-              return (
-                <If
-                  when={isDir()}
-                  else={
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        paddingHorizontal: 12,
-                        paddingVertical: 10,
-                        borderRadius: 6,
-                        backgroundColor: getFluentPalette().cardBg,
-                        borderWidth: 1,
-                        borderColor: isConfirmingDelete()
-                          ? token("destructive")
-                          : getFluentPalette().cardBorder,
-                        boxShadow: getFluentPalette().cardShadow,
-                        gap: 12,
-                        transitionProperty: "background-color, border-color",
-                        transitionDuration: "120ms",
-                        transitionTimingFunction: FLUENT_EASE,
-                      }}
-                      hoverStyle={{ backgroundColor: getFluentPalette().cardHoverBg }}
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                            <If
+                              when={isConfirmingDelete()}
+                              else={
+                                <>
+                                  <NativeButton
+                                    variant="subtle"
+                                    icon={isCopied() ? "check" : "copy"}
+                                    label={isCopied() ? "已复制" : "复制"}
+                                    onPress={() => void handleCopyLink(obj())}
+                                  />
+                                  <NativeButton
+                                    variant="subtle"
+                                    icon="download"
+                                    label={isSyncing() ? "同步中…" : "同步"}
+                                    accessibilityLabel="同步到相册"
+                                    disabled={isSyncing() || batchSyncing()}
+                                    onPress={() => void handleSyncSingle(obj())}
+                                  />
+                                  <NativeButton
+                                    variant="subtle"
+                                    icon="open"
+                                    accessibilityLabel="浏览器打开"
+                                    disabled={!obj().publicUrl}
+                                    onPress={() => {
+                                      if (obj().publicUrl) void openUrl(obj().publicUrl);
+                                    }}
+                                  />
+                                  <NativeButton
+                                    variant="subtle"
+                                    icon="delete"
+                                    accessibilityLabel="删除对象"
+                                    onPress={() => confirmDeleteKey.set(obj().key)}
+                                  />
+                                </>
+                              }
+                            >
+                              <NativeButton
+                                variant="danger"
+                                label={isDeleting() ? "删除中…" : "确认删除"}
+                                disabled={isDeleting()}
+                                onPress={() => void handleConfirmDelete(obj())}
+                              />
+                              <NativeButton
+                                variant="subtle"
+                                label="取消"
+                                disabled={isDeleting()}
+                                onPress={() => confirmDeleteKey.set(null)}
+                              />
+                            </If>
+                          </View>
+                        </View>
+                      }
                     >
-                      <View
+                      <Button
+                        onPress={() => navigateToPrefix(obj().key)}
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
-                          gap: 12,
-                          flex: 1,
-                          minWidth: 0,
+                          justifyContent: "space-between",
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          backgroundColor: token("card"),
+                          borderBottomWidth: 0.5,
+                          borderBottomColor: token("border"),
+                          cursor: "pointer",
                         }}
+                        hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
                       >
-                        <View
-                          style={{
-                            width: 44,
-                            height: 44,
-                            borderRadius: 4,
-                            backgroundColor: token("muted"),
-                            borderWidth: 1,
-                            borderColor: getFluentPalette().cardBorder,
-                            overflow: "hidden",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                          }}
-                        >
-                          <If
-                            when={isImg() && obj().publicUrl ? obj().publicUrl : null}
-                            else={
-                              <FluentIcon
-                                name={isImg() ? "image" : "cloud"}
-                                size={17}
-                                color={token("muted-foreground")}
-                              />
-                            }
-                          >
-                            {(src) => (
-                              <Image
-                                src={src()}
-                                style={{ width: 44, height: 44, objectFit: "cover" }}
-                              />
-                            )}
-                          </If>
-                        </View>
-
-                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <Text
-                              style={{
-                                fontSize: 13,
-                                fontWeight: "600",
-                                color: token("foreground"),
-                                numberOfLines: 1,
-                              }}
-                            >
-                              {obj().name || obj().key}
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
+                          <NativeIcon name="folder" size={18} color={token("primary")} />
+                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                            <Text style={{ fontSize: 12.5, fontWeight: "500", color: token("foreground"), numberOfLines: 1 }}>
+                              {displayDirName(obj())}
                             </Text>
-                            <If when={isSynced()}>
-                              <View
-                                style={{
-                                  paddingHorizontal: 6,
-                                  paddingVertical: 1,
-                                  borderRadius: 4,
-                                  backgroundColor: getFluentPalette().successBg,
-                                }}
-                              >
-                                <Text
-                                  style={{
-                                    fontSize: 10,
-                                    fontWeight: "600",
-                                    color: getFluentPalette().successFg,
-                                  }}
-                                >
-                                  已同步
-                                </Text>
-                              </View>
-                            </If>
+                            <Text style={{ fontSize: 10.5, color: token("muted-foreground"), numberOfLines: 1 }}>
+                              {obj().key}
+                            </Text>
                           </View>
-
-                          <Text
-                            style={{
-                              fontSize: 11,
-                              color: token("muted-foreground"),
-                              numberOfLines: 1,
-                            }}
-                          >
-                            {`${formatBytes(obj().size)}${
-                              obj().lastModified ? ` · ${formatDateTime(obj().lastModified!)}` : ""
-                            } · ${obj().key}`}
-                          </Text>
                         </View>
-                      </View>
-
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                        <If
-                          when={isConfirmingDelete()}
-                          else={
-                            <>
-                              <FluentButton
-                                variant={isCopied() ? "accent" : "standard"}
-                                icon={isCopied() ? "check" : "copy"}
-                                label={isCopied() ? "已复制" : "复制链接"}
-                                onPress={() => void handleCopyLink(obj())}
-                                style={{ height: 30, paddingHorizontal: 10 }}
-                              />
-                              <FluentButton
-                                variant="standard"
-                                icon="download"
-                                label={isSyncing() ? "同步中…" : "同步到相册"}
-                                disabled={isSyncing() || batchSyncing()}
-                                onPress={() => void handleSyncSingle(obj())}
-                                style={{ height: 30, paddingHorizontal: 10 }}
-                              />
-                              <FluentButton
-                                variant="subtle"
-                                icon="open"
-                                label="浏览器打开"
-                                disabled={!obj().publicUrl}
-                                onPress={() => {
-                                  if (obj().publicUrl) void openUrl(obj().publicUrl);
-                                }}
-                                style={{ height: 30, paddingHorizontal: 8 }}
-                              />
-                              <FluentButton
-                                variant="subtle"
-                                icon="delete"
-                                label="删除"
-                                onPress={() => confirmDeleteKey.set(obj().key)}
-                                style={{ height: 30, paddingHorizontal: 8 }}
-                              />
-                            </>
-                          }
-                        >
-                          <FluentButton
-                            variant="danger"
-                            icon="delete"
-                            label={isDeleting() ? "删除中…" : "确认删除"}
-                            disabled={isDeleting()}
-                            onPress={() => void handleConfirmDelete(obj())}
-                            style={{ height: 30, paddingHorizontal: 10 }}
-                          />
-                          <FluentButton
-                            variant="standard"
-                            label="取消"
-                            disabled={isDeleting()}
-                            onPress={() => confirmDeleteKey.set(null)}
-                            style={{ height: 30, paddingHorizontal: 10 }}
-                          />
-                        </If>
-                      </View>
-                    </View>
-                  }
-                >
-                  <Button
-                    onPress={() => navigateToPrefix(obj().key)}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingHorizontal: 12,
-                      paddingVertical: 10,
-                      borderRadius: 6,
-                      backgroundColor: getFluentPalette().cardBg,
-                      borderWidth: 1,
-                      borderColor: getFluentPalette().cardBorder,
-                      boxShadow: getFluentPalette().cardShadow,
-                      gap: 12,
-                      cursor: "pointer",
-                      transitionProperty: "background-color, border-color",
-                      transitionDuration: "120ms",
-                      transitionTimingFunction: FLUENT_EASE,
-                    }}
-                    hoverStyle={{ backgroundColor: getFluentPalette().cardHoverBg }}
-                    activeStyle={{ scale: 0.995 }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-                      <View
-                        style={{
-                          width: 36,
-                          height: 36,
-                          borderRadius: 6,
-                          backgroundColor: getFluentPalette().badgeBg,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        <FluentIcon name="folder" size={17} color={token("primary")} />
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text
-                          style={{
-                            fontSize: 13,
-                            fontWeight: "600",
-                            color: token("foreground"),
-                            numberOfLines: 1,
-                          }}
-                        >
-                          {displayDirName(obj())}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: token("muted-foreground"),
-                            numberOfLines: 1,
-                          }}
-                        >
-                          {obj().key}
-                        </Text>
-                      </View>
-                    </View>
-
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <Text style={{ fontSize: 11, color: token("muted-foreground") }}>目录</Text>
-                      <FluentIcon name="chevronRight" size={12} color={token("muted-foreground")} />
-                    </View>
-                  </Button>
-                </If>
-              );
-            }}
-          </Each>
-        </Scroll>
+                        <NativeIcon name="chevronRight" size={12} color={token("muted-foreground")} />
+                      </Button>
+                    </If>
+                  );
+                }}
+              </Each>
+            </Scroll>
+          </NativeGroup>
+        </If>
       </View>
-    </FluentPageEnter>
+    </NativePageEnter>
   );
 }

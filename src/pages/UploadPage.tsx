@@ -25,14 +25,17 @@ import {
   type S3Profile,
   type UploadOutcome,
 } from "../api/rpicApi";
-import { getFluentPalette } from "../theme/platformTheme";
+import { getPlatformPalette } from "../theme/platformTheme";
 import {
-  FLUENT_EASE,
-  FluentButton,
-  FluentCard,
-  FluentPageEnter,
-} from "../ui/FluentControls";
-import { FluentIcon } from "../ui/FluentIcon";
+  NativeBadge,
+  NativeButton,
+  NativeGroup,
+  NativeInfoBar,
+  NativePageEnter,
+  NativeSegmentedControl,
+  PLATFORM_EASE,
+} from "../ui/NativeControls";
+import { NativeIcon } from "../ui/NativeIcon";
 
 export interface UploadTaskItem {
   id: string;
@@ -65,7 +68,7 @@ const LINK_FORMATS: { id: LinkFormat; label: string }[] = [
   { id: "url", label: "URL" },
   { id: "html", label: "HTML" },
   { id: "ubb", label: "UBB" },
-  { id: "custom", label: "Custom" },
+  { id: "custom", label: "自定义" },
 ];
 
 export interface UploadPageProps {
@@ -108,65 +111,41 @@ function TaskRow(props: {
   onRetry: (task: UploadTaskItem) => void;
   onCancel: (task: UploadTaskItem) => void;
 }) {
-  const rowMotion = createMotion({
-    enter: {
-      keyframes: {
-        opacity: [0, 1],
-        translateY: [8, 0],
-      },
-      duration: 190,
-      easing: [0.1, 0.9, 0.2, 1.0],
-    },
-  });
-
   const isCopied = () => props.copiedId() === props.task().id;
   const thumb = () => props.task().outcome?.item.thumbUri ?? props.task().previewSrc;
+  const p = getPlatformPalette;
 
   return (
     <View
-      style={[
-        {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: 12,
-          paddingVertical: 10,
-          borderRadius: 6,
-          backgroundColor: getFluentPalette().cardBg,
-          borderWidth: 1,
-          borderColor:
-            props.task().status === "error"
-              ? token("destructive")
-              : getFluentPalette().cardBorder,
-          boxShadow: getFluentPalette().cardShadow,
-          gap: 12,
-          transitionProperty: "background-color, border-color",
-          transitionDuration: "130ms",
-          transitionTimingFunction: FLUENT_EASE,
-        },
-        rowMotion.style,
-      ]}
-      hoverStyle={{ backgroundColor: getFluentPalette().cardHoverBg }}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingHorizontal: 12,
+        paddingVertical: 9,
+        backgroundColor: token("card"),
+        gap: 12,
+      }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 11, flex: 1, minWidth: 0 }}>
         <View
           style={{
-            width: 44,
-            height: 44,
-            borderRadius: 4,
+            width: 36,
+            height: 36,
+            borderRadius: 6,
+            borderCurve: "continuous",
             backgroundColor: token("muted"),
-            borderWidth: 1,
-            borderColor: getFluentPalette().cardBorder,
             overflow: "hidden",
             alignItems: "center",
             justifyContent: "center",
+            flexShrink: 0,
           }}
         >
           <If
             when={thumb()}
-            else={<FluentIcon name="image" size={16} color={token("muted-foreground")} />}
+            else={<NativeIcon name="image" size={16} color={token("muted-foreground")} />}
           >
-            {(src) => <Image src={src()} style={{ width: 44, height: 44, objectFit: "cover" }} />}
+            {(src) => <Image src={src()} style={{ width: 36, height: 36, objectFit: "cover" }} />}
           </If>
         </View>
 
@@ -174,10 +153,11 @@ function TaskRow(props: {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
               style={{
-                fontSize: 13,
-                fontWeight: "600",
+                fontSize: 12.5,
+                fontWeight: "500",
                 color: token("foreground"),
                 numberOfLines: 1,
+                flexShrink: 1,
               }}
             >
               {props.task().name}
@@ -186,146 +166,77 @@ function TaskRow(props: {
               {(out) => {
                 const badge = formatSavedBadge(out().item.originalSize, out().item.uploadedSize);
                 return (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                    <View
-                      style={{
-                        paddingHorizontal: 6,
-                        paddingVertical: 1,
-                        borderRadius: 4,
-                        backgroundColor: getFluentPalette().successBg,
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 10,
-                          fontWeight: "600",
-                          color: getFluentPalette().successFg,
-                        }}
-                      >
-                        {`${out().item.uploadedFormat} ${badge}${out().hdrPreserved ? " · HDR" : ""}`}
-                      </Text>
-                    </View>
-                    <If when={out().wasDeduplicated === true}>
-                      <View
-                        style={{
-                          paddingHorizontal: 6,
-                          paddingVertical: 1,
-                          borderRadius: 4,
-                          backgroundColor: getFluentPalette().dropActiveBg,
-                          borderWidth: 1,
-                          borderColor: token("primary"),
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 10,
-                            fontWeight: "600",
-                            color: token("primary"),
-                          }}
-                        >
-                          秒传复用
-                        </Text>
-                      </View>
-                    </If>
-                  </View>
+                  <Text style={{ fontSize: 11.5, color: p().successFg }}>
+                    {`${out().item.uploadedFormat.toUpperCase()} · ${badge}${out().hdrPreserved ? " · HDR" : ""}`}
+                  </Text>
                 );
               }}
             </If>
+            <If when={props.task().status === "done" && Boolean(props.task().outcome?.wasDeduplicated)}>
+              <NativeBadge tone="accent" label="秒传" />
+            </If>
             <If when={props.task().status === "cancelled"}>
-              <View
-                style={{
-                  paddingHorizontal: 6,
-                  paddingVertical: 1,
-                  borderRadius: 4,
-                  backgroundColor: getFluentPalette().badgeBg,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 10,
-                    fontWeight: "600",
-                    color: token("muted-foreground"),
-                  }}
-                >
-                  已取消
-                </Text>
-              </View>
+              <NativeBadge tone="neutral" label="已取消" />
             </If>
           </View>
 
           <If when={props.task().status === "compressing"}>
-            <Text style={{ fontSize: 12, color: token("primary") }}>
-              {props.task().source === "url" ? "压缩处理中…（正在拉取网络图片）" : "压缩处理中…"}
+            <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+              {props.task().source === "url" ? "拉取并压缩中…" : "压缩处理中…"}
             </Text>
           </If>
-
           <If when={props.task().status === "uploading"}>
-            <Text style={{ fontSize: 12, color: token("primary"), numberOfLines: 1 }}>
+            <Text style={{ fontSize: 11.5, color: token("primary"), numberOfLines: 1 }}>
               {formatUploadingSubtitle(props.task().preparedInfo)}
             </Text>
           </If>
-
-          <If when={props.task().status === "cancelled"}>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              上传任务已取消
-            </Text>
-          </If>
-
           <If when={props.task().status === "error"}>
-            <Text style={{ fontSize: 12, color: token("destructive"), numberOfLines: 2 }}>
+            <Text style={{ fontSize: 11.5, color: token("destructive"), numberOfLines: 1 }}>
               {props.task().error ?? "上传失败"}
             </Text>
           </If>
-
           <If when={props.task().status === "done" ? props.task().outcome : null}>
             {(out) => (
-              <Text style={{ fontSize: 11, color: token("muted-foreground"), numberOfLines: 1 }}>
-                {`${formatBytes(out().item.originalSize)} (${out().item.originalFormat}) → ${formatBytes(
-                  out().item.uploadedSize
-                )} (${out().item.uploadedFormat}) · ${out().elapsedMs}ms · ${out().item.publicUrl}`}
+              <Text
+                style={{ fontSize: 11, color: token("muted-foreground"), numberOfLines: 1 }}
+              >
+                {`${formatBytes(out().item.originalSize)} → ${formatBytes(out().item.uploadedSize)} · ${(out().elapsedMs / 1000).toFixed(2)}s · ${out().item.publicUrl}`}
               </Text>
             )}
           </If>
         </View>
       </View>
 
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
         <If when={props.task().status === "compressing" || props.task().status === "uploading"}>
-          <FluentButton
+          <NativeButton
             variant="subtle"
-            icon="close"
             label="取消"
             onPress={() => props.onCancel(props.task())}
-            style={{ height: 28, paddingHorizontal: 10 }}
           />
         </If>
-
         <If when={props.task().status === "error" || props.task().status === "cancelled"}>
-          <FluentButton
-            variant="standard"
+          <NativeButton
+            variant="subtle"
             icon="refresh"
             label="重试"
             onPress={() => props.onRetry(props.task())}
-            style={{ height: 30, paddingHorizontal: 10 }}
           />
         </If>
-
         <If when={props.task().status === "done" ? props.task().outcome : null}>
           {(out) => (
             <>
-              <FluentButton
+              <NativeButton
                 variant="subtle"
                 icon="open"
                 accessibilityLabel="在浏览器打开"
                 onPress={() => void openUrl(out().item.publicUrl)}
-                style={{ width: 30, height: 30, paddingHorizontal: 0 }}
               />
-              <FluentButton
-                variant={isCopied() ? "accent" : "standard"}
+              <NativeButton
+                variant="subtle"
                 icon={isCopied() ? "check" : "copy"}
-                label={isCopied() ? "已复制" : "复制链接"}
+                label={isCopied() ? "已复制" : "复制"}
                 onPress={() => props.onCopy(props.task())}
-                style={{ height: 30, paddingHorizontal: 12 }}
               />
             </>
           )}
@@ -338,7 +249,7 @@ function TaskRow(props: {
 export function UploadPage(props: UploadPageProps) {
   const win = currentWindow();
   const isDragging = signal(false);
-  const statusBanner = signal<string>("拖入图片或文件夹、按 Ctrl+V 粘贴截图，或点击下方区域选择文件");
+  const statusBanner = signal<string>("");
   const statusKind = signal<"idle" | "success" | "warn">("idle");
   const busy = signal(false);
   const copiedId = signal<string | null>(null);
@@ -797,7 +708,7 @@ export function UploadPage(props: UploadPageProps) {
   );
 
   return (
-    <FluentPageEnter>
+    <NativePageEnter>
       <View
         onFileDragEnter={() => isDragging.set(true)}
         onFileDragLeave={() => isDragging.set(false)}
@@ -805,26 +716,26 @@ export function UploadPage(props: UploadPageProps) {
           isDragging.set(false);
           void ingestDropPayload(e.uris ?? [], e.links ?? []);
         }}
-        style={{ flex: 1, paddingHorizontal: 28, paddingVertical: 20, gap: 14 }}
+        style={{ flex: 1, paddingTop: 48, paddingHorizontal: 28, paddingBottom: 20, gap: 16 }}
       >
-        {/* Header */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
-            <Text style={{ fontSize: 22, fontWeight: "600", color: token("foreground") }}>上传</Text>
+        {/* Page toolbar row */}
+        <View desktop={{ windowDrag: true }} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <View desktop={{ windowDrag: true }} style={{ flexDirection: "row", alignItems: "baseline", gap: 10, flex: 1, minWidth: 0 }}>
+            <Text style={{ fontSize: 20, fontWeight: "600", color: token("foreground") }}>上传</Text>
             <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              拖入图片或文件夹、粘贴截图，自动多格式压缩并上传至 S3
+              自动压缩 · 多格式 · 上传后自动复制外链
             </Text>
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <FluentButton
+            <NativeButton
               variant="standard"
               icon="paste"
-              label="粘贴截图"
+              label="粘贴"
               disabled={busy()}
               onPress={() => void handlePasteFromClipboard()}
             />
-            <FluentButton
+            <NativeButton
               variant="accent"
               icon="folder"
               label="选择图片"
@@ -834,335 +745,177 @@ export function UploadPage(props: UploadPageProps) {
           </View>
         </View>
 
-        {/* Active Target S3 Profile & Compression Preset Bar */}
-        <FluentCard
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            gap: 12,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-            <View
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: 6,
-                backgroundColor: getFluentPalette().badgeBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <FluentIcon
-                name="cloud"
-                size={17}
-                color={activeProfile() ? token("primary") : token("muted-foreground")}
-              />
-            </View>
-
-            <If
-              when={activeProfile()}
-              else={
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1 }}>
-                  <View style={{ gap: 2, flex: 1 }}>
-                    <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
-                      尚未配置 S3 对象存储
-                    </Text>
-                    <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                      请先添加你的自定义 S3 / R2 / MinIO 配置后即可一键上传
-                    </Text>
-                  </View>
-                  <FluentButton
-                    variant="accent"
-                    icon="add"
-                    label="去配置 S3"
-                    onPress={props.onNavigateStorage}
-                    style={{ height: 28, paddingHorizontal: 12 }}
-                  />
-                </View>
-              }
-            >
-              {(prof) => (
-                <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
-                      {`目标：${prof().name}`}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                      {`(${prof().bucket})`}
-                    </Text>
-                    <If when={props.profiles().length > 1}>
-                      <View style={{ flexDirection: "row", gap: 4 }}>
-                        <Each of={props.profiles()} key={(p) => p.id}>
-                          {(p) => {
-                            const selected = () => prof().id === p().id;
-                            return (
-                              <Button
-                                onPress={() => props.onSelectProfileId(p().id)}
-                                style={{
-                                  height: 22,
-                                  paddingHorizontal: 8,
-                                  borderRadius: 4,
-                                  backgroundColor: selected()
-                                    ? token("primary")
-                                    : getFluentPalette().badgeBg,
-                                  alignItems: "center",
-                                  justifyContent: "center",
-                                  cursor: "pointer",
-                                }}
-                              >
-                                <Text
-                                  style={{
-                                    fontSize: 11,
-                                    color: selected()
-                                      ? token("primary-foreground")
-                                      : token("muted-foreground"),
-                                  }}
-                                >
-                                  {p().name}
-                                </Text>
-                              </Button>
-                            );
+        {/* Inline target & preset line — no heavy card */}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, minHeight: 26 }}>
+          <If
+            when={activeProfile()}
+            else={
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
+                <NativeIcon name="cloud" size={14} color={token("primary")} />
+                <Text style={{ fontSize: 12.5, color: token("foreground") }}>尚未配置图床，配置后即可上传</Text>
+                <NativeButton
+                  variant="subtle"
+                  label="配置图床…"
+                  onPress={props.onNavigateStorage}
+                  style={{ height: 24, paddingHorizontal: 6 }}
+                />
+              </View>
+            }
+          >
+            {(prof) => (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                <NativeIcon name="cloud" size={14} color={token("primary")} />
+                <Text style={{ fontSize: 12.5, fontWeight: "500", color: token("foreground"), numberOfLines: 1 }}>
+                  {`上传到 ${prof().name}`}
+                </Text>
+                <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+                  {prof().bucket}
+                </Text>
+                <If when={props.profiles().length > 1}>
+                  <View style={{ flexDirection: "row", gap: 4, marginLeft: 8 }}>
+                    <Each of={props.profiles()} key={(p) => p.id}>
+                      {(pr) => (
+                        <NativeButton
+                          variant="subtle"
+                          label={pr().name}
+                          onPress={() => props.onSelectProfileId(pr().id)}
+                          style={{
+                            height: 24,
+                            paddingHorizontal: 8,
+                            backgroundColor:
+                              prof().id === pr().id
+                                ? getPlatformPalette().navSelectedBg
+                                : "transparent",
                           }}
-                        </Each>
-                      </View>
-                    </If>
+                        />
+                      )}
+                    </Each>
                   </View>
-                </View>
-              )}
-            </If>
-          </View>
+                </If>
+              </View>
+            )}
+          </If>
 
           <Button
             onPress={props.onNavigateSettings}
+            accessibilityLabel="压缩设置"
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 6,
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: 4,
-              backgroundColor: getFluentPalette().badgeBg,
+              gap: 4,
+              paddingHorizontal: 6,
+              paddingVertical: 3,
+              borderRadius: 5,
               cursor: "pointer",
-              transitionProperty: "background-color",
-              transitionDuration: "120ms",
-              transitionTimingFunction: FLUENT_EASE,
             }}
-            hoverStyle={{ backgroundColor: getFluentPalette().subtleHoverBg }}
+            hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
           >
-            <FluentIcon name="compress" size={12} color={token("primary")} />
-            <Text style={{ fontSize: 11, color: token("foreground") }}>
+            <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
               {formatTargetLabel(props.settings().compress)}
             </Text>
+            <NativeIcon name="chevronRight" size={10} color={token("muted-foreground")} />
           </Button>
-        </FluentCard>
+        </View>
 
         {/* Central Drag-and-Drop Zone */}
         <Button
           onPress={() => void handlePickFiles()}
+          accessibilityLabel="拖拽或点击选择图片"
           style={{
-            minHeight: 196,
-            borderRadius: 8,
-            borderWidth: isDragging() ? 2 : 1.5,
-            borderStyle: "dashed",
-            borderColor: isDragging() ? token("primary") : getFluentPalette().controlBevelBottom,
-            backgroundColor: isDragging()
-              ? getFluentPalette().dropActiveBg
-              : getFluentPalette().cardBg,
+            height: 232,
+            borderRadius: 12,
+            borderCurve: "continuous",
+            borderWidth: isDragging() ? 1.5 : 1,
+            borderStyle: isDragging() ? "solid" : "dashed",
+            borderColor: isDragging() ? token("primary") : token("input"),
+            backgroundColor: isDragging() ? getPlatformPalette().dropActiveBg : "transparent",
             alignItems: "center",
             justifyContent: "center",
-            padding: 22,
-            gap: 10,
+            padding: 20,
+            gap: 8,
             cursor: "pointer",
-            transitionProperty: "background-color, border-color, transform",
-            transitionDuration: "160ms",
-            transitionTimingFunction: FLUENT_EASE,
+            transitionProperty: "background-color, border-color",
+            transitionDuration: "150ms",
           }}
           hoverStyle={{
             borderColor: token("primary"),
-            backgroundColor: getFluentPalette().cardHoverBg,
+            backgroundColor: getPlatformPalette().dropActiveBg,
           }}
-          activeStyle={{ scale: 0.992 }}
         >
           <View
             style={{
-              width: 52,
-              height: 52,
-              borderRadius: 26,
-              backgroundColor: isDragging() ? token("primary") : getFluentPalette().badgeBg,
+              width: 48,
+              height: 48,
+              borderRadius: 24,
               alignItems: "center",
               justifyContent: "center",
+              marginBottom: 4,
               transform: [{ translateY: dropIconY }, { scale: dropIconScale }],
-              transitionProperty: "background-color",
-              transitionDuration: "150ms",
-              transitionTimingFunction: FLUENT_EASE,
             }}
           >
-            <FluentIcon
+            <NativeIcon
               name={isDragging() ? "download" : "upload"}
-              size={22}
-              color={isDragging() ? token("primary-foreground") : token("primary")}
+              size={32}
+              weight="regular"
+              color={isDragging() ? token("primary") : token("muted-foreground")}
             />
           </View>
-          <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground"), userSelect: "none" }}>
-            {isDragging() ? "松开鼠标立即压缩并上传" : "将图片拖拽到此处，或点击选择文件"}
+          <Text style={{ fontSize: 15, fontWeight: "500", color: token("foreground"), userSelect: "none" }}>
+            {isDragging() ? "松开即可上传" : "拖入图片或文件夹到此处"}
           </Text>
           <Text style={{ fontSize: 12, color: token("muted-foreground"), userSelect: "none" }}>
-            支持多图/文件夹/浏览器图片拖入（3 路并发）· 随时按 Ctrl+V 或全局快捷键粘贴截图
+            {getPlatformPalette().isMac
+              ? "或点击选择文件 · 按 ⌘V 粘贴截图 · 支持直接拖入网页图片"
+              : "或点击选择文件 · 按 Ctrl+V 粘贴截图 · 支持直接拖入网页图片"}
           </Text>
-
-          <View
-            style={{
-              marginTop: 2,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 4,
-              backgroundColor:
-                statusKind() === "success" ? getFluentPalette().successBg : getFluentPalette().badgeBg,
-            }}
-          >
-            <FluentIcon
-              name={statusKind() === "success" ? "check" : statusKind() === "warn" ? "warning" : "info"}
-              size={11}
-              color={
-                statusKind() === "success"
-                  ? getFluentPalette().successFg
-                  : statusKind() === "warn"
-                    ? token("destructive")
-                    : token("muted-foreground")
-              }
-            />
-            <Text
-              style={{
-                fontSize: 11,
-                color:
-                  statusKind() === "success"
-                    ? getFluentPalette().successFg
-                    : statusKind() === "warn"
-                      ? token("destructive")
-                      : token("muted-foreground"),
-                userSelect: "none",
-              }}
-            >
-              {busy() ? "正在后台压缩并上传至 S3…" : statusBanner()}
-            </Text>
-          </View>
         </Button>
 
-        {/* Output Link Format Segmented Bar */}
-        <FluentCard
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 14,
-            paddingVertical: 8,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <FluentIcon name="link" size={13} color={token("muted-foreground")} />
-            <Text style={{ fontSize: 12, fontWeight: "600", color: token("muted-foreground") }}>
-              链接格式
-            </Text>
-            <View
-              style={{
-                flexDirection: "row",
-                gap: 2,
-                padding: 3,
-                borderRadius: 6,
-                backgroundColor: getFluentPalette().badgeBg,
-              }}
-            >
-              <Each of={LINK_FORMATS} key={(f) => f.id}>
-                {(fmt) => {
-                  const active = () => props.settings().defaultLinkFormat === fmt().id;
-                  return (
-                    <Button
-                      selected={active()}
-                      onPress={() => props.onChangeLinkFormat(fmt().id)}
-                      style={{
-                        height: 26,
-                        paddingHorizontal: 11,
-                        borderRadius: 4,
-                        backgroundColor: active() ? getFluentPalette().controlBg : "transparent",
-                        borderWidth: active() ? 1 : 0,
-                        borderColor: getFluentPalette().controlBorder,
-                        borderBottomColor: getFluentPalette().controlBevelBottom,
-                        boxShadow: active() ? getFluentPalette().controlShadow : undefined,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        cursor: "pointer",
-                        transitionProperty: "background-color, transform",
-                        transitionDuration: "120ms",
-                        transitionTimingFunction: FLUENT_EASE,
-                      }}
-                      hoverStyle={{
-                        backgroundColor: active()
-                          ? getFluentPalette().controlBg
-                          : getFluentPalette().subtleHoverBg,
-                      }}
-                      activeStyle={{ scale: 0.96 }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: active() ? "600" : "400",
-                          color: active() ? token("primary") : token("foreground"),
-                          userSelect: "none",
-                        }}
-                      >
-                        {fmt().label}
-                      </Text>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </View>
-          </View>
+        <If when={statusBanner() !== "" || busy()}>
+          <NativeInfoBar
+            kind={statusKind() === "warn" ? "error" : statusKind() === "success" ? "success" : "info"}
+            message={busy() ? "正在压缩并上传…" : statusBanner()}
+          />
+        </If>
 
+        {/* Output Link Format: bare row, no card */}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 16 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 14, flexShrink: 0 }}>
+            <Text style={{ fontSize: 13, color: token("muted-foreground"), flexShrink: 0 }}>链接格式</Text>
+            <NativeSegmentedControl
+              options={LINK_FORMATS}
+              value={props.settings().defaultLinkFormat}
+              onChange={(fmt) => props.onChangeLinkFormat(fmt)}
+              equalWidth={false}
+            />
+          </View>
           <If when={props.tasks().length > 0}>
-            <FluentButton
+            <NativeButton
               variant="subtle"
-              icon="delete"
-              label="清空队列"
+              label="清空"
               onPress={() => props.onSetTasks(() => [])}
-              style={{ height: 28, paddingHorizontal: 8 }}
             />
           </If>
-        </FluentCard>
+        </View>
 
         {/* Upload Queue / Recent Results */}
-        <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: 8, paddingBottom: 8 }}>
-          <If
-            when={props.tasks().length > 0}
-            else={
-              <View style={{ alignItems: "center", paddingVertical: 14 }}>
-                <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                  上传进度、压缩前后体积节省与外链结果将实时显示在这里，所有成功记录会自动归档到「相册」
-                </Text>
-              </View>
-            }
-          >
-            <Each of={props.tasks()} key={(it) => it.id}>
-              {(task) => (
-                <TaskRow
-                  task={task}
-                  copiedId={copiedId}
-                  onCopy={(t) => void handleCopyTask(t)}
-                  onRetry={(t) => void handleRetryTask(t)}
-                  onCancel={(t) => handleCancel(t)}
-                />
-              )}
-            </Each>
-          </If>
-        </Scroll>
+        <If when={props.tasks().length > 0}>
+          <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingBottom: 8 }}>
+            <NativeGroup>
+              <Each of={props.tasks()} key={(it) => it.id}>
+                {(task) => (
+                  <TaskRow
+                    task={task}
+                    copiedId={copiedId}
+                    onCopy={(t) => void handleCopyTask(t)}
+                    onRetry={(t) => void handleRetryTask(t)}
+                    onCancel={handleCancel}
+                  />
+                )}
+              </Each>
+            </NativeGroup>
+          </Scroll>
+        </If>
       </View>
-    </FluentPageEnter>
+    </NativePageEnter>
   );
 }

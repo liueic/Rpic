@@ -15,7 +15,7 @@ import {
   View,
   type ListRef,
 } from "nsh";
-import { Button, Switch } from "nsh/base";
+import { Button } from "nsh/base";
 import {
   formatBytes,
   formatDateTime,
@@ -25,17 +25,22 @@ import {
   type GalleryItem,
   type LinkFormat,
 } from "../api/rpicApi";
-import { getFluentPalette } from "../theme/platformTheme";
+import { getGlassSurfaceStyle, getPlatformPalette } from "../theme/platformTheme";
 import {
-  FLUENT_EASE,
-  FluentButton,
-  FluentCard,
-  FluentInfoBar,
-  FluentPageEnter,
-  FluentTextBox,
-  FluentToggleRow,
-} from "../ui/FluentControls";
-import { FluentIcon } from "../ui/FluentIcon";
+  NativeBadge,
+  NativeButton,
+  NativeChip,
+  NativeGroup,
+  NativeGroupRow,
+  NativeInfoBar,
+  NativePageEnter,
+  NativeSectionTitle,
+  NativeSwitch,
+  NativeTextBox,
+  NativeToggleRow,
+  PLATFORM_EASE,
+} from "../ui/NativeControls";
+import { NativeIcon } from "../ui/NativeIcon";
 
 export interface GalleryPageProps {
   settings: () => AppSettings;
@@ -45,8 +50,8 @@ export interface GalleryPageProps {
 
 const FORMAT_FILTERS = ["all", "WebP", "AVIF", "PNG", "JPEG", "GIF", "SVG"];
 const PAGE_SIZE = 60;
-const GRID_GAP = 12;
-const ESTIMATED_CARD_HEIGHT = 178;
+const GRID_GAP = 10;
+const ESTIMATED_CARD_HEIGHT = 182;
 
 function isHdrItem(item: GalleryItem): boolean {
   return (
@@ -77,6 +82,7 @@ function GalleryLightbox(props: GalleryLightboxProps) {
     { when: "always" }
   );
 
+  const p = () => getPlatformPalette();
   const hasMultiple = () => props.total() > 1;
   const savedBadge = () => formatSavedBadge(props.item().originalSize, props.item().uploadedSize);
   const savedPositive = () => props.item().originalSize > props.item().uploadedSize;
@@ -90,31 +96,34 @@ function GalleryLightbox(props: GalleryLightboxProps) {
         left: 0,
         right: 0,
         bottom: 0,
-        backgroundColor: "rgba(12, 12, 16, 0.90)",
+        backgroundColor: "rgba(10, 10, 14, 0.84)",
         padding: 20,
         gap: 14,
         zIndex: 100,
+        ...(p().isMac ? { backdropFilter: "blur(24px)" } : {}),
       }}
     >
-      {/* Top Info & Action Bar */}
+      {/* Top Info & Action Bar (floating glass overlay on media) */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 12,
-          paddingHorizontal: 14,
+          paddingHorizontal: 16,
           paddingVertical: 10,
-          borderRadius: 8,
-          backgroundColor: "rgba(28, 28, 34, 0.92)",
-          borderWidth: 1,
-          borderColor: "rgba(255, 255, 255, 0.10)",
+          borderRadius: 12,
+          borderCurve: "continuous",
+          backgroundColor: "rgba(30, 30, 36, 0.62)",
+          borderWidth: 0.5,
+          borderColor: "rgba(255, 255, 255, 0.14)",
+          ...getGlassSurfaceStyle("regular", 24),
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
           <Text
             style={{
-              fontSize: 14,
+              fontSize: 13.5,
               fontWeight: "600",
               color: "#ffffff",
               numberOfLines: 1,
@@ -124,42 +133,28 @@ function GalleryLightbox(props: GalleryLightboxProps) {
           </Text>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <View
-              style={{
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 4,
-                backgroundColor: "rgba(255, 255, 255, 0.12)",
-              }}
-            >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "rgba(255, 255, 255, 0.92)" }}>
-                {`${props.index() + 1} / ${props.total()}`}
-              </Text>
-            </View>
-
+            <Text style={{ fontSize: 11, fontWeight: "500", color: "rgba(255, 255, 255, 0.85)" }}>
+              {`${props.index() + 1} / ${props.total()}`}
+            </Text>
+            <Text style={{ fontSize: 11, color: "rgba(255, 255, 255, 0.5)" }}>·</Text>
             <Text style={{ fontSize: 11, color: "rgba(255, 255, 255, 0.78)" }}>
               {props.item().width > 0
                 ? `${props.item().width} × ${props.item().height}`
                 : "矢量/未知尺寸"}
             </Text>
-
             <View
               style={{
-                paddingHorizontal: 7,
-                paddingVertical: 2,
+                paddingHorizontal: 6,
+                paddingVertical: 1,
                 borderRadius: 4,
                 backgroundColor: isHdrItem(props.item())
                   ? "rgba(245, 158, 11, 0.24)"
                   : "rgba(96, 205, 255, 0.18)",
-                borderWidth: 1,
-                borderColor: isHdrItem(props.item())
-                  ? "rgba(251, 191, 36, 0.45)"
-                  : "rgba(96, 205, 255, 0.35)",
               }}
             >
               <Text
                 style={{
-                  fontSize: 11,
+                  fontSize: 10.5,
                   fontWeight: "600",
                   color: isHdrItem(props.item()) ? "#fcd34d" : "#93ddff",
                 }}
@@ -169,51 +164,28 @@ function GalleryLightbox(props: GalleryLightboxProps) {
                   : props.item().uploadedFormat}
               </Text>
             </View>
-
-            <View
+            <Text
               style={{
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 4,
-                backgroundColor: savedPositive()
-                  ? "rgba(108, 203, 95, 0.18)"
-                  : "rgba(255, 255, 255, 0.10)",
+                fontSize: 11,
+                fontWeight: "500",
+                color: savedPositive() ? "#8be07e" : "rgba(255, 255, 255, 0.72)",
               }}
             >
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: "500",
-                  color: savedPositive() ? "#8be07e" : "rgba(255, 255, 255, 0.80)",
-                }}
-              >
-                {`${formatBytes(props.item().originalSize)} → ${formatBytes(
-                  props.item().uploadedSize
-                )}${savedBadge() ? ` (${savedBadge()})` : ""}`}
-              </Text>
-            </View>
+              {`${formatBytes(props.item().originalSize)} → ${formatBytes(
+                props.item().uploadedSize
+              )}${savedBadge() ? ` (${savedBadge()})` : ""}`}
+            </Text>
 
             <If when={props.copiedNotice()}>
               {(msg) => (
-                <View
-                  style={{
-                    paddingHorizontal: 7,
-                    paddingVertical: 2,
-                    borderRadius: 4,
-                    backgroundColor: "rgba(108, 203, 95, 0.24)",
-                  }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#8be07e" }}>
-                    {msg()}
-                  </Text>
-                </View>
+                <Text style={{ fontSize: 11, fontWeight: "600", color: "#8be07e" }}>{msg()}</Text>
               )}
             </If>
           </View>
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          <FluentButton
+          <NativeButton
             variant="accent"
             icon="copy"
             label="复制链接"
@@ -224,22 +196,20 @@ function GalleryLightbox(props: GalleryLightboxProps) {
             accessibilityLabel="在浏览器中打开原图"
             onPress={() => props.onOpenBrowser(props.item())}
             style={{
-              height: 32,
-              paddingHorizontal: 12,
-              borderRadius: 4,
+              height: 28,
+              paddingHorizontal: 11,
+              borderRadius: 6,
+              borderCurve: "continuous",
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
               gap: 6,
               backgroundColor: "rgba(255, 255, 255, 0.12)",
-              borderWidth: 1,
-              borderColor: "rgba(255, 255, 255, 0.18)",
               cursor: "pointer",
             }}
-            hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.20)" }}
-            activeStyle={{ scale: 0.98 }}
+            hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.2)" }}
           >
-            <FluentIcon name="open" size={13} color="#ffffff" />
+            <NativeIcon name="open" size={12} color="#ffffff" />
             <Text style={{ fontSize: 12, color: "#ffffff", userSelect: "none" }}>浏览器打开</Text>
           </Button>
 
@@ -247,22 +217,20 @@ function GalleryLightbox(props: GalleryLightboxProps) {
             accessibilityLabel="关闭预览"
             onPress={props.onClose}
             style={{
-              height: 32,
-              paddingHorizontal: 12,
-              borderRadius: 4,
+              height: 28,
+              paddingHorizontal: 11,
+              borderRadius: 6,
+              borderCurve: "continuous",
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
               gap: 6,
               backgroundColor: "rgba(255, 255, 255, 0.12)",
-              borderWidth: 1,
-              borderColor: "rgba(255, 255, 255, 0.18)",
               cursor: "pointer",
             }}
-            hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.22)" }}
-            activeStyle={{ scale: 0.98 }}
+            hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.2)" }}
           >
-            <FluentIcon name="close" size={12} color="#ffffff" />
+            <NativeIcon name="close" size={11} color="#ffffff" />
             <Text style={{ fontSize: 12, color: "#ffffff", userSelect: "none" }}>关闭</Text>
           </Button>
         </View>
@@ -283,26 +251,18 @@ function GalleryLightbox(props: GalleryLightboxProps) {
           accessibilityLabel="上一张"
           onPress={props.onPrev}
           style={{
-            height: 44,
-            paddingHorizontal: 14,
-            borderRadius: 6,
-            flexDirection: "row",
+            width: 36,
+            height: 36,
+            borderRadius: 18,
             alignItems: "center",
             justifyContent: "center",
-            gap: 4,
             backgroundColor: "rgba(255, 255, 255, 0.12)",
-            borderWidth: 1,
-            borderColor: "rgba(255, 255, 255, 0.18)",
             cursor: "pointer",
           }}
           hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.22)" }}
-          activeStyle={{ scale: 0.96 }}
-          disabledStyle={{ opacity: 0.35 }}
+          disabledStyle={{ opacity: 0.3 }}
         >
-          <Text style={{ fontSize: 16, fontWeight: "600", color: "#ffffff", userSelect: "none" }}>
-            ‹
-          </Text>
-          <Text style={{ fontSize: 12, color: "#ffffff", userSelect: "none" }}>上一张</Text>
+          <NativeIcon name="chevronLeft" size={15} color="#ffffff" />
         </Button>
 
         <View
@@ -311,10 +271,9 @@ function GalleryLightbox(props: GalleryLightboxProps) {
             height: "100%",
             minWidth: 0,
             minHeight: 0,
-            borderRadius: 8,
-            backgroundColor: "rgba(0, 0, 0, 0.36)",
-            borderWidth: 1,
-            borderColor: "rgba(255, 255, 255, 0.08)",
+            borderRadius: 10,
+            borderCurve: "continuous",
+            backgroundColor: "rgba(0, 0, 0, 0.28)",
             alignItems: "center",
             justifyContent: "center",
             overflow: "hidden",
@@ -333,26 +292,18 @@ function GalleryLightbox(props: GalleryLightboxProps) {
           accessibilityLabel="下一张"
           onPress={props.onNext}
           style={{
-            height: 44,
-            paddingHorizontal: 14,
-            borderRadius: 6,
-            flexDirection: "row",
+            width: 36,
+            height: 36,
+            borderRadius: 18,
             alignItems: "center",
             justifyContent: "center",
-            gap: 4,
             backgroundColor: "rgba(255, 255, 255, 0.12)",
-            borderWidth: 1,
-            borderColor: "rgba(255, 255, 255, 0.18)",
             cursor: "pointer",
           }}
           hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.22)" }}
-          activeStyle={{ scale: 0.96 }}
-          disabledStyle={{ opacity: 0.35 }}
+          disabledStyle={{ opacity: 0.3 }}
         >
-          <Text style={{ fontSize: 12, color: "#ffffff", userSelect: "none" }}>下一张</Text>
-          <Text style={{ fontSize: 16, fontWeight: "600", color: "#ffffff", userSelect: "none" }}>
-            ›
-          </Text>
+          <NativeIcon name="chevronRight" size={15} color="#ffffff" />
         </Button>
       </View>
 
@@ -369,7 +320,7 @@ function GalleryLightbox(props: GalleryLightboxProps) {
         <Text
           style={{
             fontSize: 11,
-            color: "rgba(255, 255, 255, 0.65)",
+            color: "rgba(255, 255, 255, 0.62)",
             flex: 1,
             numberOfLines: 1,
           }}
@@ -378,8 +329,8 @@ function GalleryLightbox(props: GalleryLightboxProps) {
             props.item().createdAt
           )}`}
         </Text>
-        <Text style={{ fontSize: 11, color: "rgba(255, 255, 255, 0.52)", flexShrink: 0 }}>
-          ← / → 切换图片 · Esc 关闭预览
+        <Text style={{ fontSize: 11, color: "rgba(255, 255, 255, 0.45)", flexShrink: 0 }}>
+          ← / → 切换 · Esc 关闭
         </Text>
       </View>
     </Overlay>
@@ -727,277 +678,226 @@ export function GalleryPage(props: GalleryPageProps) {
     if (w <= 0) {
       return inspectorItem() ? 2 : 4;
     }
-    return Math.max(1, Math.min(8, Math.floor((w + GRID_GAP) / 172)));
+    return Math.max(1, Math.min(8, Math.floor((w + GRID_GAP) / 160)));
   });
 
-  const totalSavedBytes = () =>
-    items().reduce((acc, it) => acc + Math.max(0, it.originalSize - it.uploadedSize), 0);
-
   return (
-    <FluentPageEnter>
-      <View style={{ flex: 1, paddingHorizontal: 28, paddingVertical: 20, gap: 14 }}>
-        {/* Header */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
-            <Text style={{ fontSize: 22, fontWeight: "600", color: token("foreground") }}>
-              相册（Gallery）
-            </Text>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              {hasMore()
-                ? `已加载 ${items().length}+ 张图片 · 累计压缩节省 ${formatBytes(totalSavedBytes())}`
-                : `共 ${items().length} 张已上传图片 · 累计压缩节省 ${formatBytes(totalSavedBytes())}`}
-            </Text>
+    <NativePageEnter>
+      <View
+        style={{
+          flex: 1,
+          flexDirection: "row",
+          minHeight: 0,
+          minWidth: 0,
+          position: "relative",
+        }}
+      >
+        {/* Main Column */}
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            paddingTop: 40,
+            paddingLeft: 22,
+            paddingRight: 22,
+            paddingBottom: 12,
+            gap: 10,
+          }}
+        >
+          {/* Title + Primary Actions */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10, minWidth: 0 }}>
+              <Text style={{ fontSize: 20, fontWeight: "600", color: token("foreground") }}>
+                相册
+              </Text>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                {hasMore() ? `${items().length}+ 张` : `${items().length} 张`}
+              </Text>
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <NativeButton
+                variant={multiSelectMode() ? "accent" : "standard"}
+                icon={multiSelectMode() ? "close" : "check"}
+                label={multiSelectMode() ? "完成" : "多选"}
+                accessibilityLabel={multiSelectMode() ? "退出批量选择" : "批量选择"}
+                onPress={toggleMultiSelectMode}
+              />
+              <NativeButton
+                variant="subtle"
+                icon="refresh"
+                accessibilityLabel={loading() ? "刷新中" : "刷新"}
+                onPress={() => void loadFirstPage(true)}
+              />
+            </View>
           </View>
 
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <FluentButton
-              variant={multiSelectMode() ? "accent" : "standard"}
-              icon={multiSelectMode() ? "close" : "check"}
-              label={multiSelectMode() ? "退出多选" : "批量选择"}
-              accessibilityLabel={multiSelectMode() ? "退出批量选择" : "批量选择"}
-              onPress={toggleMultiSelectMode}
+          {/* Search & Format Filter Toolbar */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <NativeTextBox
+              value={search()}
+              placeholder="搜索文件名或路径…"
+              onChange={(v) => search.set(v)}
+              style={{ width: 220 }}
             />
-            <FluentButton
-              variant="standard"
-              icon="refresh"
-              label={loading() ? "刷新中…" : "刷新"}
-              onPress={() => void loadFirstPage(true)}
-            />
-          </View>
-        </View>
 
-        <If when={feedback()}>
-          {(fb) => (
-            <FluentInfoBar
-              kind={fb().kind}
-              message={fb().message}
-              onDismiss={() => feedback.set(null)}
-            />
-          )}
-        </If>
-
-        {/* Search & Format Filter Toolbar */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <FluentTextBox
-            value={search()}
-            placeholder="搜索文件名、对象路径或外链…"
-            onChange={(v) => search.set(v)}
-            style={{ width: 260 }}
-          />
-
-          <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap" }}>
-            <Each of={FORMAT_FILTERS} key={(f) => f}>
-              {(fmt) => {
-                const active = () => formatFilter() === fmt();
-                return (
-                  <Button
-                    selected={active()}
+            <View style={{ flexDirection: "row", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+              <Each of={FORMAT_FILTERS} key={(f) => f}>
+                {(fmt) => (
+                  <NativeChip
+                    compact
+                    label={fmt() === "all" ? "全部" : fmt()}
+                    active={formatFilter() === fmt()}
                     onPress={() => formatFilter.set(fmt())}
-                    style={{
-                      height: 30,
-                      paddingHorizontal: 10,
-                      borderRadius: 4,
-                      backgroundColor: active()
-                        ? token("primary")
-                        : getFluentPalette().controlBg,
-                      borderWidth: 1,
-                      borderColor: active()
-                        ? token("primary")
-                        : getFluentPalette().controlBorder,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      cursor: "pointer",
-                      transitionProperty: "background-color, transform",
-                      transitionDuration: "120ms",
-                      transitionTimingFunction: FLUENT_EASE,
-                    }}
-                    activeStyle={{ scale: 0.96 }}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 12,
-                        fontWeight: active() ? "600" : "400",
-                        color: active() ? token("primary-foreground") : token("foreground"),
-                      }}
-                    >
-                      {fmt() === "all" ? "全部" : fmt()}
-                    </Text>
-                  </Button>
-                );
-              }}
-            </Each>
+                  />
+                )}
+              </Each>
+            </View>
           </View>
-        </View>
 
-        {/* Multi-Select Batch Action Toolbar */}
-        <If when={multiSelectMode()}>
-          <View style={{ gap: 8 }}>
-            <FluentCard
+          {/* Action feedback only (no decorative banners) */}
+          <If when={feedback()}>
+            {(fb) => (
+              <NativeInfoBar
+                kind={fb().kind}
+                message={fb().message}
+                onDismiss={() => feedback.set(null)}
+              />
+            )}
+          </If>
+
+          {/* Multi-Select Batch Action Toolbar */}
+          <If when={multiSelectMode() || selectedIds().length > 0}>
+            <View
               style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                flexWrap: "wrap",
-                paddingHorizontal: 14,
-                paddingVertical: 9,
-                gap: 10,
+                borderRadius: 8,
+                borderCurve: "continuous",
+                borderWidth: 0.5,
+                borderColor: token("border"),
+                backgroundColor: token("card"),
+                overflow: "hidden",
               }}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                <View
-                  style={{
-                    paddingHorizontal: 9,
-                    paddingVertical: 3,
-                    borderRadius: 4,
-                    backgroundColor:
-                      selectedIds().length > 0
-                        ? token("primary")
-                        : getFluentPalette().badgeBg,
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      fontWeight: "600",
-                      color:
-                        selectedIds().length > 0
-                          ? token("primary-foreground")
-                          : token("muted-foreground"),
-                    }}
-                  >
-                    {`已选 ${selectedIds().length} 张`}
-                  </Text>
-                </View>
-
-                <FluentButton
-                  variant="standard"
-                  label="全选"
-                  disabled={items().length === 0}
-                  onPress={selectAllVisible}
-                  style={{ height: 28, paddingHorizontal: 10 }}
-                />
-
-                <If when={selectedIds().length > 0}>
-                  <FluentButton
-                    variant="subtle"
-                    label="清空"
-                    onPress={() => {
-                      selectedIds.set([]);
-                      confirmBatchDelete.set(false);
-                    }}
-                    style={{ height: 28, paddingHorizontal: 8 }}
-                  />
-                </If>
-              </View>
-
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Text style={{ fontSize: 12, color: token("muted-foreground"), userSelect: "none" }}>
-                    同时删云端
-                  </Text>
-                  <Switch
-                    checked={batchDeleteRemote()}
-                    accessibilityLabel="同时删云端"
-                    onChange={(e) => batchDeleteRemote.set(e.checked)}
-                    style={{ flexDirection: "row", alignItems: "center", cursor: "pointer" }}
-                    trackStyle={{
-                      width: 40,
-                      height: 20,
-                      borderRadius: 10,
-                      paddingHorizontal: 3,
-                      justifyContent: "center",
-                      backgroundColor: batchDeleteRemote() ? token("primary") : "transparent",
-                      borderWidth: 1,
-                      borderColor: batchDeleteRemote()
-                        ? token("primary")
-                        : token("muted-foreground"),
-                      transitionProperty: "background-color, border-color",
-                      transitionDuration: "140ms",
-                      transitionTimingFunction: FLUENT_EASE,
-                    }}
-                    thumbClass="size-3 rounded-full transition-transform checked:translate-x-5 active:scale-x-125"
-                    thumbStyle={{
-                      backgroundColor: batchDeleteRemote()
-                        ? token("primary-foreground")
-                        : token("muted-foreground"),
-                    }}
-                  />
-                </View>
-
-                <FluentButton
-                  variant="accent"
-                  icon="copy"
-                  label="批量复制链接"
-                  disabled={selectedIds().length === 0}
-                  onPress={() => void handleBatchCopy()}
-                  style={{ height: 28, paddingHorizontal: 11 }}
-                />
-
-                <FluentButton
-                  variant="danger"
-                  icon="delete"
-                  label="批量删除"
-                  disabled={selectedIds().length === 0 || batchDeleting()}
-                  onPress={() => confirmBatchDelete.set(true)}
-                  style={{ height: 28, paddingHorizontal: 11 }}
-                />
-              </View>
-            </FluentCard>
-
-            {/* Two-step Batch Delete Confirmation Bar */}
-            <If when={confirmBatchDelete() && selectedIds().length > 0}>
               <View
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
                   flexWrap: "wrap",
+                  paddingHorizontal: 12,
+                  paddingVertical: 7,
                   gap: 10,
-                  paddingHorizontal: 14,
-                  paddingVertical: 10,
-                  borderRadius: 6,
-                  backgroundColor: "rgba(196, 43, 28, 0.13)",
-                  borderWidth: 1,
-                  borderColor: token("destructive"),
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 200 }}>
-                  <FluentIcon name="warning" size={15} color={token("destructive")} />
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "600", color: token("destructive") }}>
-                      {`确认删除选中的 ${selectedIds().length} 张图片？`}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: token("foreground") }}>
-                      {batchDeleteRemote()
-                        ? "警告：已开启「同时删云端」，S3 云端文件将被永久删除且无法恢复！"
-                        : "仅移除本地相册记录，S3 云端文件将被保留。"}
-                    </Text>
-                  </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: token("foreground") }}>
+                    {`已选 ${selectedIds().length} 张`}
+                  </Text>
+                  <NativeButton
+                    variant="subtle"
+                    label={
+                      items().length > 0 && selectedIds().length === items().length
+                        ? "取消全选"
+                        : "全选"
+                    }
+                    disabled={items().length === 0}
+                    onPress={selectAllVisible}
+                    style={{ height: 24, paddingHorizontal: 8 }}
+                  />
+                  <If when={selectedIds().length > 0}>
+                    <NativeButton
+                      variant="subtle"
+                      label="清空"
+                      onPress={() => {
+                        selectedIds.set([]);
+                        confirmBatchDelete.set(false);
+                      }}
+                      style={{ height: 24, paddingHorizontal: 8 }}
+                    />
+                  </If>
                 </View>
 
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <FluentButton
-                    variant="danger"
-                    label={batchDeleting() ? "删除中…" : "确认"}
-                    disabled={batchDeleting()}
-                    onPress={() => void handleBatchDelete()}
-                    style={{ height: 28, paddingHorizontal: 12 }}
-                  />
-                  <FluentButton
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginRight: 4 }}>
+                    <Text style={{ fontSize: 12, color: token("muted-foreground"), userSelect: "none" }}>
+                      同时删云端
+                    </Text>
+                    <NativeSwitch
+                      checked={batchDeleteRemote()}
+                      accessibilityLabel="同时删云端"
+                      onChange={(checked) => batchDeleteRemote.set(checked)}
+                    />
+                  </View>
+
+                  <NativeButton
                     variant="standard"
-                    label="取消"
-                    disabled={batchDeleting()}
-                    onPress={() => confirmBatchDelete.set(false)}
-                    style={{ height: 28, paddingHorizontal: 12 }}
+                    icon="copy"
+                    label="复制链接"
+                    disabled={selectedIds().length === 0}
+                    onPress={() => void handleBatchCopy()}
+                  />
+
+                  <NativeButton
+                    variant="danger"
+                    icon="delete"
+                    label="删除"
+                    disabled={selectedIds().length === 0 || batchDeleting()}
+                    onPress={() => confirmBatchDelete.set(true)}
                   />
                 </View>
               </View>
-            </If>
-          </View>
-        </If>
 
-        {/* Main Gallery Body: Virtualized Thumbnail Grid + Optional Right Inspector Drawer */}
-        <View style={{ flex: 1, flexDirection: "row", gap: 14, minHeight: 0 }}>
+              <If when={confirmBatchDelete() && selectedIds().length > 0}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderTopWidth: 0.5,
+                    borderTopColor: token("border"),
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 200 }}>
+                    <NativeIcon name="warning" size={14} color={token("destructive")} />
+                    <Text style={{ fontSize: 12, color: token("foreground"), flex: 1 }}>
+                      {batchDeleteRemote()
+                        ? `确认删除 ${selectedIds().length} 张图片及 S3 云端文件？此操作不可恢复。`
+                        : `确认从本地相册移除 ${selectedIds().length} 张图片？云端文件将保留。`}
+                    </Text>
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <NativeButton
+                      variant="danger"
+                      label={batchDeleting() ? "删除中…" : "确认删除"}
+                      disabled={batchDeleting()}
+                      onPress={() => void handleBatchDelete()}
+                    />
+                    <NativeButton
+                      variant="subtle"
+                      label="取消"
+                      disabled={batchDeleting()}
+                      onPress={() => confirmBatchDelete.set(false)}
+                    />
+                  </View>
+                </View>
+              </If>
+            </View>
+          </If>
+
+          {/* Virtualized Thumbnail Grid */}
           <View
             style={{ flex: 1, minWidth: 0, minHeight: 0 }}
             onLayout={(e) => {
@@ -1024,54 +924,42 @@ export function GalleryPage(props: GalleryPageProps) {
                 paddingBottom: 16,
               }}
               empty={() => (
-                <FluentCard
+                <View
                   style={{
                     flex: 1,
-                    minHeight: 240,
+                    minHeight: 260,
                     alignItems: "center",
                     justifyContent: "center",
-                    gap: 10,
+                    gap: 8,
                     padding: 24,
                   }}
                 >
-                  <View
-                    style={{
-                      width: 48,
-                      height: 48,
-                      borderRadius: 24,
-                      backgroundColor: getFluentPalette().badgeBg,
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <FluentIcon
-                      name={loading() ? "refresh" : "gallery"}
-                      size={22}
-                      color={token("muted-foreground")}
-                    />
-                  </View>
-                  <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
+                  <NativeIcon
+                    name={loading() ? "refresh" : "image"}
+                    size={30}
+                    color={token("muted-foreground")}
+                  />
+                  <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
                     {loading()
                       ? "正在加载相册…"
                       : search().trim()
-                        ? "没有匹配的上传记录"
-                        : "相册还是空的"}
+                        ? "没有匹配的图片"
+                        : "相册为空"}
                   </Text>
                   <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
                     {loading()
-                      ? "正在读取本地图库索引"
+                      ? ""
                       : search().trim()
-                        ? "试试更换搜索关键词或切换格式筛选"
-                        : "前往「上传」页面拖入或粘贴图片，上传成功后会自动展示在这里"}
+                        ? "换个关键词或切换格式筛选试试"
+                        : "在「上传」页上传图片后会自动出现在这里"}
                   </Text>
-                </FluentCard>
+                </View>
               )}
               footer={() => (
                 <If when={loadingMore() || (!hasMore() && items().length > PAGE_SIZE)}>
                   <View
                     style={{
-                      paddingVertical: 14,
-                      paddingHorizontal: 12,
+                      paddingVertical: 12,
                       alignItems: "center",
                       justifyContent: "center",
                     }}
@@ -1079,35 +967,14 @@ export function GalleryPage(props: GalleryPageProps) {
                     <If
                       when={loadingMore()}
                       else={
-                        <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                          {`已展示全部 ${items().length} 张图片`}
+                        <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
+                          {`共 ${items().length} 张`}
                         </Text>
                       }
                     >
-                      <View
-                        style={{
-                          paddingHorizontal: 12,
-                          paddingVertical: 6,
-                          borderRadius: 999,
-                          backgroundColor: getFluentPalette().badgeBg,
-                          borderWidth: 1,
-                          borderColor: getFluentPalette().cardBorder,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 6,
-                        }}
-                      >
-                        <FluentIcon name="refresh" size={12} color={token("primary")} />
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            fontWeight: "500",
-                            color: token("foreground"),
-                          }}
-                        >
-                          加载更多图片…
-                        </Text>
-                      </View>
+                      <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                        加载更多…
+                      </Text>
                     </If>
                   </View>
                 </If>
@@ -1134,27 +1001,34 @@ export function GalleryPage(props: GalleryPageProps) {
                     }}
                     style={{
                       width: "100%",
-                      borderRadius: 6,
-                      backgroundColor: getFluentPalette().cardBg,
-                      borderWidth: isSel() ? 2 : 1,
-                      borderColor: isSel() ? token("primary") : getFluentPalette().cardBorder,
-                      boxShadow: getFluentPalette().cardShadow,
+                      padding: 4,
+                      gap: 4,
+                      borderRadius: 8,
+                      borderCurve: "continuous",
+                      backgroundColor: isSel()
+                        ? getPlatformPalette().dropActiveBg
+                        : "transparent",
+                      borderWidth: 1.5,
+                      borderColor: isSel() ? token("primary") : "transparent",
                       overflow: "hidden",
                       cursor: "pointer",
-                      transitionProperty: "background-color, border-color, transform",
-                      transitionDuration: "140ms",
-                      transitionTimingFunction: FLUENT_EASE,
+                      transitionProperty: "background-color, border-color, opacity",
+                      transitionDuration: "120ms",
+                      transitionTimingFunction: PLATFORM_EASE,
                     }}
                     hoverStyle={{
-                      backgroundColor: getFluentPalette().cardHoverBg,
-                      borderColor: token("primary"),
+                      backgroundColor: isSel()
+                        ? getPlatformPalette().dropActiveBg
+                        : getPlatformPalette().subtleHoverBg,
                     }}
-                    activeStyle={{ scale: 0.985 }}
+                    activeStyle={{ opacity: 0.85 }}
                   >
                     <View
                       style={{
                         width: "100%",
                         height: 120,
+                        borderRadius: 6,
+                        borderCurve: "continuous",
                         backgroundColor: token("muted"),
                         alignItems: "center",
                         justifyContent: "center",
@@ -1167,30 +1041,29 @@ export function GalleryPage(props: GalleryPageProps) {
                         style={{ width: "100%", height: "100%", objectFit: "cover" }}
                       />
 
-                      {/* Multi-select Fluent 2 Accent Checkbox Badge */}
+                      {/* Multi-select checkbox */}
                       <If when={multiSelectMode()}>
                         <View
                           style={{
                             position: "absolute",
-                            left: 8,
-                            top: 8,
+                            left: 7,
+                            top: 7,
                             width: 20,
                             height: 20,
-                            borderRadius: 4,
+                            borderRadius: 10,
                             backgroundColor: isChecked()
                               ? token("primary")
-                              : "rgba(0, 0, 0, 0.45)",
+                              : "rgba(0, 0, 0, 0.42)",
                             borderWidth: 1.5,
                             borderColor: isChecked()
                               ? token("primary")
-                              : "rgba(255, 255, 255, 0.88)",
+                              : "rgba(255, 255, 255, 0.92)",
                             alignItems: "center",
                             justifyContent: "center",
-                            boxShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
                           }}
                         >
                           <If when={isChecked()}>
-                            <FluentIcon
+                            <NativeIcon
                               name="check"
                               size={11}
                               color={token("primary-foreground")}
@@ -1204,11 +1077,11 @@ export function GalleryPage(props: GalleryPageProps) {
                           position: "absolute",
                           right: 6,
                           bottom: 6,
-                          paddingHorizontal: 6,
+                          paddingHorizontal: 5,
                           paddingVertical: 1,
                           borderRadius: 4,
                           backgroundColor: isHdrItem(item())
-                            ? "rgba(180, 83, 9, 0.86)"
+                            ? "rgba(180, 83, 9, 0.88)"
                             : "rgba(0, 0, 0, 0.62)",
                         }}
                       >
@@ -1217,11 +1090,11 @@ export function GalleryPage(props: GalleryPageProps) {
                         </Text>
                       </View>
                     </View>
-                    <View style={{ padding: 9, gap: 2 }}>
+                    <View style={{ paddingHorizontal: 4, paddingTop: 2, paddingBottom: 3, gap: 1 }}>
                       <Text
                         style={{
                           fontSize: 12,
-                          fontWeight: "600",
+                          fontWeight: "500",
                           color: token("foreground"),
                           numberOfLines: 1,
                         }}
@@ -1246,265 +1119,281 @@ export function GalleryPage(props: GalleryPageProps) {
               }}
             </List>
           </View>
+        </View>
 
-          {/* Right-side Detail Inspector Drawer */}
-          <If when={inspectorItem()}>
-            {(item) => (
-              <FluentCard
+        {/* Right-edge Docked Inspector */}
+        <If when={inspectorItem()}>
+          {(item) => (
+            <View
+              style={{
+                width: 280,
+                flexShrink: 0,
+                alignSelf: "stretch",
+                borderLeftWidth: 0.5,
+                borderLeftColor: token("border"),
+                backgroundColor: token("background"),
+                paddingTop: 36,
+                paddingHorizontal: 14,
+                paddingBottom: 14,
+                minHeight: 0,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  marginBottom: 10,
+                }}
+              >
+                <Text
                   style={{
-                    width: 304,
-                    padding: 14,
-                    gap: 12,
+                    fontSize: 13,
+                    fontWeight: "600",
+                    color: token("foreground"),
+                    flex: 1,
+                    minWidth: 0,
+                    numberOfLines: 1,
                   }}
                 >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 14,
-                        fontWeight: "600",
-                        color: token("foreground"),
-                        flex: 1,
-                        numberOfLines: 1,
-                      }}
-                    >
-                      {item().originalName}
-                    </Text>
-                    <FluentButton
-                      variant="subtle"
-                      icon="close"
-                      accessibilityLabel="关闭详情"
-                      onPress={() => {
-                        confirmDeleteSingle.set(false);
-                        selected.set(null);
-                      }}
-                      style={{ width: 28, height: 28, paddingHorizontal: 0 }}
-                    />
-                  </View>
+                  {item().originalName}
+                </Text>
+                <NativeButton
+                  variant="subtle"
+                  icon="close"
+                  accessibilityLabel="关闭详情"
+                  onPress={() => {
+                    confirmDeleteSingle.set(false);
+                    selected.set(null);
+                  }}
+                  style={{ width: 26, height: 26, paddingHorizontal: 0 }}
+                />
+              </View>
 
-                  {/* Clickable Preview Image -> Opens Lightbox */}
-                  <Button
-                    accessibilityLabel="放大预览图片"
-                    onPress={() => openLightbox(item())}
-                    style={{
-                      height: 168,
-                      borderRadius: 6,
-                      backgroundColor: token("muted"),
-                      overflow: "hidden",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      position: "relative",
-                      cursor: "pointer",
-                      borderWidth: 1,
-                      borderColor: getFluentPalette().cardBorder,
-                      transitionProperty: "border-color, opacity",
-                      transitionDuration: "120ms",
-                      transitionTimingFunction: FLUENT_EASE,
-                    }}
-                    hoverStyle={{ borderColor: token("primary") }}
-                    activeStyle={{ opacity: 0.9 }}
-                  >
-                    <Image
-                      src={item().thumbUri ?? item().publicUrl}
-                      style={{ width: 274, height: 168, objectFit: "contain" }}
-                    />
-                    <If when={isHdrItem(item())}>
-                      <View
-                        style={{
-                          position: "absolute",
-                          left: 8,
-                          top: 8,
-                          paddingHorizontal: 7,
-                          paddingVertical: 2,
-                          borderRadius: 4,
-                          backgroundColor: "rgba(180, 83, 9, 0.88)",
-                        }}
-                      >
-                        <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
-                          {`HDR · ${item().uploadedFormat}`}
-                        </Text>
-                      </View>
-                    </If>
+              <Scroll style={{ flex: 1 }} contentStyle={{ gap: 10, paddingBottom: 12 }}>
+                {/* Clickable Preview Image -> Opens Lightbox */}
+                <Button
+                  accessibilityLabel="放大预览图片"
+                  onPress={() => openLightbox(item())}
+                  style={{
+                    height: 168,
+                    borderRadius: 8,
+                    borderCurve: "continuous",
+                    backgroundColor: token("muted"),
+                    overflow: "hidden",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    position: "relative",
+                    cursor: "pointer",
+                  }}
+                  hoverStyle={{ opacity: 0.92 }}
+                  activeStyle={{ opacity: 0.85 }}
+                >
+                  <Image
+                    src={item().thumbUri ?? item().publicUrl}
+                    style={{ width: 250, height: 168, objectFit: "contain" }}
+                  />
+                  <If when={isHdrItem(item())}>
                     <View
                       style={{
                         position: "absolute",
-                        right: 8,
-                        bottom: 8,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        paddingHorizontal: 7,
-                        paddingVertical: 3,
+                        left: 8,
+                        top: 8,
+                        paddingHorizontal: 6,
+                        paddingVertical: 1.5,
                         borderRadius: 4,
-                        backgroundColor: "rgba(0, 0, 0, 0.62)",
+                        backgroundColor: "rgba(180, 83, 9, 0.88)",
                       }}
                     >
-                      <FluentIcon name="search" size={11} color="#ffffff" />
                       <Text style={{ fontSize: 10, fontWeight: "600", color: "#ffffff" }}>
-                        点击放大
+                        {`HDR · ${item().uploadedFormat}`}
                       </Text>
                     </View>
-                  </Button>
+                  </If>
+                </Button>
 
-                  <Scroll style={{ flex: 1 }} contentStyle={{ gap: 8 }}>
-                    <View style={{ gap: 3 }}>
-                      <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                        {`尺寸：${item().width > 0 ? `${item().width} × ${item().height}` : "矢量/未知"}`}
+                {/* Metadata Group */}
+                <NativeGroup style={{ borderRadius: 8, borderCurve: "continuous" }}>
+                  <NativeGroupRow
+                    title="尺寸"
+                    trailing={
+                      <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                        {item().width > 0 ? `${item().width} × ${item().height}` : "矢量/未知"}
                       </Text>
-                      <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                        {`压缩：${formatBytes(item().originalSize)} (${item().originalFormat}) → ${formatBytes(
-                          item().uploadedSize
-                        )} (${item().uploadedFormat}) ${formatSavedBadge(
-                          item().originalSize,
-                          item().uploadedSize
-                        )}`}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                        {`存储：${item().profileName}`}
-                      </Text>
+                    }
+                  />
+                  <NativeGroupRow
+                    title="压缩后"
+                    description={`${item().originalFormat} → ${item().uploadedFormat} · 原 ${formatBytes(
+                      item().originalSize
+                    )}`}
+                    trailing={
+                      <View style={{ alignItems: "flex-end", gap: 2 }}>
+                        <Text style={{ fontSize: 12, color: token("foreground") }}>
+                          {formatBytes(item().uploadedSize)}
+                        </Text>
+                        <If when={formatSavedBadge(item().originalSize, item().uploadedSize)}>
+                          <NativeBadge
+                            tone="success"
+                            label={formatSavedBadge(item().originalSize, item().uploadedSize)}
+                          />
+                        </If>
+                      </View>
+                    }
+                  />
+                  <NativeGroupRow
+                    title="图床"
+                    trailing={
                       <Text
                         style={{
-                          fontSize: 11,
+                          fontSize: 12,
                           color: token("muted-foreground"),
-                          numberOfLines: 2,
+                          maxWidth: 150,
+                          numberOfLines: 1,
                         }}
                       >
-                        {`Key：${item().objectKey}`}
+                        {item().profileName}
                       </Text>
-                      <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                        {`上传时间：${formatDateTime(item().createdAt)}`}
+                    }
+                  />
+                  <NativeGroupRow
+                    title="路径"
+                    description={item().objectKey}
+                  />
+                  <NativeGroupRow
+                    title="上传时间"
+                    trailing={
+                      <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+                        {formatDateTime(item().createdAt)}
                       </Text>
-                    </View>
+                    }
+                  />
+                </NativeGroup>
 
-                    <Text
-                      style={{
-                        fontSize: 12,
-                        fontWeight: "600",
-                        color: token("foreground"),
-                        marginTop: 4,
-                      }}
-                    >
-                      快捷复制外链
+                {/* Copy & Open Actions */}
+                <NativeGroup style={{ borderRadius: 8, borderCurve: "continuous" }}>
+                  <View
+                    style={{
+                      backgroundColor: token("card"),
+                      paddingHorizontal: 13,
+                      paddingVertical: 10,
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "500", color: token("muted-foreground") }}>
+                      复制链接
                     </Text>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                      <FluentButton
+                    <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+                      <NativeButton
                         variant="accent"
-                        icon="copy"
                         label="Markdown"
                         onPress={() => void copyItemAs(item(), "markdown")}
-                        style={{ height: 28, paddingHorizontal: 10 }}
+                        style={{ height: 26, paddingHorizontal: 9 }}
                       />
-                      <FluentButton
+                      <NativeButton
                         variant="standard"
                         label="URL"
                         onPress={() => void copyItemAs(item(), "url")}
-                        style={{ height: 28, paddingHorizontal: 10 }}
+                        style={{ height: 26, paddingHorizontal: 9 }}
                       />
-                      <FluentButton
+                      <NativeButton
                         variant="standard"
                         label="HTML"
                         onPress={() => void copyItemAs(item(), "html")}
-                        style={{ height: 28, paddingHorizontal: 10 }}
+                        style={{ height: 26, paddingHorizontal: 9 }}
                       />
-                      <FluentButton
+                      <NativeButton
                         variant="standard"
                         label="UBB"
                         onPress={() => void copyItemAs(item(), "ubb")}
-                        style={{ height: 28, paddingHorizontal: 10 }}
+                        style={{ height: 26, paddingHorizontal: 9 }}
                       />
                     </View>
-
-                    <View style={{ flexDirection: "row", gap: 6, marginTop: 2 }}>
-                      <FluentButton
-                        variant="standard"
-                        icon="search"
-                        label="放大预览"
-                        onPress={() => openLightbox(item())}
-                        style={{ flex: 1 }}
-                      />
-                      <FluentButton
-                        variant="standard"
-                        icon="open"
-                        label="浏览器打开"
-                        onPress={() => void openUrl(item().publicUrl)}
-                        style={{ flex: 1 }}
-                      />
-                    </View>
-
-                    <FluentToggleRow
-                      title="同时删除 S3 云端文件"
-                      checked={deleteRemote()}
-                      onChange={(v) => deleteRemote.set(v)}
+                  </View>
+                  <View
+                    style={{
+                      backgroundColor: token("card"),
+                      paddingHorizontal: 13,
+                      paddingVertical: 10,
+                      flexDirection: "row",
+                      gap: 8,
+                    }}
+                  >
+                    <NativeButton
+                      variant="standard"
+                      icon="search"
+                      label="放大预览"
+                      onPress={() => openLightbox(item())}
+                      style={{ flex: 1 }}
                     />
+                    <NativeButton
+                      variant="standard"
+                      icon="open"
+                      label="浏览器打开"
+                      onPress={() => void openUrl(item().publicUrl)}
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                </NativeGroup>
 
-                    {/* Two-step Safe Delete Confirmation */}
+                {/* Delete Group */}
+                <NativeGroup style={{ borderRadius: 8, borderCurve: "continuous" }}>
+                  <NativeToggleRow
+                    title="同时删除云端文件"
+                    checked={deleteRemote()}
+                    onChange={(v) => deleteRemote.set(v)}
+                  />
+                  <View
+                    style={{
+                      backgroundColor: token("card"),
+                      paddingHorizontal: 13,
+                      paddingVertical: 9,
+                      gap: 8,
+                    }}
+                  >
                     <If
                       when={confirmDeleteSingle()}
                       else={
-                        <FluentButton
+                        <NativeButton
                           variant="danger"
                           icon="delete"
-                          label={deleteRemote() ? "删除记录并删云端" : "删除"}
+                          label={deleteRemote() ? "删除记录和云端文件" : "从相册删除"}
                           disabled={deleting()}
                           onPress={() => confirmDeleteSingle.set(true)}
                         />
                       }
                     >
-                      <View
-                        style={{
-                          padding: 10,
-                          borderRadius: 6,
-                          backgroundColor: "rgba(196, 43, 28, 0.13)",
-                          borderWidth: 1,
-                          borderColor: token("destructive"),
-                          gap: 8,
-                        }}
-                      >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <FluentIcon name="warning" size={14} color={token("destructive")} />
-                          <Text
-                            style={{
-                              fontSize: 12,
-                              fontWeight: "600",
-                              color: token("destructive"),
-                            }}
-                          >
-                            确认删除？
-                          </Text>
-                        </View>
-                        <Text style={{ fontSize: 11, color: token("foreground") }}>
+                      <View style={{ gap: 8 }}>
+                        <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
                           {deleteRemote()
-                            ? "警告：已开启「同时删除 S3 云端文件」，云端对象将被永久删除且无法恢复！"
-                            : "仅从本地相册移除记录，S3 云端文件将被保留。"}
+                            ? "将同时永久删除 S3 云端对象，无法恢复。"
+                            : "仅移除本地相册记录，云端文件保留。"}
                         </Text>
                         <View style={{ flexDirection: "row", gap: 8 }}>
-                          <FluentButton
+                          <NativeButton
                             variant="danger"
-                            label={deleting() ? "删除中…" : "确认"}
+                            label={deleting() ? "删除中…" : "确认删除"}
                             disabled={deleting()}
                             onPress={() => void handleDelete(item())}
-                            style={{ flex: 1, height: 28 }}
+                            style={{ flex: 1 }}
                           />
-                          <FluentButton
-                            variant="standard"
+                          <NativeButton
+                            variant="subtle"
                             label="取消"
                             disabled={deleting()}
                             onPress={() => confirmDeleteSingle.set(false)}
-                            style={{ flex: 1, height: 28 }}
+                            style={{ flex: 1 }}
                           />
                         </View>
                       </View>
                     </If>
-                  </Scroll>
-                </FluentCard>
-            )}
-          </If>
-        </View>
+                  </View>
+                </NativeGroup>
+              </Scroll>
+            </View>
+          )}
+        </If>
 
         {/* Full-Window Lightbox Preview Overlay */}
         <If when={lightboxItem()}>
@@ -1523,6 +1412,6 @@ export function GalleryPage(props: GalleryPageProps) {
           )}
         </If>
       </View>
-    </FluentPageEnter>
+    </NativePageEnter>
   );
 }
