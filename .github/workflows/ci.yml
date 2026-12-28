@@ -23,6 +23,7 @@ env:
 jobs:
   rust-core:
     name: Rust Core (${{ matrix.os }})
+    if: "!startsWith(github.ref, 'refs/tags/v')"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -68,6 +69,7 @@ jobs:
 
   nsh-verify:
     name: NSH Verify (${{ matrix.os }})
+    if: "!startsWith(github.ref, 'refs/tags/v')"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -130,51 +132,33 @@ jobs:
         run: nsh test
 
   package-release:
-    name: Package Release (${{ matrix.target }})
+    name: Package Release (${{ matrix.artifact_name }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [rust-core, nsh-verify]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: windows
-            artifact_name: rpic-windows-x86_64
-            cli_bin: rpic-cli.exe
           - os: macos-latest
             target: macos
+            arch: arm64
             artifact_name: rpic-macos-arm64
             cli_bin: rpic-cli
-          - os: ubuntu-latest
-            target: linux
-            artifact_name: rpic-linux-x86_64
-            cli_bin: rpic-cli
+          - os: windows-latest
+            target: windows
+            arch: x86_64
+            artifact_name: rpic-windows-x86_64
+            cli_bin: rpic-cli.exe
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux GTK 4 & desktop dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev \
-            libpango1.0-dev \
-            libcairo2-dev \
-            libgdk-pixbuf-2.0-dev \
-            libglib2.0-dev \
-            libgraphene-1.0-dev \
-            pkg-config \
-            libdbus-1-dev \
-            libsecret-1-dev
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install NSH CLI (macOS / Linux)
-        if: runner.os != 'Windows'
+      - name: Install NSH CLI (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
@@ -195,66 +179,212 @@ jobs:
           workspaces: |
             crates -> crates/target
             ext/rpic-native -> ext/rpic-native/target
-          key: release-${{ matrix.os }}
+          key: release-${{ matrix.artifact_name }}
 
       - name: Resolve release version
         id: version
         shell: bash
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "app_version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            VER="${GITHUB_REF_NAME#v}"
           else
-            echo "app_version=" >> "$GITHUB_OUTPUT"
+            VER=$(node -e "console.log(require('./nsh.json').version)" 2>/dev/null || python3 -c "import json; print(json.load(open('nsh.json'))['version'])")
           fi
+          echo "app_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+      - name: Run NSH type check
+        run: nsh check
 
       - name: Build release rpic-cli
         run: cargo build --manifest-path crates/Cargo.toml --release --bin rpic-cli
 
-      - name: Package NSH app (Windows)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: |
-          $argsList = @("package", "--target", "windows", "--out", "dist/app")
-          if ("${{ steps.version.outputs.app_version }}" -ne "") {
-            $argsList += @("--app-version", "${{ steps.version.outputs.app_version }}")
-          }
-          nsh @argsList
-
-      - name: Package NSH app (macOS)
+      - name: Package NSH app (macOS arm64)
         if: matrix.target == 'macos'
         shell: bash
         run: |
-          ARGS=(package --target macos --sign - --out dist/app)
-          if [ -n "${{ steps.version.outputs.app_version }}" ]; then
-            ARGS+=(--app-version "${{ steps.version.outputs.app_version }}")
-          fi
-          nsh "${ARGS[@]}"
+          nsh package \
+            --target macos \
+            --arch "${{ matrix.arch }}" \
+            --app-version "${{ steps.version.outputs.app_version }}" \
+            --sign - \
+            --out dist/app
+          echo "=== dist/app ==="
+          find dist/app -maxdepth 3 -ls
 
-      - name: Package NSH app (Linux)
-        if: matrix.target == 'linux'
+      - name: Build macOS DMG installer and stage assets
+        if: matrix.target == 'macos'
         shell: bash
         run: |
-          ARGS=(package --target linux --out dist/app)
-          if [ -n "${{ steps.version.outputs.app_version }}" ]; then
-            ARGS+=(--app-version "${{ steps.version.outputs.app_version }}")
-          fi
-          nsh "${ARGS[@]}"
+          VER="${{ steps.version.outputs.app_version }}"
+          mkdir -p dist/out/updates dist/out/assets
 
-      - name: Bundle packaged app with rpic-cli
+          APP_PATH=$(find dist/app -maxdepth 2 -name "*.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: No .app bundle found under dist/app"
+            exit 1
+          fi
+
+          # Create drag-to-Applications DMG installer
+          DMG_STAGE="dist/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_PATH" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG_NAME="Rpic-${VER}-macos-${{ matrix.arch }}.dmg"
+          hdiutil create \
+            -volname "Rpic" \
+            -srcfolder "$DMG_STAGE" \
+            -ov -format UDZO \
+            "dist/out/assets/${DMG_NAME}"
+
+          # Preserve NSH update archives verbatim (named <name>-<ver>-<os>-<arch>.<ext>)
+          find dist/app -maxdepth 2 -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} dist/out/updates/ \;
+
+          # Stage standalone rpic-cli binary
+          cp "crates/target/release/${{ matrix.cli_bin }}" "dist/out/assets/rpic-cli-${VER}-macos-${{ matrix.arch }}"
+          chmod +x "dist/out/assets/rpic-cli-${VER}-macos-${{ matrix.arch }}"
+
+          echo "=== Staged macOS Release ==="
+          ls -lh dist/out/assets dist/out/updates
+
+      - name: Package NSH app (Windows x86_64)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          nsh package `
+            --target windows `
+            --app-version "${{ steps.version.outputs.app_version }}" `
+            --out dist/app
+          Write-Host "=== dist/app ==="
+          Get-ChildItem -Path dist/app -Recurse -Depth 2 | Select-Object FullName, Length
+
+      - name: Stage Windows release assets and update archive
+        if: matrix.target == 'windows'
         shell: bash
         run: |
-          mkdir -p dist/release
-          cp -R dist/app/. dist/release/
-          cp "crates/target/release/${{ matrix.cli_bin }}" "dist/release/${{ matrix.cli_bin }}"
-          if [ "${RUNNER_OS}" != "Windows" ]; then
-            chmod +x "dist/release/${{ matrix.cli_bin }}"
-          fi
-          ls -la dist/release
+          VER="${{ steps.version.outputs.app_version }}"
+          mkdir -p dist/out/updates dist/out/assets
 
-      - name: Upload release artifacts
+          # Preserve NSH update archive verbatim for `nsh update-manifest`
+          find dist/app -maxdepth 2 -type f \( -name "*.zip" -o -name "*.tar.gz" \) -exec cp {} dist/out/updates/ \;
+
+          # Stage standalone rpic-cli.exe
+          cp "crates/target/release/${{ matrix.cli_bin }}" "dist/out/assets/rpic-cli-${VER}-windows-${{ matrix.arch }}.exe"
+
+          # Ensure Windows users also have an obvious versioned portable zip if nsh named it Rpic.zip
+          if [ -f "dist/app/Rpic.zip" ] && [ -z "$(find dist/out/updates -name 'Rpic-*-windows-*.zip')" ]; then
+            cp "dist/app/Rpic.zip" "dist/out/assets/Rpic-${VER}-windows-${{ matrix.arch }}.zip"
+          fi
+
+          echo "=== Staged Windows Release ==="
+          ls -lh dist/out/assets dist/out/updates
+
+      - name: Upload staged artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: dist/release/
+          path: dist/out/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release & Signed Update Manifest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NSH CLI
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rpic-macos-arm64
+          path: dist/in/macos
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rpic-windows-x86_64
+          path: dist/in/windows
+
+      - name: Collect release assets and generate signed latest.json
+        env:
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+
+          mkdir -p dist/publish dist/updates
+
+          # Copy installers & CLI binaries
+          find dist/in -path "*/assets/*" -type f -exec cp {} dist/publish/ \;
+          # Copy NSH update archives (also uploaded directly to the GitHub Release)
+          find dist/in -path "*/updates/*" -type f -exec cp {} dist/updates/ \;
+          cp dist/updates/* dist/publish/
+
+          echo "=== Update archives ==="
+          ls -lh dist/updates
+
+          # Sign update manifest (`latest.json` + `latest.json.sig`) when secret is configured
+          if [ -n "${NSH_UPDATER_SECRET_KEY}" ]; then
+            KEY_FILE="${RUNNER_TEMP}/updater.secret"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s' "${NSH_UPDATER_SECRET_KEY}" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+
+            # Only pass archives following `<name>-<version>-<os>-<arch>.<ext>`
+            ARCHIVES=()
+            while IFS= read -r f; do
+              ARCHIVES+=("$f")
+            done < <(find dist/updates -maxdepth 1 -type f \( -name "*-*-*-*.tar.gz" -o -name "*-*-*-*.zip" \) | sort)
+
+            if [ "${#ARCHIVES[@]}" -gt 0 ]; then
+              echo "Generating signed manifest for: ${ARCHIVES[*]}"
+              nsh update-manifest \
+                --entry . \
+                --key "$KEY_FILE" \
+                --base-url "$BASE_URL" \
+                --out dist/publish \
+                "${ARCHIVES[@]}"
+            else
+              echo "::warning::No <name>-<version>-<os>-<arch> update archives found; skipping manifest generation."
+            fi
+          else
+            echo "::warning::NSH_UPDATER_SECRET_KEY secret is not configured; skipping latest.json signing."
+          fi
+
+          # Record SHA-256 checksums for all published assets
+          (cd dist/publish && sha256sum * > SHA256SUMS.txt)
+
+          echo "=== Final release assets ==="
+          ls -lh dist/publish
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/publish/* --clobber
+          else
+            gh release create "$TAG" dist/publish/* \
+              --title "Rpic ${TAG}" \
+              --generate-notes
+          fi

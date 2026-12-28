@@ -1,5 +1,6 @@
 import { cleanup, effect, lifecycle, mount, Notifications, platform, signal, type Signal } from "nsh";
 import { Application, currentWindow, GlobalShortcut, Menu, Tray, Window, type WindowRef } from "nsh/desktop";
+import { promptForUpdate } from "nsh/updater";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WATERMARK_OPTIONS,
@@ -339,7 +340,16 @@ function Root() {
     ]);
   }
 
-  void loadInitialState();
+  let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  cleanup(() => {
+    if (updateCheckTimer !== null) clearTimeout(updateCheckTimer);
+  });
+
+  void loadInitialState().then(() => {
+    updateCheckTimer = setTimeout(() => {
+      void promptForUpdate({ quiet: true });
+    }, 3000);
+  });
 
   async function handleUpdateSettings(next: AppSettings) {
     const prev = settings();
@@ -494,6 +504,12 @@ function Root() {
             label: "设置…",
             shortcut: "mod+,",
             onSelect: openSettingsWindow,
+          },
+          {
+            label: "检查更新…",
+            onSelect: () => {
+              void promptForUpdate();
+            },
           },
         ],
       },

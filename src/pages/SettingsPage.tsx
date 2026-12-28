@@ -1,6 +1,7 @@
 import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
 import { Button } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
+import { promptForUpdate } from "nsh/updater";
 import {
   DEFAULT_WATERMARK_OPTIONS,
   formatBytes,
@@ -804,6 +805,18 @@ export function SettingsPage(props: SettingsPageProps) {
                   <NativeGroupRow
                     title="本地数据目录"
                     description={props.engineInfo.dataDir || "系统默认应用数据目录"}
+                  />
+                  <NativeGroupRow
+                    title="软件更新"
+                    description="通过 GitHub Releases 检查并安装经过签名的最新版本"
+                    trailing={
+                      <NativeButton
+                        variant="standard"
+                        icon="refresh"
+                        label="检查更新…"
+                        onPress={() => void promptForUpdate()}
+                      />
+                    }
                   />
                 </NativeGroup>
               </View>

@@ -280,11 +280,20 @@ nsh package --target linux --out dist/linux
 
 > 说明：Windows 打包产物默认生成在 `dist/windows/` 下（已在 `.gitignore` 中忽略，不会误提交至 Git），包含可直接运行的便携目录、`.zip` 归档包以及独立的 `rpic-cli.exe`。
 
-### CI/CD 自动化流水线
+### CI/CD 自动化流水线与 Release 自动更新
 
 仓库内置 [.github/workflows/ci.yml](.github/workflows/ci.yml)：
 - **Push (`main` / `master`) 与 Pull Request**：在 Windows、macOS、Linux 三端自动运行 `rust-core`（`cargo test` + `rpic-cli` release 构建）与 `nsh-verify`（`nsh check` + `nsh test`）。
-- **版本标签（`v*`）或手动触发（`workflow_dispatch`）**：在验证全部通过后自动执行 `package-release`，打包三端桌面应用并附带对应平台的 `rpic-cli` 二进制上传为构建产物。
+- **推送版本标签（`v*`）**：并行打包 **macOS (`arm64`)** 与 **Windows (`x86_64`)** 安装包与独立 `rpic-cli`，使用 GitHub Secret `NSH_UPDATER_SECRET_KEY` 调用 `nsh update-manifest` 生成签名的 **`latest.json` + `latest.json.sig`** 及 `SHA256SUMS.txt`，并自动发布到 GitHub Releases。
+  - **macOS**：`Rpic-<ver>-macos-arm64.dmg`（拖拽安装到 `/Applications`）、更新归档 `.tar.gz`、`rpic-cli-<ver>-macos-arm64`
+  - **Windows**：`Rpic-<ver>-windows-x86_64.zip`（含嵌入式图标的 `Rpic.exe` 便携包兼更新归档）、`rpic-cli-<ver>-windows-x86_64.exe`
+  - 应用内支持启动时静默检查更新，也可从菜单栏「文件 → 检查更新…」或「设置 → 备份与关于 → 检查更新…」手动触发。
+
+发布新版本：
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ---
 
