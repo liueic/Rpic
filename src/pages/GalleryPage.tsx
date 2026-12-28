@@ -41,6 +41,7 @@ import {
   PLATFORM_EASE,
 } from "../ui/NativeControls";
 import { NativeIcon } from "../ui/NativeIcon";
+import { NativeEmptyState, PageScaffold } from "../ui/PageScaffold";
 
 export interface GalleryPageProps {
   settings: () => AppSettings;
@@ -698,24 +699,25 @@ export function GalleryPage(props: GalleryPageProps) {
             flex: 1,
             minWidth: 0,
             minHeight: 0,
-            paddingTop: 40,
-            paddingLeft: 22,
-            paddingRight: 22,
-            paddingBottom: 12,
-            gap: 10,
+            paddingTop: 20,
+            paddingLeft: 28,
+            paddingRight: 28,
+            paddingBottom: 18,
+            gap: 14,
           }}
         >
           {/* Title + Primary Actions */}
           <View
             style={{
+              height: 32,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 12,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10, minWidth: 0 }}>
-              <Text style={{ fontSize: 20, fontWeight: "600", color: token("foreground") }}>
+            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+              <Text style={{ fontSize: 20, fontWeight: "700", color: token("foreground") }}>
                 相册
               </Text>
               <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
@@ -897,7 +899,23 @@ export function GalleryPage(props: GalleryPageProps) {
             </View>
           </If>
 
-          {/* Virtualized Thumbnail Grid */}
+          {/* Virtualized Thumbnail Grid or shared NativeEmptyState */}
+          <If
+            when={items().length > 0 || loading()}
+            else={
+              <NativeEmptyState
+                icon={search().trim() ? "search" : "image"}
+                title={loading() ? "正在加载相册…" : search().trim() ? "没有匹配的图片" : "相册还是空的"}
+                description={
+                  loading()
+                    ? ""
+                    : search().trim()
+                      ? "换个关键词或切换格式筛选试试"
+                      : "上传图片后会自动归档到相册，方便再次复制外链"
+                }
+              />
+            }
+          >
           <View
             style={{ flex: 1, minWidth: 0, minHeight: 0 }}
             onLayout={(e) => {
@@ -923,38 +941,6 @@ export function GalleryPage(props: GalleryPageProps) {
                 columnGap: GRID_GAP,
                 paddingBottom: 16,
               }}
-              empty={() => (
-                <View
-                  style={{
-                    flex: 1,
-                    minHeight: 260,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 8,
-                    padding: 24,
-                  }}
-                >
-                  <NativeIcon
-                    name={loading() ? "refresh" : "image"}
-                    size={30}
-                    color={token("muted-foreground")}
-                  />
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
-                    {loading()
-                      ? "正在加载相册…"
-                      : search().trim()
-                        ? "没有匹配的图片"
-                        : "相册为空"}
-                  </Text>
-                  <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                    {loading()
-                      ? ""
-                      : search().trim()
-                        ? "换个关键词或切换格式筛选试试"
-                        : "在「上传」页上传图片后会自动出现在这里"}
-                  </Text>
-                </View>
-              )}
               footer={() => (
                 <If when={loadingMore() || (!hasMore() && items().length > PAGE_SIZE)}>
                   <View
@@ -1119,24 +1105,30 @@ export function GalleryPage(props: GalleryPageProps) {
               }}
             </List>
           </View>
+          </If>
         </View>
 
         {/* Right-edge Docked Inspector */}
         <If when={inspectorItem()}>
           {(item) => (
             <View
-              style={{
-                width: 280,
-                flexShrink: 0,
-                alignSelf: "stretch",
-                borderLeftWidth: 0.5,
-                borderLeftColor: token("border"),
-                backgroundColor: token("background"),
-                paddingTop: 36,
+              style={[
+                {
+                  width: 280,
+                  flexShrink: 0,
+                  alignSelf: "stretch",
+                  borderLeftWidth: getPlatformPalette().isMac ? 0 : 0.5,
+                  borderLeftColor: token("border"),
+                  backgroundColor: getPlatformPalette().isMac ? "transparent" : token("background"),
+                  paddingTop: 40,
                 paddingHorizontal: 14,
                 paddingBottom: 14,
                 minHeight: 0,
-              }}
+                },
+                getPlatformPalette().isMac
+                  ? { glassEffect: "regular", backdropFilter: "blur(26px)" }
+                  : {},
+              ]}
             >
               <View
                 style={{

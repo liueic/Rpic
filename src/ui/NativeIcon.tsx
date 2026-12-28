@@ -26,6 +26,7 @@ export type NativeIconName =
   | "moon"
   | "image"
   | "compress"
+  | "sliders"
   | "info"
   | "chevronRight"
   | "chevronLeft"
@@ -64,6 +65,7 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   moon: "\uE708",
   image: "\uE91B",
   compress: "\uE799",
+  sliders: "\uE9E9",
   info: "\uE946",
   chevronRight: "\uE76C",
   chevronLeft: "\uE76B",
@@ -104,6 +106,7 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   moon: "moon",
   image: "photo",
   compress: "arrow.down.right.and.arrow.up.left",
+  sliders: "slider.horizontal.3",
   info: "info.circle",
   chevronRight: "chevron.right",
   chevronLeft: "chevron.left",
@@ -144,6 +147,7 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   moon: '<path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M21 16l-5-5-6 6-2-2-5 5"/>',
   compress: '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  sliders: '<line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2"/>',
   info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="11"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
   chevronRight: '<polyline points="9 18 15 12 9 6"/>',
   chevronLeft: '<polyline points="15 18 9 12 15 6"/>',

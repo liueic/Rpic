@@ -41,6 +41,7 @@ interface AppProps {
   onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onToggleMiniDrop: () => void;
   onOpenSettings: (initialCategory?: SettingsCategory) => void;
+  onOpenStorageManager: (profileId?: string, create?: boolean) => void;
 }
 
 function App(props: AppProps) {
@@ -192,6 +193,10 @@ function App(props: AppProps) {
       miniDropOpen={() => Boolean(settings().showMiniDropWindow)}
       onToggleMiniDrop={props.onToggleMiniDrop}
       onOpenSettings={props.onOpenSettings}
+      profiles={profiles}
+      activeProfileId={activeProfileId}
+      onSelectProfileId={(id) => activeProfileId.set(id)}
+      onOpenStorageManager={props.onOpenStorageManager}
     >
       {() => (
         <>
@@ -205,7 +210,7 @@ function App(props: AppProps) {
               tasks={uploadTasks}
               onSetTasks={(updater) => uploadTasks.update(updater)}
               onUploadComplete={props.onUploadComplete}
-              onNavigateStorage={() => activePage.set("storage")}
+              onNavigateStorage={() => props.onOpenStorageManager()}
               onNavigateSettings={() => props.onOpenSettings("compress")}
               registerPasteHandler={(fn) => {
                 triggerPasteUpload = fn;
@@ -226,12 +231,10 @@ function App(props: AppProps) {
               onSelectProfileId={(id) => activeProfileId.set(id)}
               settings={settings}
               onGallerySynced={props.onGallerySynced}
-              onNavigateStorage={() => activePage.set("storage")}
+              onNavigateStorage={() => props.onOpenStorageManager()}
             />
           </If>
-          <If when={activePage() === "storage"}>
-            <StoragePage profiles={profiles} onRefreshProfiles={props.onRefreshProfiles} />
-          </If>
+
 
         </>
       )}
@@ -435,6 +438,27 @@ function Root() {
   });
 
   const settingsOpen = signal(false);
+  const storageWindowOpen = signal(false);
+  const storageTargetId = signal<string>("");
+  const storageCreateMode = signal(false);
+
+  function openStorageManager(profileId?: string, create?: boolean) {
+    storageTargetId.set(profileId ?? "");
+    storageCreateMode.set(Boolean(create));
+    const existing = Window.get("rpic-storage");
+    if (existing) {
+      // Re-mount content by toggling storageWindowOpen so initial selection applies cleanly
+      storageWindowOpen.set(false);
+      queueMicrotask(() => {
+        storageWindowOpen.set(true);
+        const w = Window.get("rpic-storage");
+        w?.show();
+        w?.focus();
+      });
+      return;
+    }
+    storageWindowOpen.set(true);
+  }
 
   function openSettingsWindow(initialCategory?: SettingsCategory) {
     if (initialCategory) settingsCategoryRequest.set(initialCategory);
@@ -512,11 +536,11 @@ function Root() {
         id="main"
         title="Rpic"
         transparent={platform.os === "macos"}
-        backdrop="sidebar"
+        backdrop="none"
         titleBar={{
           style: "hidden",
           height: platform.os === "macos" ? 28 : 44,
-          controlsOffset: platform.os === "macos" ? { x: 14, y: 14 } : undefined,
+          controlsOffset: platform.os === "macos" ? { x: 16, y: 16 } : undefined,
           controls: "system",
         }}
         defaultSize={{ width: 980, height: 660 }}
@@ -548,6 +572,7 @@ function Root() {
             onUploadComplete={handleUploadComplete}
             onToggleMiniDrop={handleToggleMiniDrop}
             onOpenSettings={openSettingsWindow}
+            onOpenStorageManager={openStorageManager}
           />
         )}
       </Window>
@@ -563,7 +588,7 @@ function Root() {
           titleBar={{
             style: "hidden",
             height: 28,
-            controlsOffset: platform.os === "macos" ? { x: 14, y: 14 } : undefined,
+            controlsOffset: platform.os === "macos" ? { x: 16, y: 16 } : undefined,
             controls: "system",
           }}
           closeOnPress
@@ -580,6 +605,39 @@ function Root() {
                 typoraStatus={typoraStatus}
                 onUpdateSettings={handleUpdateSettings}
                 onDataSynced={handleDataSynced}
+              />
+            );
+          }}
+        </Window>
+      </If>
+      <If when={storageWindowOpen()}>
+        <Window
+          id="rpic-storage"
+          title="图床配置"
+          defaultSize={{ width: 720, height: 600 }}
+          minSize={{ width: 620, height: 480 }}
+          defaultPosition="center"
+          transparent={platform.os === "macos"}
+          backdrop="none"
+          titleBar={{
+            style: "hidden",
+            height: 28,
+            controlsOffset: platform.os === "macos" ? { x: 16, y: 16 } : undefined,
+            controls: "system",
+          }}
+          closeOnPress
+          onOpenChange={(e) => {
+            if (!e.open) storageWindowOpen.set(false);
+          }}
+        >
+          {() => {
+            usePlatformTheme();
+            return (
+              <StoragePage
+                profiles={profiles}
+                onRefreshProfiles={refreshProfiles}
+                initialProfileId={storageTargetId}
+                initialCreate={storageCreateMode}
               />
             );
           }}

@@ -11,6 +11,7 @@ import {
   Text,
   token,
   View,
+  windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
 import { currentWindow, FileDialog } from "nsh/desktop";
@@ -31,11 +32,15 @@ import {
   NativeButton,
   NativeGroup,
   NativeInfoBar,
+  NativeToolbarButton,
+  NativeToolbarGroup,
   NativePageEnter,
   NativeSegmentedControl,
   PLATFORM_EASE,
 } from "../ui/NativeControls";
 import { NativeIcon } from "../ui/NativeIcon";
+import { PageScaffold } from "../ui/PageScaffold";
+import { sidebarHidden, sidebarWidth } from "../shell/sidebarState";
 
 export interface UploadTaskItem {
   id: string;
@@ -263,6 +268,13 @@ export function UploadPage(props: UploadPageProps) {
     void dropIconScale.spring(dragging ? 1.14 : 1, { stiffness: 420, damping: 24 });
     void dropIconY.spring(dragging ? -4 : 0, { stiffness: 420, damping: 24 });
   });
+
+  // Sidebar ~232pt + page horizontal margins 56pt + trailing chrome; compact below 640pt content width
+  const innerContentWidth = () =>
+    windowSize().width - (sidebarHidden() ? 0 : sidebarWidth()) - 56;
+  // Left group (~216pt) + gap (16pt) + right group (~439pt) ≈ 671pt minimum for single row
+  const isCompactContent = () => innerContentWidth() < 680;
+  const linkTrackWidth = () => Math.max(260, innerContentWidth() - 62);
 
   const activeProfile = () => {
     const list = props.profiles();
@@ -708,7 +720,47 @@ export function UploadPage(props: UploadPageProps) {
   );
 
   return (
-    <NativePageEnter>
+    <PageScaffold
+      title="上传"
+      subtitle={activeProfile() ? `上传到 ${activeProfile()!.name}` : undefined}
+      trailing={
+        <NativeToolbarGroup>
+          <NativeToolbarButton
+            icon="paste"
+            accessibilityLabel="粘贴截图上传"
+            disabled={busy()}
+            onPress={() => void handlePasteFromClipboard()}
+          />
+          <NativeToolbarButton
+            icon="sliders"
+            accessibilityLabel="压缩设置"
+            onPress={props.onNavigateSettings}
+          />
+          <Button
+            disabled={busy()}
+            accessibilityLabel="选择图片"
+            onPress={() => void handlePickFiles()}
+            style={{
+              height: 28,
+              paddingHorizontal: 12,
+              marginLeft: 2,
+              borderRadius: 14,
+              borderCurve: "continuous",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              backgroundColor: token("primary"),
+              cursor: "default",
+            }}
+            hoverStyle={{ opacity: 0.9 }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "500", color: "#ffffff", userSelect: "none" }}>
+              选择图片
+            </Text>
+          </Button>
+        </NativeToolbarGroup>
+      }
+    >
       <View
         onFileDragEnter={() => isDragging.set(true)}
         onFileDragLeave={() => isDragging.set(false)}
@@ -716,157 +768,107 @@ export function UploadPage(props: UploadPageProps) {
           isDragging.set(false);
           void ingestDropPayload(e.uris ?? [], e.links ?? []);
         }}
-        style={{ flex: 1, paddingTop: 48, paddingHorizontal: 28, paddingBottom: 20, gap: 16 }}
+        style={{ flex: 1, minHeight: 0, gap: 14 }}
       >
-        {/* Page toolbar row */}
-        <View desktop={{ windowDrag: true }} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View desktop={{ windowDrag: true }} style={{ flexDirection: "row", alignItems: "baseline", gap: 10, flex: 1, minWidth: 0 }}>
-            <Text style={{ fontSize: 20, fontWeight: "600", color: token("foreground") }}>上传</Text>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              自动压缩 · 多格式 · 上传后自动复制外链
-            </Text>
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <NativeButton
-              variant="standard"
-              icon="paste"
-              label="粘贴"
-              disabled={busy()}
-              onPress={() => void handlePasteFromClipboard()}
-            />
-            <NativeButton
-              variant="accent"
-              icon="folder"
-              label="选择图片"
-              disabled={busy()}
-              onPress={() => void handlePickFiles()}
-            />
-          </View>
-        </View>
-
-        {/* Inline target & preset line — no heavy card */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, minHeight: 26 }}>
-          <If
-            when={activeProfile()}
-            else={
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
-                <NativeIcon name="cloud" size={14} color={token("primary")} />
-                <Text style={{ fontSize: 12.5, color: token("foreground") }}>尚未配置图床，配置后即可上传</Text>
-                <NativeButton
-                  variant="subtle"
-                  label="配置图床…"
-                  onPress={props.onNavigateStorage}
-                  style={{ height: 24, paddingHorizontal: 6 }}
-                />
-              </View>
-            }
-          >
-            {(prof) => (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-                <NativeIcon name="cloud" size={14} color={token("primary")} />
-                <Text style={{ fontSize: 12.5, fontWeight: "500", color: token("foreground"), numberOfLines: 1 }}>
-                  {`上传到 ${prof().name}`}
-                </Text>
-                <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+        {/* Target & Link Format toolbar: responsive row/stack via windowSize, explicit widths — never overlaps */}
+        <View
+          style={{
+            flexDirection: isCompactContent() ? "column" : "row",
+            alignItems: isCompactContent() ? "stretch" : "center",
+            justifyContent: "space-between",
+            gap: isCompactContent() ? 8 : 12,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, height: 26 }}>
+            <NativeIcon name="cloud" size={14} color={activeProfile() ? token("primary") : token("muted-foreground")} />
+            <If
+              when={activeProfile()}
+              else={
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}>未配置图床</Text>
+                  <Button
+                    onPress={props.onNavigateStorage}
+                    style={{ paddingHorizontal: 6, height: 24, borderRadius: 5, justifyContent: "center", cursor: "default" }}
+                    hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+                  >
+                    <Text style={{ fontSize: 12.5, color: token("primary"), numberOfLines: 1 }}>去配置</Text>
+                  </Button>
+                </View>
+              }
+            >
+              {(prof) => (
+                <Text style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}>
                   {prof().bucket}
                 </Text>
-                <If when={props.profiles().length > 1}>
-                  <View style={{ flexDirection: "row", gap: 4, marginLeft: 8 }}>
-                    <Each of={props.profiles()} key={(p) => p.id}>
-                      {(pr) => (
-                        <NativeButton
-                          variant="subtle"
-                          label={pr().name}
-                          onPress={() => props.onSelectProfileId(pr().id)}
-                          style={{
-                            height: 24,
-                            paddingHorizontal: 8,
-                            backgroundColor:
-                              prof().id === pr().id
-                                ? getPlatformPalette().navSelectedBg
-                                : "transparent",
-                          }}
-                        />
-                      )}
-                    </Each>
-                  </View>
-                </If>
-              </View>
-            )}
-          </If>
+              )}
+            </If>
+            <Button
+              onPress={props.onNavigateSettings}
+              accessibilityLabel="压缩预设"
+              style={{
+                marginLeft: 6,
+                flexDirection: "row",
+                alignItems: "center",
+                height: 24,
+                paddingHorizontal: 6,
+                borderRadius: 5,
+                cursor: "default",
+              }}
+              hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+            >
+              <Text style={{ fontSize: 12, color: token("muted-foreground"), numberOfLines: 1 }}>
+                {formatTargetLabel(props.settings().compress)}
+              </Text>
+            </Button>
+          </View>
 
-          <Button
-            onPress={props.onNavigateSettings}
-            accessibilityLabel="压缩设置"
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 6,
-              paddingVertical: 3,
-              borderRadius: 5,
-              cursor: "pointer",
-            }}
-            hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
-          >
-            <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
-              {formatTargetLabel(props.settings().compress)}
-            </Text>
-            <NativeIcon name="chevronRight" size={10} color={token("muted-foreground")} />
-          </Button>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}>链接格式</Text>
+            <NativeSegmentedControl
+              options={LINK_FORMATS}
+              value={props.settings().defaultLinkFormat}
+              onChange={(fmt) => props.onChangeLinkFormat(fmt)}
+              segmentWidth={74}
+              style={isCompactContent() ? { width: linkTrackWidth() } : undefined}
+            />
+          </View>
         </View>
 
-        {/* Central Drag-and-Drop Zone */}
+        {/* Main drop work surface: clean rounded container, subtle hairline */}
         <Button
           onPress={() => void handlePickFiles()}
           accessibilityLabel="拖拽或点击选择图片"
           style={{
-            height: 232,
+            flex: 1,
+            minHeight: 200,
             borderRadius: 12,
             borderCurve: "continuous",
-            borderWidth: isDragging() ? 1.5 : 1,
+            borderWidth: 1,
             borderStyle: isDragging() ? "solid" : "dashed",
             borderColor: isDragging() ? token("primary") : token("input"),
-            backgroundColor: isDragging() ? getPlatformPalette().dropActiveBg : "transparent",
+            backgroundColor: isDragging() ? getPlatformPalette().dropActiveBg : token("card"),
             alignItems: "center",
             justifyContent: "center",
-            padding: 20,
-            gap: 8,
-            cursor: "pointer",
+            cursor: "default",
             transitionProperty: "background-color, border-color",
             transitionDuration: "150ms",
           }}
           hoverStyle={{
-            borderColor: token("primary"),
-            backgroundColor: getPlatformPalette().dropActiveBg,
+            backgroundColor: getPlatformPalette().cardHoverBg,
           }}
         >
-          <View
-            style={{
-              width: 48,
-              height: 48,
-              borderRadius: 24,
-              alignItems: "center",
-              justifyContent: "center",
-              marginBottom: 4,
-              transform: [{ translateY: dropIconY }, { scale: dropIconScale }],
-            }}
-          >
-            <NativeIcon
-              name={isDragging() ? "download" : "upload"}
-              size={32}
-              weight="regular"
-              color={isDragging() ? token("primary") : token("muted-foreground")}
-            />
-          </View>
-          <Text style={{ fontSize: 15, fontWeight: "500", color: token("foreground"), userSelect: "none" }}>
-            {isDragging() ? "松开即可上传" : "拖入图片或文件夹到此处"}
+          <NativeIcon
+            name={isDragging() ? "download" : "upload"}
+            size={34}
+            color={isDragging() ? token("primary") : token("muted-foreground")}
+          />
+          <Text style={{ fontSize: 15, fontWeight: "500", color: token("foreground"), marginTop: 12, userSelect: "none" }}>
+            {isDragging() ? "松开即可上传" : "拖入图片或文件夹到这里上传"}
           </Text>
-          <Text style={{ fontSize: 12, color: token("muted-foreground"), userSelect: "none" }}>
+          <Text style={{ fontSize: 12.5, color: token("muted-foreground"), marginTop: 6, userSelect: "none" }}>
             {getPlatformPalette().isMac
-              ? "或点击选择文件 · 按 ⌘V 粘贴截图 · 支持直接拖入网页图片"
-              : "或点击选择文件 · 按 Ctrl+V 粘贴截图 · 支持直接拖入网页图片"}
+              ? "支持多图、文件夹和网页图片，也可以按 ⌘V 直接粘贴截图"
+              : "支持多图、文件夹和网页图片，也可以按 Ctrl+V 直接粘贴截图"}
           </Text>
         </Button>
 
@@ -877,28 +879,17 @@ export function UploadPage(props: UploadPageProps) {
           />
         </If>
 
-        {/* Output Link Format: bare row, no card */}
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 16 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 14, flexShrink: 0 }}>
-            <Text style={{ fontSize: 13, color: token("muted-foreground"), flexShrink: 0 }}>链接格式</Text>
-            <NativeSegmentedControl
-              options={LINK_FORMATS}
-              value={props.settings().defaultLinkFormat}
-              onChange={(fmt) => props.onChangeLinkFormat(fmt)}
-              equalWidth={false}
-            />
-          </View>
-          <If when={props.tasks().length > 0}>
+        <If when={props.tasks().length > 0}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: token("muted-foreground") }}>
+              {`最近上传（${props.tasks().length}）`}
+            </Text>
             <NativeButton
               variant="subtle"
-              label="清空"
+              label="清空队列"
               onPress={() => props.onSetTasks(() => [])}
             />
-          </If>
-        </View>
-
-        {/* Upload Queue / Recent Results */}
-        <If when={props.tasks().length > 0}>
+          </View>
           <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingBottom: 8 }}>
             <NativeGroup>
               <Each of={props.tasks()} key={(it) => it.id}>
@@ -916,6 +907,6 @@ export function UploadPage(props: UploadPageProps) {
           </Scroll>
         </If>
       </View>
-    </NativePageEnter>
+    </PageScaffold>
   );
 }

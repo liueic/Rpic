@@ -1,8 +1,8 @@
 import { signal, Storage } from "nsh";
 
-export const SIDEBAR_DEFAULT_WIDTH = 224;
-export const SIDEBAR_MIN_WIDTH = 180;
-export const SIDEBAR_MAX_WIDTH = 300;
+export const SIDEBAR_DEFAULT_WIDTH = 232;
+export const SIDEBAR_MIN_WIDTH = 196;
+export const SIDEBAR_MAX_WIDTH = 320;
 
 export const sidebarWidth = signal(SIDEBAR_DEFAULT_WIDTH);
 export const sidebarHidden = signal(false);

@@ -374,8 +374,72 @@ export function NativeTextBox(props: {
   placeholder?: string;
   masked?: boolean;
   onChange: (value: string) => void;
+  labelWidth?: number;
   style?: StyleProp<ViewStyle>;
 }) {
+  const field = (
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Input
+        value={props.value}
+        placeholder={props.placeholder}
+        masked={props.masked}
+        onChange={(e) => props.onChange(e.value)}
+        style={{
+          height: 24,
+          paddingHorizontal: 8,
+          borderRadius: getPlatformPalette().radius.control,
+          borderCurve: "continuous",
+          fontSize: 13,
+          color: token("foreground"),
+          placeholderColor: token("muted-foreground"),
+          backgroundColor: IS_MAC ? token("card") : getPlatformPalette().controlBg,
+          borderWidth: 1,
+          borderColor: token("input"),
+        }}
+        focusStyle={{
+          borderColor: token("primary"),
+          boxShadow: `0 0 0 3px ${getPlatformPalette().focusRingColor}`,
+        }}
+      />
+      <If when={props.hint}>
+        {(h) => (
+          <Text style={{ fontSize: 11, color: token("muted-foreground"), marginTop: 4 }}>{h()}</Text>
+        )}
+      </If>
+    </View>
+  );
+
+  if (props.labelWidth && props.label) {
+    return (
+      <View
+        style={[
+          {
+            flexDirection: "row",
+            alignItems: "flex-start",
+            gap: 10,
+            paddingVertical: 2,
+          },
+          props.style,
+        ]}
+      >
+        <Text
+          style={{
+            width: props.labelWidth,
+            fontSize: 13,
+            color: token("foreground"),
+            textAlign: "right",
+            marginTop: 4,
+            flexShrink: 0,
+            userSelect: "none",
+          }}
+        >
+          {props.label}
+        </Text>
+        {field}
+      </View>
+    );
+  }
+
   return (
     <View style={[{ gap: 5 }, props.style]}>
       <If when={props.label}>
@@ -391,8 +455,8 @@ export function NativeTextBox(props: {
         masked={props.masked}
         onChange={(e) => props.onChange(e.value)}
         style={{
-          height: 28,
-          paddingHorizontal: 9,
+          height: 24,
+          paddingHorizontal: 8,
           borderRadius: getPlatformPalette().radius.control,
           borderCurve: "continuous",
           fontSize: 13,
@@ -721,30 +785,22 @@ export function NativeSegmentedControl<T extends string>(props: {
   value: T;
   onChange: (value: T) => void;
   equalWidth?: boolean;
+  segmentWidth?: number;
   style?: StyleProp<ViewStyle>;
 }) {
   const equal = props.equalWidth ?? true;
   // Estimate comfortable intrinsic segment width so flex:1 segments never wrap labels
   // or collapse the whole track's intrinsic size under Taffy flex-basis:0%.
-  // Estimate per-option intrinsic width (CJK glyphs are wider than Latin caps/letters)
-  const optionWidth = (label: string) => {
-    let units = 0;
-    for (const ch of label) units += ch.charCodeAt(0) > 0xff ? 13 : 7.5;
-    return Math.max(44, Math.ceil(units) + 22);
-  };
-  const trackWidth =
-    props.options.reduce((sum, o) => sum + optionWidth(o.label), 0) +
-    Math.max(0, props.options.length - 1) +
-    4;
+  const segW = props.segmentWidth ?? 76;
+  const naturalWidth =
+    segW * props.options.length + Math.max(0, props.options.length - 1) + 4;
   return (
     <View
       style={[
         {
           flexDirection: "row",
-          width: trackWidth,
-          flexGrow: 0,
+          width: naturalWidth,
           flexShrink: 0,
-          alignSelf: "flex-start",
           gap: 1,
           padding: 2,
           borderRadius: 7,
@@ -763,13 +819,13 @@ export function NativeSegmentedControl<T extends string>(props: {
               selected={active()}
               onPress={() => props.onChange(opt().id)}
               style={{
-                width: equal ? undefined : optionWidth(opt().label),
-                flexGrow: equal ? 1 : 0,
-                flexShrink: equal ? 1 : 0,
-                flexBasis: "auto",
-                minWidth: optionWidth(opt().label),
+                boxSizing: "border-box",
+                width: segW,
+                flexGrow: 1,
+                flexShrink: 1,
+                minWidth: 0,
                 height: 24,
-                paddingHorizontal: equal ? 6 : 10,
+                paddingHorizontal: 4,
                 borderRadius: 5.5,
                 borderCurve: "continuous",
                 backgroundColor: active() ? getPlatformPalette().segmentThumbBg : "transparent",
@@ -787,7 +843,7 @@ export function NativeSegmentedControl<T extends string>(props: {
             >
               <Text
                 style={{
-                  fontSize: 12.5,
+                  fontSize: 12,
                   fontWeight: active() ? "600" : "400",
                   color: token("foreground"),
                   numberOfLines: 1,
@@ -902,6 +958,104 @@ export function NativePageEnter(props: { style?: StyleProp<ViewStyle>; children?
 
   return (
     <View style={[{ flex: 1, minHeight: 0, minWidth: 0 }, motion.style, props.style]}>
+      {props.children}
+    </View>
+  );
+}
+
+/**
+ * Button designed to live INSIDE a Liquid Glass toolbar capsule group.
+ * No own background, border, or shadow — the enclosing glass supplies the material.
+ */
+export function NativeToolbarButton(props: {
+  label?: string;
+  icon?: NativeIconName;
+  onPress?: () => void;
+  disabled?: boolean;
+  accessibilityLabel?: string;
+  iconOnly?: boolean;
+  prominent?: boolean;
+  tooltip?: string;
+}) {
+  const fg = () =>
+    props.prominent ? "#ffffff" : props.disabled ? token("muted-foreground") : token("foreground");
+  const iconOnly = props.iconOnly ?? !props.label;
+  return (
+    <Button
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      onPress={props.onPress}
+      style={{
+        height: 28,
+        width: iconOnly ? 28 : undefined,
+        minWidth: iconOnly ? 28 : undefined,
+        paddingHorizontal: iconOnly ? 0 : 11,
+        borderRadius: 14,
+        borderCurve: "continuous",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 5,
+        backgroundColor: "transparent",
+        cursor: "default",
+      }}
+      hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+      activeStyle={{ backgroundColor: getPlatformPalette().subtlePressedBg }}
+    >
+      <If when={props.icon}>
+        {(ic) => <NativeIcon name={ic()} size={14} color={fg()} />}
+      </If>
+      <If when={props.label}>
+        {(lbl) => (
+          <Text style={{ fontSize: 13, fontWeight: "400", color: fg(), userSelect: "none" }}>
+            {lbl()}
+          </Text>
+        )}
+      </If>
+    </Button>
+  );
+}
+
+/**
+ * Floating Liquid Glass toolbar capsule group: one glass surface per logical group
+ * (Apple HIG / WWDC25 item grouping). Segmented control inside is naked on glass.
+ */
+export function NativeToolbarGroup(props: {
+  variant?: "regular" | "accent";
+  children?: JSX.Element;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const isAccent = props.variant === "accent";
+  const mac26 = IS_MAC && MAC_26_PLUS;
+  return (
+    <View
+      style={[
+        {
+          boxSizing: "border-box",
+          flexDirection: "row",
+          alignItems: "center",
+          padding: 2,
+          height: 32,
+          borderRadius: 16,
+          borderCurve: "circular",
+          backgroundColor: mac26
+            ? "transparent"
+            : isAccent
+              ? token("primary")
+              : getPlatformPalette().controlBg,
+          borderWidth: mac26 || isAccent ? 0 : 0.5,
+          borderColor: token("input"),
+          boxShadow: mac26 ? "none" : "0 1px 3px rgba(0,0,0,0.08)",
+          ...(mac26
+            ? {
+                glassEffect: "regular interactive",
+                glassTintColor: isAccent ? token("primary") : undefined,
+              }
+            : {}),
+        },
+        props.style,
+      ]}
+    >
       {props.children}
     </View>
   );

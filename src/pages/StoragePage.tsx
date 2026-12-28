@@ -27,6 +27,8 @@ import { NativeIcon } from "../ui/NativeIcon";
 export interface StoragePageProps {
   profiles: () => S3Profile[];
   onRefreshProfiles: () => Promise<void>;
+  initialProfileId?: () => string;
+  initialCreate?: () => boolean;
 }
 
 const DEFAULT_PATH_TEMPLATE = "{year}/{month}/{day}/{md5}.{ext}";
@@ -68,11 +70,32 @@ function emptyDraft(): S3ProfileInput {
 }
 
 export function StoragePage(props: StoragePageProps) {
+  const requestedId = props.initialProfileId?.() ?? "";
+  const target = props.profiles().find((p) => p.id === requestedId);
   // selectedId === "" means "no profile selected"; editing indicates whether the form is shown.
-  const selectedId = signal("");
-  const creating = signal(false);
-  const draft = signal<S3ProfileInput>(emptyDraft());
-  const editingHasSavedSecret = signal(false);
+  const selectedId = signal(props.initialCreate?.() ? "" : target ? target.id : (props.profiles()[0]?.id ?? ""));
+  const creating = signal(Boolean(props.initialCreate?.()) || props.profiles().length === 0);
+  const draftInitial = target ? target : null;
+  const draft = signal<S3ProfileInput>(
+    draftInitial
+      ? {
+          id: draftInitial.id,
+          name: draftInitial.name,
+          endpoint: draftInitial.endpoint,
+          region: draftInitial.region,
+          bucket: draftInitial.bucket,
+          accessKeyId: draftInitial.accessKeyId,
+          secretAccessKey: "",
+          forcePathStyle: draftInitial.forcePathStyle,
+          customDomain: draftInitial.customDomain,
+          pathTemplate: draftInitial.pathTemplate || DEFAULT_PATH_TEMPLATE,
+          urlSuffix: draftInitial.urlSuffix,
+          cacheControl: draftInitial.cacheControl || DEFAULT_CACHE_CONTROL,
+          isDefault: draftInitial.isDefault,
+        }
+      : emptyDraft()
+  );
+  const editingHasSavedSecret = signal(Boolean(draftInitial?.hasSecret));
   const busy = signal(false);
   const testing = signal(false);
   const importing = signal(false);
@@ -272,531 +295,305 @@ export function StoragePage(props: StoragePageProps) {
           flex: 1,
           minHeight: 0,
           minWidth: 0,
-          flexDirection: "row",
           backgroundColor: token("background"),
         }}
       >
-        {/* Left Master List (~248pt) */}
+        {/* Window toolbar row (clear of traffic lights at y=16..30) */}
         <View
+          desktop={{ windowDrag: true }}
           style={{
-            width: 214,
-            flexShrink: 0,
-            backgroundColor: getPlatformPalette().isMac ? (getPlatformPalette().isDark ? "#26262a" : "#f0f0f3") : token("sidebar"),
-            borderRightWidth: 0.5,
-            borderRightColor: token("border"),
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            paddingLeft: 104,
+            paddingRight: 22,
+            paddingTop: 12,
+            paddingBottom: 12,
           }}
         >
-          {/* List header: title + "+" + quiet import */}
-          <View style={{ paddingHorizontal: 12, paddingTop: 44, paddingBottom: 8, gap: 6 }}>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Each of={props.profiles()} key={(p) => p.id}>
+              {(pr) => {
+                const active = () => !creating() && selectedId() === pr().id;
+                return (
+                  <NativeChip
+                    compact
+                    label={pr().name}
+                    active={active()}
+                    onPress={() => startEdit(pr())}
+                  />
+                );
+              }}
+            </Each>
+            <NativeButton
+              variant="subtle"
+              icon="add"
+              label="新建配置"
+              accessibilityLabel="新建 S3 配置"
+              onPress={startCreate}
+              style={{ height: 24, paddingHorizontal: 6 }}
+            />
+          </View>
+          <NativeButton
+            variant="subtle"
+            icon="download"
+            label={importing() ? "导入中…" : "导入 PicList"}
+            disabled={importing()}
+            onPress={() => void handleImportPiclist()}
+            style={{ height: 24, paddingHorizontal: 6, flexShrink: 0 }}
+          />
+        </View>
+
+        <If
+          when={isEditingForm()}
+          else={
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 28, gap: 10 }}>
+              <NativeIcon name="cloud" size={36} color={token("muted-foreground")} />
+              <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground") }}>
+                {props.profiles().length > 0 ? "选择上方图床进行编辑，或新建配置" : "尚未添加 S3 图床"}
+              </Text>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                支持 AWS S3、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS 及任意 S3 兼容存储
+              </Text>
+              <View style={{ marginTop: 6 }}>
+                <NativeButton
+                  variant="accent"
+                  icon="add"
+                  label="新建配置"
+                  onPress={startCreate}
+                />
+              </View>
+              <If when={feedback()}>
+                {(fb) => (
+                  <View style={{ maxWidth: 460, marginTop: 8 }}>
+                    <NativeInfoBar kind={fb().kind} message={fb().message} onDismiss={() => feedback.set(null)} />
+                  </View>
+                )}
+              </If>
+            </View>
+          }
+        >
+          <View style={{ flex: 1, minHeight: 0 }}>
+            {/* Editor header */}
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "space-between",
-                gap: 8,
+                gap: 12,
+                paddingHorizontal: 24,
+                paddingTop: 2,
+                paddingBottom: 10,
               }}
             >
-              <Text style={{ fontSize: 13, fontWeight: "600", color: token("foreground") }}>
-                存储位置
-              </Text>
-              <NativeButton
-                variant="subtle"
-                icon="add"
-                label="新建配置"
-                accessibilityLabel="新建 S3 配置"
-                onPress={startCreate}
-                style={{ height: 24, paddingHorizontal: 6 }}
-              />
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <NativeButton
-                variant="subtle"
-                icon="download"
-                label={importing() ? "正在导入…" : "导入 PicList"}
-                disabled={importing()}
-                onPress={() => void handleImportPiclist()}
-                style={{ height: 24, paddingHorizontal: 2 }}
-              />
-              <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                {String(props.profiles().length)} 个配置
-              </Text>
-            </View>
-          </View>
-
-          <View style={{ height: 0.5, backgroundColor: token("border") }} />
-
-          {/* Scrollable profile rows */}
-          <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 8, paddingVertical: 8, gap: 2 }}>
-            <If
-              when={props.profiles().length > 0}
-              else={
-                <View style={{ paddingHorizontal: 10, paddingVertical: 18, alignItems: "center", gap: 6 }}>
-                  <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>暂无配置</Text>
-                  <Text style={{ fontSize: 11, color: token("muted-foreground"), textAlign: "center" }}>
-                    点击上方「+」新建，或从 PicList 导入
-                  </Text>
-                </View>
-              }
-            >
-              <Each of={props.profiles()} key={(p) => p.id}>
-                {(profile) => {
-                  const isSelected = () =>
-                    !creating() && selectedId() === profile().id;
-                  return (
-                    <Button
-                      selected={isSelected()}
-                      accessibilityLabel={`选择图床 ${profile().name}`}
-                      onPress={() => startEdit(profile())}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 8,
-                        paddingHorizontal: 9,
-                        paddingVertical: 7,
-                        borderRadius: 6,
-                        borderCurve: "continuous",
-                        backgroundColor: isSelected()
-                          ? getPlatformPalette().navSelectedBg
-                          : "transparent",
-                        cursor: "pointer",
-                        transitionProperty: "background-color",
-                        transitionDuration: "120ms",
-                      }}
-                      hoverStyle={{
-                        backgroundColor: isSelected()
-                          ? getPlatformPalette().navSelectedBg
-                          : getPlatformPalette().subtleHoverBg,
-                      }}
-                    >
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 6,
-                          }}
-                        >
-                          <Text
-                            style={{
-                              flex: 1,
-                              minWidth: 0,
-                              fontSize: 13,
-                              fontWeight: "500",
-                              color: token("foreground"),
-                              numberOfLines: 1,
-                            }}
-                          >
-                            {profile().name}
-                          </Text>
-                          <If when={profile().isDefault}>
-                            <NativeBadge tone="accent" label="默认" />
-                          </If>
-                        </View>
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: token("muted-foreground"),
-                            numberOfLines: 1,
-                          }}
-                        >
-                          {`${profile().bucket || "未命名桶"} · ${profile().endpoint || "未填写 Endpoint"}`}
-                        </Text>
-                      </View>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </If>
-          </Scroll>
-
-          <View style={{ height: 0.5, backgroundColor: token("border") }} />
-
-          {/* Quiet bottom actions */}
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 8,
-              paddingVertical: 6,
-              gap: 4,
-            }}
-          >
-            <NativeButton
-              variant="subtle"
-              icon="star"
-              label="设为默认"
-              disabled={!canSetDefaultSelected()}
-              onPress={() => {
-                const cur = selectedProfile();
-                if (cur) void handleSetDefault(cur);
-              }}
-            />
-            <NativeButton
-              variant="subtle"
-              disabled={!selectedProfile()}
-              accessibilityLabel="删除选中图床配置"
-              onPress={() => {
-                const cur = selectedProfile();
-                if (cur) void confirmDelete(cur);
-              }}
-            >
-              <NativeIcon name="delete" size={13} color={token("destructive")} />
-              <Text style={{ fontSize: 12.5, fontWeight: "500", color: token("destructive"), userSelect: "none" }}>
-                删除
-              </Text>
-            </NativeButton>
-          </View>
-        </View>
-
-        {/* Right Detail Pane */}
-        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-          <If
-            when={isEditingForm()}
-            else={
-              <View
-                style={{
-                  flex: 1,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  padding: 32,
-                  gap: 12,
-                }}
-              >
-                <View
-                  style={{
-                    width: 56,
-                    height: 56,
-                    borderRadius: 28,
-                    backgroundColor: getPlatformPalette().badgeBg,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    marginBottom: 4,
-                  }}
-                >
-                  <NativeIcon name="cloud" size={28} color={token("primary")} />
-                </View>
-                <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground") }}>
-                  {props.profiles().length > 0 ? "选择一个图床查看详情，或新建配置" : "尚未添加 S3 图床"}
+              <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                <Text style={{ fontSize: 17, fontWeight: "600", color: token("foreground") }}>
+                  {creating() ? "新建 S3 配置" : `编辑「${draft().name}」`}
                 </Text>
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color: token("muted-foreground"),
-                    textAlign: "center",
-                    maxWidth: 380,
-                  }}
-                >
-                  支持 AWS S3、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS 及任意 S3 兼容存储
-                </Text>
-                <View style={{ marginTop: 6 }}>
-                  <NativeButton
-                    variant="accent"
-                    icon="add"
-                    label="新建配置"
-                    accessibilityLabel="新建 S3 配置"
-                    onPress={startCreate}
-                  />
-                </View>
-                <If when={feedback()}>
-                  {(fb) => (
-                    <View style={{ maxWidth: 480, marginTop: 8 }}>
-                      <NativeInfoBar
-                        kind={fb().kind}
-                        message={fb().message}
-                        onDismiss={() => feedback.set(null)}
-                      />
-                    </View>
-                  )}
-                </If>
               </View>
-            }
-          >
-            <View style={{ flex: 1, minHeight: 0 }}>
-              {/* Editor toolbar */}
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  paddingHorizontal: 24,
-                  paddingTop: 44,
-                  paddingBottom: 12,
-                  borderBottomWidth: 0.5,
-                  borderBottomColor: token("border"),
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text style={{ fontSize: 17, fontWeight: "600", color: token("foreground") }}>
-                    {creating() ? "新建 S3 配置" : "编辑配置"}
-                  </Text>
-                  <Text style={{ fontSize: 11.5, color: token("muted-foreground"), numberOfLines: 1 }}>
-                    {creating()
-                      ? "配置 S3 兼容对象存储连接与外链规则"
-                      : `${draft().bucket || "未设置桶"} · 凭据加密保存在系统钥匙串`}
-                  </Text>
-                </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                  <If when={creating()}>
-                    <NativeButton
-                      variant="subtle"
-                      label="取消"
-                      onPress={closeEditor}
-                    />
-                  </If>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                <If when={!creating()}>
                   <NativeButton
-                    variant="standard"
-                    icon="plug"
-                    label={testing() ? "测试连接中…" : "测试连接"}
-                    disabled={testing() || busy()}
-                    onPress={() => void handleTestConnection()}
-                  />
-                  <NativeButton
-                    variant="accent"
-                    label={busy() ? "保存中…" : "保存"}
-                    disabled={busy()}
-                    onPress={() => void handleSave(false)}
-                  />
-                </View>
-              </View>
-
-              <Scroll
-                style={{ flex: 1 }}
-                contentStyle={{ paddingHorizontal: 24, paddingTop: 10, paddingBottom: 28, maxWidth: 720 }}
-              >
-                <If when={feedback()}>
-                  {(fb) => (
-                    <View style={{ marginBottom: 6 }}>
-                      <NativeInfoBar
-                        kind={fb().kind}
-                        message={fb().message}
-                        onDismiss={() => feedback.set(null)}
-                      />
-                    </View>
-                  )}
-                </If>
-
-                {/* Group 1: Basic Info */}
-                <NativeSectionTitle title="基本信息" />
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 10, marginTop: 2 }}>
-                  <Each of={S3_PROVIDER_PRESETS} key={(p) => p.id}>
-                    {(preset) => (
-                      <NativeChip
-                        compact
-                        label={preset().label}
-                        active={draft().endpoint === preset().endpointHint && draft().region === preset().regionHint}
-                        onPress={() => applyPreset(preset())}
-                      />
-                    )}
-                  </Each>
-                </View>
-
-                <NativeGroup>
-                  <View style={{ paddingHorizontal: 13, paddingVertical: 10, backgroundColor: token("card") }}>
-                    <NativeTextBox
-                      label="配置名称 *"
-                      placeholder="例如：Cloudflare R2 博客图床"
-                      value={draft().name}
-                      onChange={(v) => updateField("name", v)}
-                    />
-                  </View>
-                  <View
-                    style={{
-                      paddingHorizontal: 13,
-                      paddingVertical: 10,
-                      backgroundColor: token("card"),
-                      gap: 10,
+                    variant="subtle"
+                    icon="star"
+                    label="设为默认"
+                    disabled={Boolean(selectedProfile()?.isDefault)}
+                    onPress={() => {
+                      const cur = selectedProfile();
+                      if (cur) void handleSetDefault(cur);
                     }}
-                  >
-                    <NativeTextBox
-                      label="Endpoint 地址 *"
-                      placeholder="https://<account>.r2.cloudflarestorage.com"
-                      value={draft().endpoint}
-                      onChange={(v) => updateField("endpoint", v)}
-                    />
-                    <View style={{ flexDirection: "row", gap: 10 }}>
-                      <NativeTextBox
-                        label="Region 区域"
-                        placeholder="auto / us-east-1"
-                        value={draft().region}
-                        onChange={(v) => updateField("region", v)}
-                        style={{ flex: 1 }}
-                      />
-                      <NativeTextBox
-                        label="Bucket 存储桶 *"
-                        placeholder="例如：my-images"
-                        value={draft().bucket}
-                        onChange={(v) => updateField("bucket", v)}
-                        style={{ flex: 1 }}
-                      />
-                    </View>
-                  </View>
-                  <NativeToggleRow
-                    icon="globe"
-                    title="使用 Path-Style 访问路径"
-                    description="使用 endpoint/bucket/key 格式；MinIO、R2 与多数自建 S3 推荐开启"
-                    checked={draft().forcePathStyle}
-                    onChange={(v) => updateField("forcePathStyle", v)}
+                    style={{ height: 26 }}
                   />
-                </NativeGroup>
+                </If>
+                <NativeButton
+                  variant="subtle"
+                  icon="plug"
+                  label={testing() ? "测试中…" : "测试连接"}
+                  disabled={testing() || busy()}
+                  onPress={() => void handleTestConnection()}
+                  style={{ height: 26 }}
+                />
+                <NativeButton
+                  variant="accent"
+                  label={busy() ? "保存中…" : "保存"}
+                  disabled={busy()}
+                  onPress={() => void handleSave(false)}
+                  style={{ height: 26 }}
+                />
+              </View>
+            </View>
 
-                {/* Group 2: Credentials */}
-                <NativeSectionTitle title="凭据" />
-                <NativeGroup>
-                  <View style={{ paddingHorizontal: 13, paddingVertical: 10, backgroundColor: token("card"), gap: 10 }}>
-                    <NativeTextBox
-                      label="Access Key ID *"
-                      placeholder="AKIA..."
-                      value={draft().accessKeyId}
-                      onChange={(v) => updateField("accessKeyId", v)}
-                    />
-                    <NativeTextBox
-                      label="Secret Access Key *"
-                      placeholder={
-                        editingHasSavedSecret()
-                          ? "已保存在系统密钥库，留空则保持不变"
-                          : "输入 Secret Access Key"
-                      }
-                      masked
-                      value={draft().secretAccessKey}
-                      onChange={(v) => updateField("secretAccessKey", v)}
-                    />
+            <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 24, paddingTop: 2, paddingBottom: 24 }}>
+              <If when={feedback()}>
+                {(fb) => (
+                  <View style={{ marginBottom: 8 }}>
+                    <NativeInfoBar kind={fb().kind} message={fb().message} onDismiss={() => feedback.set(null)} />
                   </View>
-                </NativeGroup>
+                )}
+              </If>
 
-                {/* Group 3: URL & Path */}
-                <NativeSectionTitle title="外链与路径" />
-                <NativeGroup>
-                  <View style={{ paddingHorizontal: 13, paddingVertical: 10, backgroundColor: token("card"), gap: 10 }}>
-                    <View style={{ flexDirection: "row", gap: 10 }}>
-                      <NativeTextBox
-                        label="自定义公开域名 / CDN（可选）"
-                        placeholder="https://img.example.com"
-                        value={draft().customDomain}
-                        onChange={(v) => updateField("customDomain", v)}
-                        style={{ flex: 2 }}
-                      />
-                      <NativeTextBox
-                        label="URL 后缀（可选）"
-                        placeholder="?imageView2/0"
-                        value={draft().urlSuffix}
-                        onChange={(v) => updateField("urlSuffix", v)}
-                        style={{ flex: 1 }}
-                      />
-                    </View>
-                    <NativeTextBox
-                      label="路径模板"
-                      hint="变量：{year} {month} {day} {md5} {md5_16} {sha256_16} {uuid} {timestamp} {hash8} {filename} {ext}"
-                      value={draft().pathTemplate}
-                      onChange={(v) => updateField("pathTemplate", v)}
+              {/* macOS form convention: right-aligned labels + left-aligned controls */}
+              <NativeSectionTitle title="连接与凭据" />
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8, marginTop: 2 }}>
+                <Each of={S3_PROVIDER_PRESETS} key={(p) => p.id}>
+                  {(preset) => (
+                    <NativeChip
+                      compact
+                      label={preset().label}
+                      active={draft().endpoint === preset().endpointHint && draft().region === preset().regionHint}
+                      onPress={() => applyPreset(preset())}
                     />
-                  </View>
+                  )}
+                </Each>
+              </View>
 
-                  <NativeGroupRow
-                    title="路径预览"
-                    style={{ paddingVertical: 8, alignItems: "center" }}
-                    trailing={
-                      <View
-                        style={{
-                          paddingHorizontal: 9,
-                          paddingVertical: 5,
-                          borderRadius: 6,
-                          backgroundColor: getPlatformPalette().badgeBg,
-                          maxWidth: 420,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            fontFamily: MONO_FONT,
-                            color: token("muted-foreground"),
-                            numberOfLines: 1,
-                          }}
-                        >
-                          {previewKey()}
-                        </Text>
-                      </View>
-                    }
+              <NativeGroup>
+                <View style={{ paddingHorizontal: 14, paddingVertical: 11, backgroundColor: token("card"), gap: 8 }}>
+                  <NativeTextBox
+                    label="名称："
+                    labelWidth={124}
+                    placeholder="例如：博客图床"
+                    value={draft().name}
+                    onChange={(v) => updateField("name", v)}
                   />
+                  <NativeTextBox
+                    label="Endpoint："
+                    labelWidth={124}
+                    placeholder="https://<account>.r2.cloudflarestorage.com"
+                    value={draft().endpoint}
+                    onChange={(v) => updateField("endpoint", v)}
+                  />
+                  <View style={{ flexDirection: "row", gap: 10, alignItems: "flex-start" }}>
+                    <NativeTextBox
+                      label="Region："
+                      labelWidth={124}
+                      placeholder="auto / us-east-1"
+                      value={draft().region}
+                      onChange={(v) => updateField("region", v)}
+                      style={{ flex: 1 }}
+                    />
+                  </View>
+                  <NativeTextBox
+                    label="存储桶："
+                    labelWidth={124}
+                    placeholder="Bucket 名称，例如 my-images"
+                    value={draft().bucket}
+                    onChange={(v) => updateField("bucket", v)}
+                  />
+                  <NativeTextBox
+                    label="Access Key："
+                    labelWidth={124}
+                    placeholder="Access Key ID"
+                    value={draft().accessKeyId}
+                    onChange={(v) => updateField("accessKeyId", v)}
+                  />
+                  <NativeTextBox
+                    label="Secret："
+                    labelWidth={124}
+                    placeholder={editingHasSavedSecret() ? "已保存在系统钥匙串，留空保持不变" : "Secret Access Key"}
+                    masked
+                    value={draft().secretAccessKey}
+                    onChange={(v) => updateField("secretAccessKey", v)}
+                  />
+                </View>
+                <NativeToggleRow
+                  title="使用 Path-Style 访问路径"
+                  description="使用 endpoint/bucket/key 格式；MinIO、R2 与自建 S3 推荐开启"
+                  checked={draft().forcePathStyle}
+                  onChange={(v) => updateField("forcePathStyle", v)}
+                />
+              </NativeGroup>
 
-                  <View style={{ paddingHorizontal: 13, paddingVertical: 10, backgroundColor: token("card"), gap: 8 }}>
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: token("muted-foreground") }}>
-                      常用路径格式
+              <NativeSectionTitle title="外链与路径" />
+              <NativeGroup>
+                <View style={{ paddingHorizontal: 14, paddingVertical: 11, backgroundColor: token("card"), gap: 8 }}>
+                  <NativeTextBox
+                    label="自定义域名："
+                    labelWidth={124}
+                    placeholder="可选，如 https://img.example.com"
+                    value={draft().customDomain}
+                    onChange={(v) => updateField("customDomain", v)}
+                  />
+                  <NativeTextBox
+                    label="URL 后缀："
+                    labelWidth={124}
+                    placeholder="可选，如 ?imageView2/0"
+                    value={draft().urlSuffix}
+                    onChange={(v) => updateField("urlSuffix", v)}
+                  />
+                  <NativeTextBox
+                    label="路径模板："
+                    labelWidth={124}
+                    hint="变量：{year} {month} {day} {md5} {md5_16} {sha256_16} {uuid} {timestamp} {ext}"
+                    value={draft().pathTemplate}
+                    onChange={(v) => updateField("pathTemplate", v)}
+                  />
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, paddingTop: 2 }}>
+                    <Text style={{ width: 124, fontSize: 13, color: token("foreground"), textAlign: "right" }}>
+                      预览：
                     </Text>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                      <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
-                        {(preset) => (
-                          <NativeChip
-                            compact
-                            label={preset().label}
-                            active={(draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template}
-                            onPress={() => updateField("pathTemplate", preset().template)}
-                          />
-                        )}
-                      </Each>
-                    </View>
-                  </View>
-
-                  <View style={{ paddingHorizontal: 13, paddingVertical: 10, backgroundColor: token("card"), gap: 8 }}>
-                    <NativeTextBox
-                      label="Cache-Control 缓存响应头"
-                      placeholder="public, max-age=31536000, immutable（留空则不设置）"
-                      value={draft().cacheControl ?? ""}
-                      onChange={(v) => updateField("cacheControl", v)}
-                    />
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                      <Each of={CACHE_CONTROL_PRESETS} key={(p) => p.label}>
-                        {(preset) => (
-                          <NativeChip
-                            compact
-                            label={preset().label}
-                            active={(draft().cacheControl ?? "") === preset().value}
-                            onPress={() => updateField("cacheControl", preset().value)}
-                          />
-                        )}
-                      </Each>
-                    </View>
-                  </View>
-                </NativeGroup>
-
-                {/* Bottom secondary actions */}
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    marginTop: 16,
-                  }}
-                >
-                  <NativeButton
-                    variant="standard"
-                    icon="plug"
-                    label={testing() ? "测试连接中…" : "测试连接"}
-                    disabled={testing() || busy()}
-                    onPress={() => void handleTestConnection()}
-                  />
-                  <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
-                    <NativeButton
-                      variant="standard"
-                      icon="star"
-                      label="保存并设为默认"
-                      disabled={busy()}
-                      onPress={() => void handleSave(true)}
-                    />
-                    <NativeButton
-                      variant="accent"
-                      label="保存"
-                      disabled={busy()}
-                      onPress={() => void handleSave(false)}
-                    />
+                    <Text style={{ flex: 1, fontSize: 11.5, fontFamily: MONO_FONT, color: token("muted-foreground"), marginTop: 1 }}>
+                      {previewKey()}
+                    </Text>
                   </View>
                 </View>
-              </Scroll>
-            </View>
-          </If>
-        </View>
+              </NativeGroup>
+
+              <View style={{ marginTop: 10, flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
+                  {(preset) => (
+                    <NativeChip
+                      compact
+                      label={preset().label}
+                      active={(draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template}
+                      onPress={() => updateField("pathTemplate", preset().template)}
+                    />
+                  )}
+                </Each>
+              </View>
+
+              <NativeSectionTitle title="缓存策略" />
+              <NativeGroup>
+                <View style={{ paddingHorizontal: 14, paddingVertical: 11, backgroundColor: token("card"), gap: 8 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Each of={CACHE_CONTROL_PRESETS} key={(p) => p.label}>
+                      {(preset) => (
+                        <NativeChip
+                          compact
+                          label={preset().label}
+                          active={draft().cacheControl === preset().value}
+                          onPress={() => updateField("cacheControl", preset().value)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                  <NativeTextBox
+                    label="Cache-Control："
+                    labelWidth={124}
+                    placeholder="public, max-age=31536000, immutable"
+                    value={draft().cacheControl ?? ""}
+                    onChange={(v) => updateField("cacheControl", v)}
+                  />
+                </View>
+              </NativeGroup>
+
+              <If when={!creating() && selectedProfile()}>
+                <View style={{ marginTop: 12, flexDirection: "row", justifyContent: "flex-end" }}>
+                  <NativeButton
+                    variant="danger"
+                    icon="delete"
+                    label="删除此图床配置"
+                    onPress={() => {
+                      const cur = selectedProfile();
+                      if (cur) void confirmDelete(cur);
+                    }}
+                  />
+                </View>
+              </If>
+            </Scroll>
+          </View>
+        </If>
       </View>
     </NativePageEnter>
   );

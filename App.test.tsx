@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-test("renders native shell, navigates main sections, and opens Settings window", async () => {
+test("renders Tahoe glass shell, navigates sections, and opens Settings & Storage windows", async () => {
   const app = await open("./App.tsx", {
     platform: "macos",
     width: 980,
@@ -8,14 +8,12 @@ test("renders native shell, navigates main sections, and opens Settings window",
     reducedMotion: true,
   });
 
-  // Sidebar items exist and old chrome redundancy is gone
   expect(app.texts()).toContain("上传");
   expect(app.texts()).toContain("相册");
   expect(app.texts()).toContain("云端桶");
-  expect(app.texts()).toContain("图床");
-  expect(app.texts()).not.toContain("Rpic · Native Shell");
-  expect(app.texts()).toContain("拖入图片或文件夹到此处");
+  expect(app.texts()).toContain("管理图床配置…");
   expect(app.texts()).toContain("链接格式");
+  expect(app.texts()).toContain("自定义");
 
   await app.press("相册");
   await app.wait(100);
@@ -25,13 +23,43 @@ test("renders native shell, navigates main sections, and opens Settings window",
   await app.wait(100);
   expect(app.texts()).toContain("云端桶");
 
-  await app.press("图床");
+  await app.press("上传");
   await app.wait(100);
-  expect(app.texts()).toContain("存储位置");
 
-  // Settings opens in its own macOS window
+  // Open Settings window via gear
   await app.press("label:设置");
   expect(app.window("rpic-settings").state()?.visible).toBe(true);
   expect(app.texts()).toContain("服务与兼容");
-  expect(app.windowIds()).toContain("rpic-settings");
+  await app.window("rpic-settings").pressClose();
+
+  // Open Storage manager via sidebar button
+  await app.press("label:管理全部图床配置");
+  expect(app.window("rpic-storage").state()?.visible).toBe(true);
+  expect(app.texts()).toContain("导入 PicList");
+});
+
+test("upload toolbar never overlaps across narrow, medium, and wide window widths", async () => {
+  for (const w of [640, 880, 1020]) {
+    const app = await open("./App.tsx", { width: w, height: 680, reducedMotion: true });
+    await app.wait(200);
+    const labels = ["Markdown", "URL", "HTML", "UBB", "自定义"];
+    const rects = labels.map((l) => app.layout(`text:${l}`));
+    const linkLabel = app.layout("text:链接格式")!;
+    const unconf = app.layout("text:未配置图床")!;
+    const overlaps = (a: { x: number; y: number; width: number; height: number }, b: typeof a) =>
+      a.x < b.x + b.width - 1 && a.x + a.width > b.x + 1 &&
+      a.y < b.y + b.height - 1 && a.y + a.height > b.y + 1;
+
+    for (let i = 0; i < labels.length; i++) {
+      const r = rects[i];
+      expect(r).not.toBe(null);
+      expect(r!.x + r!.width <= w - 12).toBe(true);
+    }
+    expect(overlaps(unconf, linkLabel)).toBe(false);
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        expect(overlaps(rects[i]!, rects[j]!)).toBe(false);
+      }
+    }
+  }
 });

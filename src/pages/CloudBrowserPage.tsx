@@ -31,6 +31,7 @@ import {
   PLATFORM_EASE,
 } from "../ui/NativeControls";
 import { NativeIcon } from "../ui/NativeIcon";
+import { NativeEmptyState, PageScaffold } from "../ui/PageScaffold";
 
 export interface CloudBrowserPageProps {
   profiles: () => S3Profile[];
@@ -331,87 +332,31 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
   }
 
   return (
-    <NativePageEnter>
-      <View
-        style={{
-          flex: 1,
-          paddingTop: 44,
-          paddingHorizontal: 24,
-          paddingBottom: 18,
-          gap: 12,
-          minHeight: 0,
-        }}
-      >
-        {/* Header */}
-        <View desktop={{ windowDrag: true }} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10, flex: 1, minWidth: 0 }}>
-            <Text style={{ fontSize: 20, fontWeight: "600", color: token("foreground") }}>
-              云端桶
-            </Text>
-            <If when={activeProfile()}>
-              {(prof) => (
-                <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                  {`${prof().bucket} · ${visibleFolderCount()} 个目录 · ${visibleFileCount()} 个文件`}
-                </Text>
-              )}
-            </If>
-          </View>
-
-          <If when={activeProfile() !== null}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              <NativeButton
-                variant="standard"
-                icon="download"
-                label={batchSyncing() ? batchProgress() : "同步本目录到相册"}
-                disabled={!activeProfile() || loading() || batchSyncing() || visibleImages().length === 0}
-                onPress={() => void handleBatchSyncCurrentDir()}
-              />
-              <NativeButton
-                variant="standard"
-                icon="refresh"
-                label={loading() ? "刷新中…" : "刷新"}
-                disabled={!activeProfile() || loading()}
-                onPress={handleRefresh}
-              />
-            </View>
-          </If>
-        </View>
-
-        {/* Compact profile selector chips (no card wrapper) */}
-        <If when={props.profiles().length > 0}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <Each of={props.profiles()} key={(p) => p.id}>
-              {(pr) => (
-                <Button
-                  onPress={() => props.onSelectProfileId(pr().id)}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 4,
-                    borderRadius: 6,
-                    backgroundColor:
-                      activeProfile()?.id === pr().id
-                        ? getPlatformPalette().navSelectedBg
-                        : "transparent",
-                    cursor: "pointer",
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      fontWeight: activeProfile()?.id === pr().id ? "600" : "400",
-                      color:
-                        activeProfile()?.id === pr().id
-                          ? token("foreground")
-                          : token("muted-foreground"),
-                    }}
-                  >
-                    {pr().name}
-                  </Text>
-                </Button>
-              )}
-            </Each>
+    <PageScaffold
+      title="云端桶"
+      subtitle={activeProfile() ? `${activeProfile()!.bucket}` : undefined}
+      trailing={
+        <If when={activeProfile() !== null}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <NativeButton
+              variant="subtle"
+              icon="download"
+              label={batchSyncing() ? batchProgress() : "同步到相册"}
+              disabled={!activeProfile() || loading() || batchSyncing() || visibleImages().length === 0}
+              onPress={() => void handleBatchSyncCurrentDir()}
+            />
+            <NativeButton
+              variant="subtle"
+              icon="refresh"
+              label="刷新"
+              disabled={!activeProfile() || loading()}
+              onPress={handleRefresh}
+            />
           </View>
         </If>
+      }
+    >
+      <View style={{ flex: 1, minHeight: 0, gap: 12 }}>
 
         <If when={feedback()}>
           {(fb) => (
@@ -488,23 +433,13 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
 
         {/* Content */}
         <If when={!activeProfile()}>
-          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, paddingBottom: 40 }}>
-            <NativeIcon name="cloud" size={38} weight="regular" color={token("muted-foreground")} />
-            <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground") }}>
-              还没有可用的存储桶
-            </Text>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              添加 S3 / Cloudflare R2 / MinIO 配置后，即可在这里直接浏览和管理云端文件
-            </Text>
-            <View style={{ marginTop: 6 }}>
-              <NativeButton
-                variant="accent"
-                icon="add"
-                label="配置图床"
-                onPress={props.onNavigateStorage}
-              />
-            </View>
-          </View>
+          <NativeEmptyState
+            icon="cloud"
+            title="还没有可用的存储桶"
+            description="添加 S3、Cloudflare R2 或 MinIO 配置后，即可在这里直接浏览和管理云端文件"
+            actionLabel="配置图床"
+            onAction={props.onNavigateStorage}
+          />
         </If>
 
         <If when={activeProfile() !== null && loading() && objects().length === 0}>
@@ -514,15 +449,11 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
         </If>
 
         <If when={activeProfile() !== null && !loading() && filteredObjects().length === 0}>
-          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8, paddingBottom: 40 }}>
-            <NativeIcon name="folder" size={32} color={token("muted-foreground")} />
-            <Text style={{ fontSize: 14, fontWeight: "500", color: token("foreground") }}>
-              {filterText().trim() ? "未找到匹配的文件" : "当前目录为空"}
-            </Text>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              {filterText().trim() ? "换个关键词试试" : "拖入图片上传后会出现在这里"}
-            </Text>
-          </View>
+          <NativeEmptyState
+            icon={filterText().trim() ? "search" : "folder"}
+            title={filterText().trim() ? "未找到匹配的文件" : "当前目录为空"}
+            description={filterText().trim() ? "换个关键词试试，或清空筛选条件" : "往这里拖入图片上传到当前存储桶"}
+          />
         </If>
 
         <If when={activeProfile() !== null && filteredObjects().length > 0}>
@@ -697,6 +628,6 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
           </NativeGroup>
         </If>
       </View>
-    </NativePageEnter>
+    </PageScaffold>
   );
 }

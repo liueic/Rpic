@@ -399,8 +399,9 @@ export function SettingsPage(props: SettingsPageProps) {
                 <NativeGroup>
                   <View style={{ padding: 12, backgroundColor: token("card") }}>
                     <NativeTextBox
-                      label="全局快捷键粘贴上传"
+                      label="全局快捷键："
                       hint="在任意应用中按下此快捷键立即上传剪贴板截图（如 ctrl+alt+u 或 cmd+shift+u）"
+                      labelWidth={104}
                       value={props.settings().globalShortcut}
                       placeholder="ctrl+alt+u"
                       onChange={(globalShortcut) => patchApp({ globalShortcut })}
@@ -568,7 +569,8 @@ export function SettingsPage(props: SettingsPageProps) {
                         <NativeGroup>
                           <View style={{ padding: 12, backgroundColor: token("card") }}>
                             <NativeTextBox
-                              label="水印文字"
+                              label="水印文字："
+                              labelWidth={96}
                               placeholder="例如：© Rpic"
                               value={watermark().text}
                               onChange={(text) => patchWatermark({ text })}
