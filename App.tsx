@@ -6,7 +6,7 @@ import {
   RpicApi,
   type AppSettings,
   type LinkFormat,
-  type S3Profile,
+  type StorageProfile,
   type TyporaServerStatus,
 } from "./src/api/rpicApi";
 import { AppShell, type NavPage } from "./src/shell/AppShell";
@@ -28,7 +28,7 @@ const engineInfo = RpicApi.engineInfo();
 
 interface AppProps {
   settings: Signal<AppSettings>;
-  profiles: Signal<S3Profile[]>;
+  profiles: Signal<StorageProfile[]>;
   activeProfileId: Signal<string>;
   galleryCount: Signal<number>;
   galleryRefreshToken: Signal<number>;
@@ -244,7 +244,7 @@ function App(props: AppProps) {
 
 function Root() {
   const settings = signal<AppSettings>(DEFAULT_SETTINGS);
-  const profiles = signal<S3Profile[]>([]);
+  const profiles = signal<StorageProfile[]>([]);
   const activeProfileId = signal<string>("");
   const galleryCount = signal<number>(0);
   const galleryRefreshToken = signal<number>(0);

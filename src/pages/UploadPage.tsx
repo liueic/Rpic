@@ -19,11 +19,12 @@ import {
   formatBytes,
   formatSavedBadge,
   formatTargetLabel,
+  profileSubtitle,
   RpicApi,
   type AppSettings,
   type LinkFormat,
   type PreparedUploadInfo,
-  type S3Profile,
+  type StorageProfile,
   type UploadOutcome,
 } from "../api/rpicApi";
 import { getPlatformPalette } from "../theme/platformTheme";
@@ -77,7 +78,7 @@ const LINK_FORMATS: { id: LinkFormat; label: string }[] = [
 ];
 
 export interface UploadPageProps {
-  profiles: () => S3Profile[];
+  profiles: () => StorageProfile[];
   activeProfileId: () => string;
   onSelectProfileId: (id: string) => void;
   settings: () => AppSettings;
@@ -798,7 +799,7 @@ export function UploadPage(props: UploadPageProps) {
             >
               {(prof) => (
                 <Text style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}>
-                  {prof().bucket}
+                  {profileSubtitle(prof())}
                 </Text>
               )}
             </If>

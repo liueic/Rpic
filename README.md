@@ -9,6 +9,22 @@
 
 ---
 
+## 界面预览（macOS）
+
+| 上传主页（Liquid Glass 侧栏） | 本地相册（AVIF -96%） |
+| :---: | :---: |
+| ![上传主页](docs/screenshots/macos-upload.png) | ![本地相册](docs/screenshots/macos-gallery.png) |
+
+| 图床配置 · S3 对象存储 | 图床配置 · S.EE |
+| :---: | :---: |
+| ![S3 对象存储](docs/screenshots/macos-storage-s3.png) | ![S.EE](docs/screenshots/macos-storage-see.png) |
+
+| 图床配置 · HTTP POST（NodeImage 预设） | 系统设置 |
+| :---: | :---: |
+| ![HTTP POST](docs/screenshots/macos-storage-http.png) | ![系统设置](docs/screenshots/macos-settings.png) |
+
+---
+
 ## 为什么选择 Rpic？
 
 传统桌面图床工具大多基于 Electron，安装包动辄百余 MB、常驻内存高且界面与操作系统割裂。Rpic 使用 **NSH (`nsh.dev` Hybrid: TSX UI + Rust `rpic-native`)** 与独立 **Rust 核心引擎** 构建，彻底移除 Chromium/WebView，在三端呈现真正贴合系统原生的视觉与性能体验：
@@ -25,17 +41,18 @@
 
 ## 核心特性
 
-### 1. 自定义 S3 对象存储与缓存控制（Apache OpenDAL 驱动）
+### 1. 多 Provider 可插拔存储架构（S3 / S.EE / 通用 HTTP POST）
 
-- **全协议兼容**：基于 `opendal` (`services-s3`)，支持任意 S3 及 S3 兼容对象存储。
-- **7 套开箱预设模板**：内置 **自定义 S3、Cloudflare R2、AWS S3、MinIO / 自建、阿里云 OSS (S3)、腾讯云 COS (S3)、七牛云 Kodo (S3)** 快捷模板。
-- **精细控制与 `Cache-Control` 响应头**：
-  - 支持 Virtual-Host / Path-Style 切换、自定义公开 CDN 域名、URL 处理后缀（如 `?x-oss-process=...`）与一键真实「测试连接」。
-  - 上传对象默认自动写入 `Cache-Control: public, max-age=31536000, immutable`，并在 S3 配置页提供 **「1 年强缓存（推荐）」「7 天缓存」「不设置」** 一键预设及自定义输入，提升 CDN 命中率。
-- **灵活路径模板与哈希变量**：
-  - 默认 `rpic/{year}/{month}/{hash8}_{filename}.{ext}`，支持 `{year}`、`{month}`、`{day}`、`{timestamp}`、`{uuid}`、`{sha256}`、`{sha256_32}`、`{sha256_16}`、`{md5}`、`{md5_16}`、`{hash8}`、`{filename}`、`{ext}`（哈希与日期变量均兼容大写写法）实时预览。
-  - 内置 `YYYY/MM/DD/SHA256(16)`（`{year}/{month}/{day}/{sha256_16}.{ext}`）与 `YYYY/MM/DD/SHA256(32)`（`{year}/{month}/{day}/{sha256_32}.{ext}`）等快捷预设。
-- **系统密钥库加密存储**：`SecretAccessKey` 优先写入操作系统原生密钥库（Windows Credential Manager / macOS Keychain / Linux Secret Service），不以明文暴露。
+Rpic 已将存储层抽象为统一的 `StorageProfile` + `ProviderKind` + `ProviderCapabilities` 架构，所有图床密钥（S3 `SecretAccessKey` / S.EE `API Token` / HTTP `API Key`）均优先存入操作系统原生密钥库（Windows Credential Manager / macOS Keychain / Linux Secret Service），并复用全局 `reqwest::Client` 连接池：
+
+| Provider | 上传 | 云端浏览 | 删除远端 | 连接测试 | 相册索引同步 | 说明 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **S3 对象存储** (`s3`) | ✅ | ✅ | ✅ | ✅ | ✅ | 基于 Apache OpenDAL (`services-s3`)，内置 **Cloudflare R2、AWS S3、MinIO、阿里云 OSS、腾讯云 COS、七牛云 Kodo、自定义 S3** 共 7 套预设；支持 Virtual-Host / Path-Style、自定义 CDN 域名、URL 后缀与 `Cache-Control` 强缓存预设 |
+| **S.EE 官方 API** (`see`) | ✅ | ✅ | ✅ | ✅（只读） | — | 对齐官方 [sdotee/sdk.rs](https://github.com/sdotee/sdk.rs) 规范（`Authorization: <api_key>`）：上传 `POST /file/upload`（可选 `domain` 与 `is_private=1`）、浏览 `GET /files?page=`、删除 `GET /file/delete/{hash}`、只读 `GET /file/domains` 零配额校验 Token 并列出可用域名 |
+| **通用 HTTP POST/PUT** (`http`) | ✅ | — | — | — | — | 适配任意 `multipart/form-data` 上传接口，内置 **NodeImage** 与 **自定义 HTTP POST** 预设；支持自定义请求方法、文件字段名、鉴权 Header 与前缀、动态增删请求头/表单字段（值内可用 `{secret}`），以及点分 JSON 路径提取（如 `links.direct`、`image_id`、`data.0.url`，留空支持纯文本 URL） |
+
+- **灵活路径模板与哈希变量**（S3）：默认 `{year}/{month}/{day}/{md5}.{ext}`，支持 `{year}`、`{month}`、`{day}`、`{timestamp}`、`{uuid}`、`{sha256}`、`{sha256_32}`、`{sha256_16}`、`{md5}`、`{md5_16}`、`{hash8}`、`{filename}`、`{ext}`（哈希与日期变量兼容大写写法）实时预览。
+- **向后兼容**：SQLite `profiles` 表无损迁移（保留全部旧列），旧版扁平 S3 备份 JSON 可自动识别升级；「云端桶」页针对不支持目录列举的图床会自动展示友好提示。
 
 ### 2. 图片压缩引擎 v2：HDR 10-bit 加速、目标体积上限、文字水印与 HEIC 解码
 
@@ -51,6 +68,17 @@
 | **HEIC / HEIF 原生系统解码** | 自动识别 ISOBMFF `heic` / `heix` / `hevc` / `hevx` / `mif1` / `msf1` 文件（精准排除 AVIF），通过操作系统原生解码回退（Windows WIC / macOS `sips` / Linux `heif-convert` 或 `ffmpeg`）无感转码后进入压缩与上传管线，同时支持上传对话框与「本地压缩试跑」 |
 | **16-bit HDR PNG / Ultra HDR / Display P3 ICC** | 保留 16-bit 色深与 `cICP` / `cLLi` / `mDCv` 元数据；自动识别 Google / Adobe Ultra HDR（`hdrgm` XMP）及 Apple ISO Gain Map JPEG；自动提取 PNG/JPEG 中的广色域 ICC 并在 SDR WebP 中封装标准 `VP8X` + `ICCP`，防止偏色发灰 |
 | **HDR 策略可选** | 支持 `preserve`（智能保留，默认）、`passthrough`（原样透传）、`sdr`（显式转 SDR）三档，并提供「本地压缩试跑」即时预览体积节省率 |
+| **零拷贝与单次解码加速** | 不透明图像自动走 RGB 快路径（WebP `from_rgb` + `thread_level = 1`、AVIF `encode_rgb` + `rgb::FromSlice` 零拷贝、JPEG 直传 `as_raw()`、SIMD `Rgb8` 缩放）；两阶段上传在 Phase 1 同一次解码中复用生成 320px 缩略图；`crates/Cargo.toml` 与 `ext/rpic-native/Cargo.toml` 均对编解码依赖开启 dev `opt-level = 3` |
+
+**实测压缩基准**（`1333×2000`，`357 KB` sRGB JPEG，release 模式）：
+
+| 格式 / 参数 | 耗时 | 输出体积 | 节省率 |
+| :--- | :---: | :---: | :---: |
+| JPEG q80 | 21.6 ms | 271 KB | 23.9% |
+| WebP q80 (`method=4`) | 160.9 ms | 123 KB | 65.4% |
+| AVIF q80 (`speed=6`，默认) | 1137.6 ms | 105 KB | 70.5% |
+| AVIF q80 (`speed=9`) | 478.8 ms | 111 KB | 68.9% |
+| AVIF q80 (`speed=10`) | 225.1 ms | 122 KB | 65.7% |
 
 ### 3. 本地相册（Gallery）虚拟化分页与 SHA-256 秒传去重
 
@@ -135,25 +163,26 @@ Rpic/
 ├── crates/                       # 独立 Rust 核心 Workspace（完全与 UI 解耦）
 │   ├── Cargo.toml                # Workspace 成员与 dev/release 编译优化配置
 │   ├── rpic-compress/            # 多格式压缩、EXIF 校正、SIMD 缩放、10-bit HDR AVIF (4:2:0/4:4:4)、目标体积上限、纯 Rust 水印、HEIC 解码、Display P3 WebP ICC
-│   ├── rpic-storage/             # 基于 Apache OpenDAL 的 S3 上传/列举/读取/删除、Cache-Control 与 URL 构建
-│   ├── rpic-gallery/             # SQLite 历史索引、设置与配置表迁移、系统密钥库与本地缩略图缓存
+│   ├── rpic-storage/             # 可插拔多 Provider 存储层（src/s3.rs OpenDAL S3、src/see.rs S.EE、src/http.rs 通用 HTTP POST）
+│   ├── rpic-gallery/             # SQLite 历史索引、多 Provider 配置表无损迁移、系统密钥库与本地缩略图缓存
 │   ├── rpic-core/                # 两阶段并发上传管线、SHA-256 去重与模板、云端浏览/同步、备份恢复、PicList 导入与 Typora HTTP 36677 服务
 │   └── rpic-cli/                 # Typora Custom Command CLI、本地压缩基准测试（含 HDR 色度/体积上限/水印参数）与 SDR/HDR 样图生成器
 ├── ext/
 │   └── rpic-native/              # NSH #[native_module("rpic-native")] 桥接层（含两阶段上传、取消任务、云端浏览与同步导出 API）
 ├── src/
-│   ├── api/rpicApi.ts            # 前端类型定义、S3 预设与原生桥接封装
+│   ├── api/rpicApi.ts            # 前端类型定义、多 Provider 预设（S3 / S.EE / NodeImage / HTTP POST）与原生桥接封装
 │   ├── theme/platformTheme.ts    # Windows Fluent 2 / macOS HIG / Linux GTK 4 响应式 Design Tokens
 │   ├── shell/
-│   │   ├── AppShell.tsx          # 三端原生窗口外壳、5 视图弹簧侧边导航栏与悬浮窗开关
+│   │   ├── AppShell.tsx          # 三端原生窗口外壳、可拖拽侧边栏与悬浮窗开关
 │   │   └── MiniDropWindow.tsx    # 置顶悬浮上传小窗（拖入文件/文件夹/URL + 点击粘贴剪贴板）
-│   ├── ui/                       # Fluent 2 原生质感控件与 Segoe Fluent Icons 图标集
+│   ├── ui/                       # 原生质感控件与图标集（含 macOS SF Symbols）
 │   └── pages/
 │       ├── UploadPage.tsx        # 两阶段可取消上传队列、拖拽/粘贴/文件选择与外链自动复制
 │       ├── GalleryPage.tsx       # NSH 原生虚拟化 <List> 分页相册、多选批量操作、详情抽屉与灯箱
-│       ├── CloudBrowserPage.tsx  # S3 云端存储桶浏览器（目录导航、预览、删除、同步到相册）
-│       ├── StoragePage.tsx       # S3 多配置 CRUD、Cache-Control、SHA-256 路径模板与 PicList 导入
-│       └── SettingsPage.tsx      # 压缩 v2（HDR 4:2:0/4:4:4、体积上限、水印）、开机自启、备份恢复与 S3 双向同步
+│       ├── CloudBrowserPage.tsx  # 云端文件浏览器（支持 S3 与 S.EE；对不支持列举的 HTTP 图床自动降级提示）
+│       ├── StoragePage.tsx       # 多 Provider 配置窗口（S3 / S.EE / HTTP POST 预设、curl 预览与 PicList 导入）
+│       └── SettingsPage.tsx      # 独立设置窗口（压缩 v2、开机自启、Typora 服务、备份恢复与 S3 双向同步）
+├── docs/screenshots/             # macOS AppKit 原生渲染截图
 ├── .cargo/config.toml            # Windows MinGW 编译 quickjs-jit-sys 所需 Windows 10 API 宏
 └── .github/workflows/ci.yml      # Windows / macOS / Linux 三端 CI 测试与发布打包流水线
 ```
@@ -219,6 +248,7 @@ cargo build --manifest-path crates/Cargo.toml -p rpic-cli --release
 `rpic-cli compress` 完整参数：
 - `--format / -f <webp|avif|jpeg|png|original>`：目标输出格式
 - `--quality / -q <1-100>`：有损压缩画质（默认 `80`）
+- `--speed <1-10>`：AVIF 编码速度（默认 `6`；`9` 可提速约 2.4×，`10` 可提速约 5×）
 - `--hdr <preserve|passthrough|sdr>`：HDR 处理策略
 - `--hdr-chroma <420|444>`：10-bit HDR AVIF 色度子采样（`420` 更快更小，`444` 保留完整色度细节）
 - `--max-kb <KB>`：目标文件体积上限（`0` 表示不限制）

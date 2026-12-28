@@ -755,21 +755,24 @@ mod tests {
         let core = RpicCore::open_in(dir.clone(), false).unwrap();
 
         let profile = core
-            .save_profile(S3Profile {
-                id: "p-mp".into(),
-                name: "MP Test".into(),
-                endpoint: "https://s3.example.com".into(),
-                region: "auto".into(),
-                bucket: "images".into(),
-                access_key_id: "ak".into(),
-                secret_access_key: "sk".into(),
-                force_path_style: true,
-                custom_domain: "https://cdn.example.com".into(),
-                path_template: rpic_storage::default_path_template(),
-                url_suffix: String::new(),
-                cache_control: rpic_storage::default_cache_control(),
-                is_default: true,
-            })
+            .save_profile(
+                S3Profile {
+                    id: "p-mp".into(),
+                    name: "MP Test".into(),
+                    endpoint: "https://s3.example.com".into(),
+                    region: "auto".into(),
+                    bucket: "images".into(),
+                    access_key_id: "ak".into(),
+                    secret_access_key: "sk".into(),
+                    force_path_style: true,
+                    custom_domain: "https://cdn.example.com".into(),
+                    path_template: rpic_storage::default_path_template(),
+                    url_suffix: String::new(),
+                    cache_control: rpic_storage::default_cache_control(),
+                    is_default: true,
+                }
+                .into(),
+            )
             .unwrap();
 
         // Pre-seed SHA-256 dedup record so the HTTP multipart pipeline completes end-to-end without real S3 network

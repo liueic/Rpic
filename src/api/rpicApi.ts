@@ -46,36 +46,149 @@ export interface EngineInfo {
   dataDir: string;
 }
 
-export interface S3Profile {
-  id: string;
-  name: string;
-  endpoint: string;
-  region: string;
-  bucket: string;
-  accessKeyId: string;
-  hasSecret: boolean;
-  forcePathStyle: boolean;
-  customDomain: string;
-  pathTemplate: string;
-  urlSuffix: string;
-  cacheControl?: string;
-  isDefault: boolean;
+export type ProviderKind = "s3" | "see" | "http";
+export type HttpMethod = "POST" | "PUT";
+
+export interface ProviderCapabilities {
+  canUpload: boolean;
+  canList: boolean;
+  canDelete: boolean;
+  canRead: boolean;
+  canSyncIndex: boolean;
+  canTestConnection: boolean;
 }
 
-export interface S3ProfileInput {
-  id: string;
-  name: string;
+export interface S3Config {
   endpoint: string;
   region: string;
   bucket: string;
   accessKeyId: string;
-  secretAccessKey: string;
   forcePathStyle: boolean;
   customDomain: string;
+  cacheControl: string;
+}
+
+export interface S3ConfigInput extends S3Config {
+  secretAccessKey: string;
+}
+
+export interface SeeConfig {
+  baseUrl: string;
+  domain: string;
+  isPrivate: boolean;
+}
+
+export interface SeeConfigInput extends SeeConfig {
+  apiToken: string;
+}
+
+export interface HttpConfig {
+  endpoint: string;
+  method: HttpMethod;
+  fileField: string;
+  authHeaderName: string;
+  authHeaderPrefix: string;
+  headers: Record<string, string>;
+  extraFields: Record<string, string>;
+  responseUrlPath: string;
+  responseKeyPath: string;
+  responseSuccessPath: string;
+  responseErrorPath: string;
+}
+
+export interface HttpConfigInput extends HttpConfig {
+  authSecret: string;
+}
+
+export interface StorageProfile {
+  id: string;
+  name: string;
+  provider: ProviderKind;
+  capabilities: ProviderCapabilities;
+  subtitle: string;
+  hasSecret: boolean;
   pathTemplate: string;
   urlSuffix: string;
-  cacheControl?: string;
   isDefault: boolean;
+  s3?: S3Config;
+  see?: SeeConfig;
+  http?: HttpConfig;
+}
+
+export interface StorageProfileInput {
+  id: string;
+  name: string;
+  provider: ProviderKind;
+  pathTemplate: string;
+  urlSuffix: string;
+  isDefault: boolean;
+  s3?: S3ConfigInput;
+  see?: SeeConfigInput;
+  http?: HttpConfigInput;
+}
+
+/** Alias kept for readability in S3-specific code paths. */
+export type S3Profile = StorageProfile;
+export type S3ProfileInput = StorageProfileInput;
+
+export function defaultS3ConfigInput(): S3ConfigInput {
+  return {
+    endpoint: "",
+    region: "us-east-1",
+    bucket: "",
+    accessKeyId: "",
+    secretAccessKey: "",
+    forcePathStyle: true,
+    customDomain: "",
+    cacheControl: DEFAULT_CACHE_CONTROL,
+  };
+}
+
+export const DEFAULT_SEE_BASE_URL = "https://s.ee/api/v1";
+
+export function defaultSeeConfigInput(): SeeConfigInput {
+  return {
+    baseUrl: DEFAULT_SEE_BASE_URL,
+    apiToken: "",
+    domain: "",
+    isPrivate: false,
+  };
+}
+
+export function defaultHttpConfigInput(): HttpConfigInput {
+  return {
+    endpoint: "",
+    method: "POST",
+    fileField: "image",
+    authHeaderName: "X-API-Key",
+    authHeaderPrefix: "",
+    authSecret: "",
+    headers: {},
+    extraFields: {},
+    responseUrlPath: "url",
+    responseKeyPath: "",
+    responseSuccessPath: "success",
+    responseErrorPath: "message",
+  };
+}
+
+export function providerLabel(kind: ProviderKind): string {
+  if (kind === "see") return "S.EE";
+  return kind === "http" ? "HTTP POST" : "S3";
+}
+
+export function profileSubtitle(profile: StorageProfile): string {
+  if (profile.subtitle) return profile.subtitle;
+  if (profile.provider === "s3" && profile.s3?.bucket) return profile.s3.bucket;
+  if (profile.provider === "see") return profile.see?.domain || "s.ee";
+  if (profile.provider === "http" && profile.http?.endpoint) {
+    try {
+      return new URL(profile.http.endpoint).host || "HTTP POST";
+    } catch {
+      return profile.http.endpoint;
+    }
+  }
+  return profile.name;
 }
 
 export interface CompressOptions {
@@ -274,6 +387,52 @@ export const S3_PROVIDER_PRESETS: S3ProviderPreset[] = [
   },
 ];
 
+export interface HttpProviderPreset {
+  id: string;
+  label: string;
+  endpoint: string;
+  method: HttpMethod;
+  fileField: string;
+  authHeaderName: string;
+  authHeaderPrefix: string;
+  responseUrlPath: string;
+  responseKeyPath: string;
+  responseSuccessPath: string;
+  responseErrorPath: string;
+  hint: string;
+}
+
+export const HTTP_PROVIDER_PRESETS: HttpProviderPreset[] = [
+  {
+    id: "nodeimage",
+    label: "NodeImage",
+    endpoint: "https://api.nodeimage.com/api/upload",
+    method: "POST",
+    fileField: "image",
+    authHeaderName: "X-API-Key",
+    authHeaderPrefix: "",
+    responseUrlPath: "links.direct",
+    responseKeyPath: "image_id",
+    responseSuccessPath: "success",
+    responseErrorPath: "message",
+    hint: "NodeSeek 官方图床，使用 X-API-Key 鉴权与 image 表单字段",
+  },
+  {
+    id: "custom-http",
+    label: "自定义 HTTP POST",
+    endpoint: "",
+    method: "POST",
+    fileField: "file",
+    authHeaderName: "Authorization",
+    authHeaderPrefix: "Bearer ",
+    responseUrlPath: "data.url",
+    responseKeyPath: "",
+    responseSuccessPath: "",
+    responseErrorPath: "message",
+    hint: "适用于任意 multipart/form-data 上传接口（如 Lsky Pro、EasyImage、自建 API）",
+  },
+];
+
 export const DEFAULT_SETTINGS: AppSettings = {
   compress: {
     enabled: true,
@@ -309,10 +468,43 @@ export const DEFAULT_SETTINGS: AppSettings = {
 
 export const DEFAULT_APP_SETTINGS: AppSettings = DEFAULT_SETTINGS;
 
-function normalizeProfileInput(profile: S3ProfileInput): S3ProfileInput {
+function normalizeProfileInput(profile: StorageProfileInput): StorageProfileInput {
+  if (profile.provider === "s3") {
+    const s3 = profile.s3 ?? defaultS3ConfigInput();
+    return {
+      ...profile,
+      s3: {
+        ...s3,
+        cacheControl: s3.cacheControl ?? DEFAULT_CACHE_CONTROL,
+      },
+      see: undefined,
+      http: undefined,
+    };
+  }
+  if (profile.provider === "see") {
+    const see = profile.see ?? defaultSeeConfigInput();
+    return {
+      ...profile,
+      s3: undefined,
+      see: {
+        ...see,
+        baseUrl: see.baseUrl.trim() || DEFAULT_SEE_BASE_URL,
+      },
+      http: undefined,
+    };
+  }
+  const http = profile.http ?? defaultHttpConfigInput();
   return {
     ...profile,
-    cacheControl: profile.cacheControl ?? DEFAULT_CACHE_CONTROL,
+    s3: undefined,
+    see: undefined,
+    http: {
+      ...http,
+      method: http.method || "POST",
+      fileField: http.fileField || "image",
+      headers: http.headers ?? {},
+      extraFields: http.extraFields ?? {},
+    },
   };
 }
 
@@ -325,14 +517,14 @@ export const RpicApi = {
     }
   },
 
-  async listProfiles(): Promise<S3Profile[]> {
+  async listProfiles(): Promise<StorageProfile[]> {
     const raw = await RpicEngine.listProfiles();
-    return JSON.parse(raw) as S3Profile[];
+    return JSON.parse(raw) as StorageProfile[];
   },
 
-  async saveProfile(profile: S3ProfileInput): Promise<S3Profile> {
+  async saveProfile(profile: StorageProfileInput): Promise<StorageProfile> {
     const raw = await RpicEngine.saveProfile(JSON.stringify(normalizeProfileInput(profile)));
-    return JSON.parse(raw) as S3Profile;
+    return JSON.parse(raw) as StorageProfile;
   },
 
   async setDefaultProfile(id: string): Promise<void> {
@@ -343,13 +535,13 @@ export const RpicApi = {
     await RpicEngine.deleteProfile(id);
   },
 
-  async testProfile(profile: S3ProfileInput): Promise<string> {
+  async testProfile(profile: StorageProfileInput): Promise<string> {
     return await RpicEngine.testProfile(JSON.stringify(normalizeProfileInput(profile)));
   },
 
-  async importPiclistConfig(pathOrJson: string): Promise<S3Profile[]> {
+  async importPiclistConfig(pathOrJson: string): Promise<StorageProfile[]> {
     const raw = await RpicEngine.importPiclistConfig(pathOrJson);
-    return JSON.parse(raw) as S3Profile[];
+    return JSON.parse(raw) as StorageProfile[];
   },
 
   async loadSettings(): Promise<AppSettings> {
@@ -475,9 +667,10 @@ export const RpicApi = {
   async syncCloudObjectToGallery(
     profileId: string,
     key: string,
-    size: number
+    size: number,
+    publicUrl = ""
   ): Promise<GalleryItem> {
-    const raw = await RpicEngine.syncCloudObjectToGallery(profileId, key, size);
+    const raw = await RpicEngine.syncCloudObjectToGallery(profileId, key, size, publicUrl);
     return JSON.parse(raw) as GalleryItem;
   },
 

@@ -11,12 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::Local;
 use md5::Md5;
 use rpic_compress::{
-    compress_image, generate_thumbnail, sniff_format, CompressOptions, CompressedOutput,
+    compress_image, compress_image_with_thumbnail, sniff_format, CompressOptions, CompressedOutput,
 };
 use rpic_gallery::{AppSettings, GalleryError, GalleryItem, GalleryQuery, GalleryStore};
 use rpic_storage::{
     build_public_url, delete_object, get_object_bytes, list_objects, put_object, test_connection,
-    CloudObject, S3Profile, StorageError,
+    upload_object, CloudObject, S3Profile, StorageError, StorageProfile, UploadRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -29,7 +29,7 @@ const REMOTE_GALLERY_SYNC_KEY: &str = ".rpic-sync/gallery-index.json";
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("尚未配置对象存储，请先在「S3 图床」页面添加配置")]
+    #[error("尚未配置图床，请先在「图床配置」页面添加配置")]
     NoProfile,
     #[error("文件读取失败 ({path}): {message}")]
     Io { path: String, message: String },
@@ -62,12 +62,13 @@ pub struct UploadOutcome {
 #[derive(Debug, Clone)]
 pub struct PreparedUpload {
     pub prepared_id: String,
-    pub profile: S3Profile,
+    pub profile: StorageProfile,
     pub settings: AppSettings,
     pub original_name: String,
     pub stem: String,
     pub orig_format_label: String,
     pub raw_bytes: Vec<u8>,
+    pub thumbnail_bytes: Option<Vec<u8>>,
     pub sha256: String,
     pub compressed: CompressedOutput,
     pub link_format: String,
@@ -116,7 +117,7 @@ struct BackupBundle {
     version: u32,
     exported_at: String,
     settings: AppSettings,
-    profiles: Vec<S3Profile>,
+    profiles: Vec<StorageProfile>,
     uploads: Vec<GalleryItem>,
 }
 
@@ -172,11 +173,11 @@ impl RpicCore {
         &self.store
     }
 
-    pub fn list_profiles(&self) -> Result<Vec<S3Profile>, CoreError> {
+    pub fn list_profiles(&self) -> Result<Vec<StorageProfile>, CoreError> {
         Ok(self.store.list_profiles()?)
     }
 
-    pub fn save_profile(&self, profile: S3Profile) -> Result<S3Profile, CoreError> {
+    pub fn save_profile(&self, profile: StorageProfile) -> Result<StorageProfile, CoreError> {
         let mut p = profile;
         if p.id.trim().is_empty() {
             p.id = Uuid::new_v4().to_string();
@@ -193,11 +194,11 @@ impl RpicCore {
         Ok(self.store.delete_profile(id)?)
     }
 
-    pub async fn test_profile(&self, profile: S3Profile) -> Result<String, CoreError> {
+    pub async fn test_profile(&self, profile: StorageProfile) -> Result<String, CoreError> {
         let mut resolved = profile;
-        if resolved.secret_access_key.is_empty() && !resolved.id.is_empty() {
+        if resolved.secret().is_empty() && !resolved.id.is_empty() {
             if let Some(saved) = self.store.get_profile(&resolved.id)? {
-                resolved.secret_access_key = saved.secret_access_key;
+                resolved.set_secret(saved.secret().to_owned());
             }
         }
         Ok(test_connection(&resolved).await?)
@@ -233,7 +234,7 @@ impl RpicCore {
         result
     }
 
-    fn resolve_profile(&self, profile_id: Option<&str>) -> Result<S3Profile, CoreError> {
+    fn resolve_profile(&self, profile_id: Option<&str>) -> Result<StorageProfile, CoreError> {
         match profile_id.filter(|s| !s.trim().is_empty()) {
             Some(id) => self.store.get_profile(id)?.ok_or(CoreError::NoProfile),
             None => self.store.get_default_profile()?.ok_or(CoreError::NoProfile),
@@ -349,9 +350,9 @@ impl RpicCore {
         let compress_opts = settings.compress.clone();
         let raw_for_compress = raw_bytes.clone();
 
-        // Offload CPU-heavy image decode/resize/encode to Tokio blocking pool
-        let compressed = tokio::task::spawn_blocking(move || {
-            compress_image(&raw_for_compress, &ext_hint_owned, &compress_opts)
+        // Offload CPU-heavy image decode/resize/encode (+ single-pass 320px thumbnail) to Tokio blocking pool
+        let (compressed, thumbnail_bytes) = tokio::task::spawn_blocking(move || {
+            compress_image_with_thumbnail(&raw_for_compress, &ext_hint_owned, &compress_opts, 320)
         })
         .await
         .map_err(|e| CoreError::Io {
@@ -393,6 +394,7 @@ impl RpicCore {
             stem,
             orig_format_label: orig_format_label.to_owned(),
             raw_bytes,
+            thumbnail_bytes,
             sha256,
             compressed,
             link_format,
@@ -432,25 +434,30 @@ impl RpicCore {
             &uploaded_sha256,
             hash8,
         );
+        let filename = object_key
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}.{}" , prepared.stem, prepared.compressed.extension));
 
-        let public_url = put_object(
+        let upload_res = upload_object(
             &prepared.profile,
-            &object_key,
-            prepared.compressed.bytes.clone(),
-            prepared.compressed.mime_type,
+            UploadRequest {
+                key: object_key,
+                filename,
+                bytes: prepared.compressed.bytes.clone(),
+                content_type: prepared.compressed.mime_type.to_owned(),
+            },
         )
         .await?;
+        let object_key = upload_res.object_key;
+        let public_url = upload_res.public_url;
 
         let id = Uuid::new_v4().to_string();
-        let raw_bytes = prepared.raw_bytes;
 
-        // Generate & store 320px WebP thumbnail locally on blocking thread pool (best effort)
-        let thumb_result = tokio::task::spawn_blocking(move || generate_thumbnail(&raw_bytes, 320))
-            .await
-            .ok()
-            .and_then(|r| r.ok());
-
-        let (thumb_path, thumb_uri) = match thumb_result {
+        // Reuse thumbnail produced in Phase 1 (zero second decode of the full image!)
+        let (thumb_path, thumb_uri) = match prepared.thumbnail_bytes {
             Some(thumb_bytes) => match self.store.save_thumbnail(&id, &thumb_bytes) {
                 Ok((p, u)) => (Some(p), Some(u)),
                 Err(_) => (None, None),
@@ -591,13 +598,15 @@ impl RpicCore {
         Ok(delete_object(&profile, key).await?)
     }
 
-    /// Imports an existing cloud S3 object into the local Gallery database (deduplicated by
-    /// `(profile_id, object_key)`).
+    /// Imports an existing cloud object into the local Gallery database (deduplicated by
+    /// `(profile_id, object_key)`). For non-S3 providers (such as S.EE where `key` is a delete
+    /// hash rather than a path), pass `public_url_override` so the stored URL is accurate.
     pub async fn sync_cloud_object_to_gallery(
         &self,
         profile_id: Option<&str>,
         key: &str,
         size: u64,
+        public_url_override: Option<&str>,
     ) -> Result<GalleryItem, CoreError> {
         let profile = self.resolve_profile(profile_id)?;
         let clean_key = key.trim().trim_start_matches('/');
@@ -614,13 +623,22 @@ impl RpicCore {
             return Ok(existing);
         }
 
-        let public_url = build_public_url(&profile, clean_key);
+        let public_url = public_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| build_public_url(&profile, clean_key));
         let original_name = clean_key
             .rsplit('/')
             .find(|s| !s.is_empty())
             .map(percent_decode)
             .unwrap_or_else(|| clean_key.to_owned());
-        let format_label = infer_format_label_from_filename(&original_name);
+        let format_label = infer_format_label_from_filename(
+            public_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&original_name),
+        );
 
         let item = GalleryItem {
             id: Uuid::new_v4().to_string(),
@@ -667,7 +685,7 @@ impl RpicCore {
         let mut profiles = self.store.list_profiles()?;
         if !include_secrets {
             for p in &mut profiles {
-                p.secret_access_key.clear();
+                p.clear_secret();
             }
         }
         let mut uploads = self.store.list_all_uploads()?;
@@ -724,10 +742,11 @@ impl RpicCore {
 
         let mut profiles_imported = 0usize;
         for mut profile in bundle.profiles {
-            if profile.secret_access_key.trim().is_empty() && !profile.id.trim().is_empty() {
+            if profile.secret().trim().is_empty() && !profile.id.trim().is_empty() {
                 if let Some(existing) = self.store.get_profile(&profile.id)? {
-                    if !existing.secret_access_key.is_empty() {
-                        profile.secret_access_key = existing.secret_access_key;
+                    let existing_secret = existing.secret();
+                    if !existing_secret.is_empty() {
+                        profile.set_secret(existing_secret.to_owned());
                     }
                 }
             }
@@ -758,6 +777,11 @@ impl RpicCore {
     ) -> Result<SyncReport, CoreError> {
         let profile = self.resolve_profile(profile_id)?;
         profile.validate()?;
+        if !profile.capabilities().can_sync_index {
+            return Err(CoreError::Storage(StorageError::Unsupported(
+                "当前默认图床不支持云端索引同步，请切换到 S3 兼容图床后再试".into(),
+            )));
+        }
 
         let remote_bytes = get_object_bytes(&profile, REMOTE_GALLERY_SYNC_KEY).await?;
         let remote_items: Vec<GalleryItem> = match remote_bytes {
@@ -818,7 +842,9 @@ impl RpicCore {
             .map_err(|e| CoreError::Import(format!("序列化云端同步索引失败: {e}")))?;
 
         let mut sync_profile = profile;
-        sync_profile.cache_control = "no-cache".to_owned();
+        if let Some(s3) = sync_profile.s3.as_mut() {
+            s3.cache_control = "no-cache".to_owned();
+        }
         put_object(
             &sync_profile,
             REMOTE_GALLERY_SYNC_KEY,
@@ -838,7 +864,7 @@ impl RpicCore {
     /// Imports S3-compatible profiles from a PicList or PicGo `data.json` file path or raw JSON text.
     /// Supports `picBed` entries (`aws-s3`, `s3`, `aws-s3-plist`, `aliyun`, `tcyun`, `qiniu`) as well
     /// as PicList's `uploader.<type>.configList[]` arrays.
-    pub fn import_piclist_config(&self, path_or_json: &str) -> Result<Vec<S3Profile>, CoreError> {
+    pub fn import_piclist_config(&self, path_or_json: &str) -> Result<Vec<StorageProfile>, CoreError> {
         let trimmed = path_or_json.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             return Err(CoreError::Import(
@@ -865,7 +891,7 @@ impl RpicCore {
 
         let mut saved = Vec::with_capacity(parsed.len());
         for profile in parsed {
-            saved.push(self.save_profile(profile)?);
+            saved.push(self.save_profile(profile.into())?);
         }
         Ok(saved)
     }
@@ -1734,21 +1760,24 @@ mod tests {
         let core = RpicCore::open_in(dir.clone(), false).unwrap();
 
         let profile = core
-            .save_profile(S3Profile {
-                id: "p-dedup".into(),
-                name: "Test R2".into(),
-                endpoint: "https://acc.r2.cloudflarestorage.com".into(),
-                region: "auto".into(),
-                bucket: "images".into(),
-                access_key_id: "ak-test".into(),
-                secret_access_key: "sk-test".into(),
-                force_path_style: true,
-                custom_domain: "https://img.example.com".into(),
-                path_template: rpic_storage::default_path_template(),
-                url_suffix: String::new(),
-                cache_control: rpic_storage::default_cache_control(),
-                is_default: true,
-            })
+            .save_profile(
+                S3Profile {
+                    id: "p-dedup".into(),
+                    name: "Test R2".into(),
+                    endpoint: "https://acc.r2.cloudflarestorage.com".into(),
+                    region: "auto".into(),
+                    bucket: "images".into(),
+                    access_key_id: "ak-test".into(),
+                    secret_access_key: "sk-test".into(),
+                    force_path_style: true,
+                    custom_domain: "https://img.example.com".into(),
+                    path_template: rpic_storage::default_path_template(),
+                    url_suffix: String::new(),
+                    cache_control: rpic_storage::default_cache_control(),
+                    is_default: true,
+                }
+                .into(),
+            )
             .unwrap();
 
         let payload = b"sample-image-bytes-for-dedup".to_vec();
@@ -1924,29 +1953,59 @@ mod tests {
         // Expect 6 unique profiles: R2 (deduped between configList and picBed), MinIO, Plist S3, Aliyun, Tcyun, Qiniu
         assert_eq!(imported.len(), 6);
 
-        let r2 = imported.iter().find(|p| p.bucket == "blog-r2").unwrap();
+        let r2 = imported
+            .iter()
+            .find(|p| p.s3.as_ref().is_some_and(|s| s.bucket == "blog-r2"))
+            .unwrap();
         assert_eq!(r2.name, "Cloudflare R2 Primary");
-        assert!(r2.force_path_style);
+        assert!(r2.s3.as_ref().unwrap().force_path_style);
         assert_eq!(r2.path_template, "blog/{year}/{month}/{md5}.{ext}");
 
-        let minio = imported.iter().find(|p| p.bucket == "media").unwrap();
-        assert_eq!(minio.endpoint, "http://127.0.0.1:9000");
-        assert!(minio.force_path_style);
+        let minio = imported
+            .iter()
+            .find(|p| p.s3.as_ref().is_some_and(|s| s.bucket == "media"))
+            .unwrap();
+        assert_eq!(minio.s3.as_ref().unwrap().endpoint, "http://127.0.0.1:9000");
+        assert!(minio.s3.as_ref().unwrap().force_path_style);
         assert_eq!(minio.path_template, "{year}/{filename}.{ext}");
 
-        let plist = imported.iter().find(|p| p.bucket == "plist-bucket").unwrap();
-        assert_eq!(plist.endpoint, "https://s3.us-west-2.amazonaws.com");
+        let plist = imported
+            .iter()
+            .find(|p| p.s3.as_ref().is_some_and(|s| s.bucket == "plist-bucket"))
+            .unwrap();
+        assert_eq!(
+            plist.s3.as_ref().unwrap().endpoint,
+            "https://s3.us-west-2.amazonaws.com"
+        );
 
-        let oss = imported.iter().find(|p| p.bucket == "my-oss").unwrap();
-        assert_eq!(oss.endpoint, "https://oss-cn-hangzhou.aliyuncs.com");
+        let oss = imported
+            .iter()
+            .find(|p| p.s3.as_ref().is_some_and(|s| s.bucket == "my-oss"))
+            .unwrap();
+        assert_eq!(
+            oss.s3.as_ref().unwrap().endpoint,
+            "https://oss-cn-hangzhou.aliyuncs.com"
+        );
         assert_eq!(oss.url_suffix, "?x-oss-process=style/webp");
 
-        let cos = imported.iter().find(|p| p.bucket == "my-cos-1250000001").unwrap();
-        assert_eq!(cos.endpoint, "https://cos.ap-shanghai.myqcloud.com");
+        let cos = imported
+            .iter()
+            .find(|p| p.s3.as_ref().is_some_and(|s| s.bucket == "my-cos-1250000001"))
+            .unwrap();
+        assert_eq!(
+            cos.s3.as_ref().unwrap().endpoint,
+            "https://cos.ap-shanghai.myqcloud.com"
+        );
 
-        let qn = imported.iter().find(|p| p.bucket == "my-qiniu").unwrap();
-        assert_eq!(qn.endpoint, "https://s3.cn-east-1.qiniucs.com");
-        assert_eq!(qn.custom_domain, "https://qn.example.com");
+        let qn = imported
+            .iter()
+            .find(|p| p.s3.as_ref().is_some_and(|s| s.bucket == "my-qiniu"))
+            .unwrap();
+        assert_eq!(
+            qn.s3.as_ref().unwrap().endpoint,
+            "https://s3.cn-east-1.qiniucs.com"
+        );
+        assert_eq!(qn.s3.as_ref().unwrap().custom_domain, "https://qn.example.com");
 
         // Also test importing from a local file path
         let json_file = dir.join("data.json");
@@ -1969,21 +2028,24 @@ mod tests {
         let core = RpicCore::open_in(dir.clone(), false).unwrap();
 
         let profile = core
-            .save_profile(S3Profile {
-                id: "p-prep".into(),
-                name: "Prep S3".into(),
-                endpoint: "https://s3.example.com".into(),
-                region: "us-east-1".into(),
-                bucket: "bucket".into(),
-                access_key_id: "ak".into(),
-                secret_access_key: "sk".into(),
-                force_path_style: true,
-                custom_domain: "https://cdn.example.com".into(),
-                path_template: rpic_storage::default_path_template(),
-                url_suffix: String::new(),
-                cache_control: rpic_storage::default_cache_control(),
-                is_default: true,
-            })
+            .save_profile(
+                S3Profile {
+                    id: "p-prep".into(),
+                    name: "Prep S3".into(),
+                    endpoint: "https://s3.example.com".into(),
+                    region: "us-east-1".into(),
+                    bucket: "bucket".into(),
+                    access_key_id: "ak".into(),
+                    secret_access_key: "sk".into(),
+                    force_path_style: true,
+                    custom_domain: "https://cdn.example.com".into(),
+                    path_template: rpic_storage::default_path_template(),
+                    url_suffix: String::new(),
+                    cache_control: rpic_storage::default_cache_control(),
+                    is_default: true,
+                }
+                .into(),
+            )
             .unwrap();
 
         // Build a small valid PNG in memory
@@ -2016,26 +2078,29 @@ mod tests {
         let core1 = RpicCore::open_in(dir1.clone(), false).unwrap();
 
         let profile = core1
-            .save_profile(S3Profile {
-                id: "p-sync".into(),
-                name: "Cloud S3".into(),
-                endpoint: "https://s3.example.com".into(),
-                region: "auto".into(),
-                bucket: "media".into(),
-                access_key_id: "ak-1".into(),
-                secret_access_key: "super-secret-value".into(),
-                force_path_style: true,
-                custom_domain: "https://cdn.example.com".into(),
-                path_template: rpic_storage::default_path_template(),
-                url_suffix: String::new(),
-                cache_control: "public, max-age=3600".into(),
-                is_default: true,
-            })
+            .save_profile(
+                S3Profile {
+                    id: "p-sync".into(),
+                    name: "Cloud S3".into(),
+                    endpoint: "https://s3.example.com".into(),
+                    region: "auto".into(),
+                    bucket: "media".into(),
+                    access_key_id: "ak-1".into(),
+                    secret_access_key: "super-secret-value".into(),
+                    force_path_style: true,
+                    custom_domain: "https://cdn.example.com".into(),
+                    path_template: rpic_storage::default_path_template(),
+                    url_suffix: String::new(),
+                    cache_control: "public, max-age=3600".into(),
+                    is_default: true,
+                }
+                .into(),
+            )
             .unwrap();
 
         // Sync cloud object into gallery (and verify idempotency)
         let synced = core1
-            .sync_cloud_object_to_gallery(Some(&profile.id), "2026/05/photo.avif", 12345)
+            .sync_cloud_object_to_gallery(Some(&profile.id), "2026/05/photo.avif", 12345, None)
             .await
             .unwrap();
         assert_eq!(synced.public_url, "https://cdn.example.com/2026/05/photo.avif");
@@ -2044,7 +2109,7 @@ mod tests {
         assert_eq!(synced.uploaded_size, 12345);
 
         let synced_again = core1
-            .sync_cloud_object_to_gallery(Some(&profile.id), "2026/05/photo.avif", 12345)
+            .sync_cloud_object_to_gallery(Some(&profile.id), "2026/05/photo.avif", 12345, None)
             .await
             .unwrap();
         assert_eq!(synced_again.id, synced.id);
@@ -2063,21 +2128,24 @@ mod tests {
         // Pre-populate core2 with the same profile id + existing secret, then import backup
         let core2 = RpicCore::open_in(dir2.clone(), false).unwrap();
         core2
-            .save_profile(S3Profile {
-                id: "p-sync".into(),
-                name: "Old Name".into(),
-                endpoint: "https://s3.example.com".into(),
-                region: "auto".into(),
-                bucket: "media".into(),
-                access_key_id: "ak-1".into(),
-                secret_access_key: "existing-local-secret".into(),
-                force_path_style: true,
-                custom_domain: String::new(),
-                path_template: rpic_storage::default_path_template(),
-                url_suffix: String::new(),
-                cache_control: rpic_storage::default_cache_control(),
-                is_default: true,
-            })
+            .save_profile(
+                S3Profile {
+                    id: "p-sync".into(),
+                    name: "Old Name".into(),
+                    endpoint: "https://s3.example.com".into(),
+                    region: "auto".into(),
+                    bucket: "media".into(),
+                    access_key_id: "ak-1".into(),
+                    secret_access_key: "existing-local-secret".into(),
+                    force_path_style: true,
+                    custom_domain: String::new(),
+                    path_template: rpic_storage::default_path_template(),
+                    url_suffix: String::new(),
+                    cache_control: rpic_storage::default_cache_control(),
+                    is_default: true,
+                }
+                .into(),
+            )
             .unwrap();
 
         let import_report = core2
@@ -2090,8 +2158,11 @@ mod tests {
         // Secret from core2 must be preserved even though backup had empty secret
         let restored_profile = core2.store().get_profile("p-sync").unwrap().unwrap();
         assert_eq!(restored_profile.name, "Cloud S3");
-        assert_eq!(restored_profile.cache_control, "public, max-age=3600");
-        assert_eq!(restored_profile.secret_access_key, "existing-local-secret");
+        assert_eq!(
+            restored_profile.s3.as_ref().unwrap().cache_control,
+            "public, max-age=3600"
+        );
+        assert_eq!(restored_profile.secret(), "existing-local-secret");
 
         // Second import skips already-present upload
         let import_again = core2

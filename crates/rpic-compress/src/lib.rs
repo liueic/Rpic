@@ -12,7 +12,7 @@ use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageFormat, RgbaImage};
 use ravif::{Encoder as AvifEncoder, Img};
-use rgb::RGBA8;
+use rgb::FromSlice;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -205,6 +205,27 @@ pub fn compress_image(
     ext_hint: &str,
     opts: &CompressOptions,
 ) -> Result<CompressedOutput, CompressError> {
+    let (out, _) = compress_image_inner(input, ext_hint, opts, None)?;
+    Ok(out)
+}
+
+/// Same as [`compress_image`], but also generates a compact WebP thumbnail in the same decode
+/// pass when possible so upload pipelines do not decode the full source image twice.
+pub fn compress_image_with_thumbnail(
+    input: &[u8],
+    ext_hint: &str,
+    opts: &CompressOptions,
+    thumb_max_edge: u32,
+) -> Result<(CompressedOutput, Option<Vec<u8>>), CompressError> {
+    compress_image_inner(input, ext_hint, opts, Some(thumb_max_edge))
+}
+
+fn compress_image_inner(
+    input: &[u8],
+    ext_hint: &str,
+    opts: &CompressOptions,
+    thumb_max_edge: Option<u32>,
+) -> Result<(CompressedOutput, Option<Vec<u8>>), CompressError> {
     if input.is_empty() {
         return Err(CompressError::EmptyInput);
     }
@@ -215,58 +236,67 @@ pub fn compress_image(
 
     // SVG passthrough
     if orig_ext == "svg" && opts.passthrough_svg {
-        return Ok(CompressedOutput {
-            bytes: input.to_vec(),
-            extension: "svg",
-            format_label: "SVG",
-            mime_type: "image/svg+xml",
-            width: 0,
-            height: 0,
-            original_size,
-            compressed_size: original_size,
-            was_skipped: true,
-            is_hdr_input: false,
-            hdr_preserved: false,
-            hdr_label: None,
-        });
+        return Ok((
+            CompressedOutput {
+                bytes: input.to_vec(),
+                extension: "svg",
+                format_label: "SVG",
+                mime_type: "image/svg+xml",
+                width: 0,
+                height: 0,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: false,
+                hdr_preserved: false,
+                hdr_label: None,
+            },
+            None,
+        ));
     }
 
     // Animated GIF passthrough
     if orig_ext == "gif" && opts.passthrough_animated_gif && is_animated_gif(input) {
         let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
-        return Ok(CompressedOutput {
-            bytes: input.to_vec(),
-            extension: "gif",
-            format_label: "GIF",
-            mime_type: "image/gif",
-            width: w,
-            height: h,
-            original_size,
-            compressed_size: original_size,
-            was_skipped: true,
-            is_hdr_input: false,
-            hdr_preserved: false,
-            hdr_label: None,
-        });
+        return Ok((
+            CompressedOutput {
+                bytes: input.to_vec(),
+                extension: "gif",
+                format_label: "GIF",
+                mime_type: "image/gif",
+                width: w,
+                height: h,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: false,
+                hdr_preserved: false,
+                hdr_label: None,
+            },
+            thumb_max_edge.and_then(|edge| generate_thumbnail(input, edge).ok()),
+        ));
     }
 
     // Compression disabled -> pass through while still reporting dimensions & HDR info
     if !opts.enabled {
         let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
-        return Ok(CompressedOutput {
-            bytes: input.to_vec(),
-            extension: orig_ext,
-            format_label: orig_label,
-            mime_type: orig_mime,
-            width: w,
-            height: h,
-            original_size,
-            compressed_size: original_size,
-            was_skipped: true,
-            is_hdr_input: hdr_info.is_hdr,
-            hdr_preserved: hdr_info.is_hdr,
-            hdr_label: hdr_info.label,
-        });
+        return Ok((
+            CompressedOutput {
+                bytes: input.to_vec(),
+                extension: orig_ext,
+                format_label: orig_label,
+                mime_type: orig_mime,
+                width: w,
+                height: h,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: hdr_info.is_hdr,
+                hdr_preserved: hdr_info.is_hdr,
+                hdr_label: hdr_info.label,
+            },
+            thumb_max_edge.and_then(|edge| generate_thumbnail(input, edge).ok()),
+        ));
     }
 
     let target_bytes = opts
@@ -280,39 +310,45 @@ pub fn compress_image(
         // Explicit HDR passthrough mode: keep bit-for-bit original
         if opts.hdr_mode == HdrMode::Passthrough {
             let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
-            return Ok(CompressedOutput {
-                bytes: input.to_vec(),
-                extension: orig_ext,
-                format_label: orig_label,
-                mime_type: orig_mime,
-                width: w,
-                height: h,
-                original_size,
-                compressed_size: original_size,
-                was_skipped: true,
-                is_hdr_input: true,
-                hdr_preserved: true,
-                hdr_label: hdr_info.label,
-            });
+            return Ok((
+                CompressedOutput {
+                    bytes: input.to_vec(),
+                    extension: orig_ext,
+                    format_label: orig_label,
+                    mime_type: orig_mime,
+                    width: w,
+                    height: h,
+                    original_size,
+                    compressed_size: original_size,
+                    was_skipped: true,
+                    is_hdr_input: true,
+                    hdr_preserved: true,
+                    hdr_label: hdr_info.label,
+                },
+                thumb_max_edge.and_then(|edge| generate_thumbnail(input, edge).ok()),
+            ));
         }
 
         // Ultra HDR JPEG (Gain Map) or already-HDR AVIF: preserve Gain Map / 10-bit PQ container intact
         if hdr_info.has_gain_map || orig_ext == "avif" {
             let (w, h) = image_dims::from_bytes(input).unwrap_or((0, 0));
-            return Ok(CompressedOutput {
-                bytes: input.to_vec(),
-                extension: orig_ext,
-                format_label: orig_label,
-                mime_type: orig_mime,
-                width: w,
-                height: h,
-                original_size,
-                compressed_size: original_size,
-                was_skipped: true,
-                is_hdr_input: true,
-                hdr_preserved: true,
-                hdr_label: hdr_info.label,
-            });
+            return Ok((
+                CompressedOutput {
+                    bytes: input.to_vec(),
+                    extension: orig_ext,
+                    format_label: orig_label,
+                    mime_type: orig_mime,
+                    width: w,
+                    height: h,
+                    original_size,
+                    compressed_size: original_size,
+                    was_skipped: true,
+                    is_hdr_input: true,
+                    hdr_preserved: true,
+                    hdr_label: hdr_info.label,
+                },
+                thumb_max_edge.and_then(|edge| generate_thumbnail(input, edge).ok()),
+            ));
         }
 
         // HDR PNG (e.g. 16-bit BT.2020 PQ/HLG screenshot or Lightroom HDR PNG):
@@ -325,20 +361,23 @@ pub fn compress_image(
                     let use_orig = opts.skip_if_larger && opt_bytes.len() >= original_size;
                     let final_bytes = if use_orig { input.to_vec() } else { opt_bytes };
                     let final_len = final_bytes.len();
-                    return Ok(CompressedOutput {
-                        bytes: final_bytes,
-                        extension: "png",
-                        format_label: "HDR PNG",
-                        mime_type: "image/png",
-                        width: w,
-                        height: h,
-                        original_size,
-                        compressed_size: final_len,
-                        was_skipped: use_orig,
-                        is_hdr_input: true,
-                        hdr_preserved: true,
-                        hdr_label: hdr_info.label,
-                    });
+                    return Ok((
+                        CompressedOutput {
+                            bytes: final_bytes,
+                            extension: "png",
+                            format_label: "HDR PNG",
+                            mime_type: "image/png",
+                            width: w,
+                            height: h,
+                            original_size,
+                            compressed_size: final_len,
+                            was_skipped: use_orig,
+                            is_hdr_input: true,
+                            hdr_preserved: true,
+                            hdr_label: hdr_info.label,
+                        },
+                        thumb_max_edge.and_then(|edge| generate_thumbnail(input, edge).ok()),
+                    ));
                 }
 
                 // Watermarked HDR PNG: preserve 16-bit channel precision and original HDR chunks
@@ -354,20 +393,25 @@ pub fn compress_image(
                 let with_hdr_chunks = hdr::copy_hdr_png_chunks(input, &raw_png);
                 let opt_bytes = hdr::optimize_hdr_png(&with_hdr_chunks, opts.strip_exif)?;
                 let final_len = opt_bytes.len();
-                return Ok(CompressedOutput {
-                    bytes: opt_bytes,
-                    extension: "png",
-                    format_label: "HDR PNG",
-                    mime_type: "image/png",
-                    width: w,
-                    height: h,
-                    original_size,
-                    compressed_size: final_len,
-                    was_skipped: false,
-                    is_hdr_input: true,
-                    hdr_preserved: true,
-                    hdr_label: hdr_info.label,
-                });
+                let thumb = thumb_max_edge
+                    .and_then(|edge| generate_thumbnail_from_image(&img, edge, None).ok());
+                return Ok((
+                    CompressedOutput {
+                        bytes: opt_bytes,
+                        extension: "png",
+                        format_label: "HDR PNG",
+                        mime_type: "image/png",
+                        width: w,
+                        height: h,
+                        original_size,
+                        compressed_size: final_len,
+                        was_skipped: false,
+                        is_hdr_input: true,
+                        hdr_preserved: true,
+                        hdr_label: hdr_info.label,
+                    },
+                    thumb,
+                ));
             }
 
             // Encode true 10-bit HDR AVIF (auto-upgrades WebP/JPEG targets so HDR is never crushed to SDR!)
@@ -391,20 +435,25 @@ pub fn compress_image(
             )?;
             let (out_w, out_h) = final_img.dimensions();
             let out_len = avif_bytes.len();
-            return Ok(CompressedOutput {
-                bytes: avif_bytes,
-                extension: "avif",
-                format_label: "AVIF (10-bit HDR)",
-                mime_type: "image/avif",
-                width: out_w,
-                height: out_h,
-                original_size,
-                compressed_size: out_len,
-                was_skipped: false,
-                is_hdr_input: true,
-                hdr_preserved: true,
-                hdr_label: hdr_info.label,
-            });
+            let thumb = thumb_max_edge
+                .and_then(|edge| generate_thumbnail_from_image(&final_img, edge, None).ok());
+            return Ok((
+                CompressedOutput {
+                    bytes: avif_bytes,
+                    extension: "avif",
+                    format_label: "AVIF (10-bit HDR)",
+                    mime_type: "image/avif",
+                    width: out_w,
+                    height: out_h,
+                    original_size,
+                    compressed_size: out_len,
+                    was_skipped: false,
+                    is_hdr_input: true,
+                    hdr_preserved: true,
+                    hdr_label: hdr_info.label,
+                },
+                thumb,
+            ));
         }
     }
 
@@ -432,11 +481,13 @@ pub fn compress_image(
     };
 
     let quality = opts.quality.clamp(1, 100);
-    let icc_profile = if resolved_target == TargetFormat::Webp {
+    let icc_profile = if resolved_target == TargetFormat::Webp || thumb_max_edge.is_some() {
         extract_icc_profile(input)
     } else {
         None
     };
+    let thumb_icc = icc_profile.as_deref().filter(|p| p.len() <= 16 * 1024);
+
     let (encoded, final_img, did_target_downscale, out_ext, out_label, out_mime) =
         match resolved_target {
             TargetFormat::Webp if opts.lossless_webp => {
@@ -449,7 +500,7 @@ pub fn compress_image(
                     quality,
                     target_bytes,
                     |candidate, q| encode_webp(candidate, q, false, icc_profile.as_deref()),
-                    resize_exact_rgba8,
+                    resize_exact_fast,
                 )?;
                 (bytes, final_img, downscaled, "webp", "WebP", "image/webp")
             }
@@ -460,7 +511,7 @@ pub fn compress_image(
                     quality,
                     target_bytes,
                     |candidate, q| encode_avif(candidate, q, speed),
-                    resize_exact_rgba8,
+                    resize_exact_fast,
                 )?;
                 (bytes, final_img, downscaled, "avif", "AVIF", "image/avif")
             }
@@ -470,7 +521,7 @@ pub fn compress_image(
                     quality,
                     target_bytes,
                     encode_jpeg,
-                    resize_exact_rgba8,
+                    resize_exact_fast,
                 )?;
                 (bytes, final_img, downscaled, "jpg", "JPEG", "image/jpeg")
             }
@@ -480,6 +531,9 @@ pub fn compress_image(
             }
             TargetFormat::Original => unreachable!(),
         };
+
+    let thumb = thumb_max_edge
+        .and_then(|edge| generate_thumbnail_from_image(&final_img, edge, thumb_icc).ok());
 
     if did_target_downscale {
         was_resized = true;
@@ -496,37 +550,43 @@ pub fn compress_image(
         && (same_format || opts.target_format == TargetFormat::Original);
 
     if should_fallback {
-        return Ok(CompressedOutput {
-            bytes: input.to_vec(),
-            extension: orig_ext,
-            format_label: orig_label,
-            mime_type: orig_mime,
-            width: orig_w,
-            height: orig_h,
-            original_size,
-            compressed_size: original_size,
-            was_skipped: true,
-            is_hdr_input: hdr_info.is_hdr,
-            hdr_preserved: hdr_info.is_hdr,
-            hdr_label: hdr_info.label,
-        });
+        return Ok((
+            CompressedOutput {
+                bytes: input.to_vec(),
+                extension: orig_ext,
+                format_label: orig_label,
+                mime_type: orig_mime,
+                width: orig_w,
+                height: orig_h,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: hdr_info.is_hdr,
+                hdr_preserved: hdr_info.is_hdr,
+                hdr_label: hdr_info.label,
+            },
+            thumb,
+        ));
     }
 
     let compressed_size = encoded.len();
-    Ok(CompressedOutput {
-        bytes: encoded,
-        extension: out_ext,
-        format_label: out_label,
-        mime_type: out_mime,
-        width: out_w,
-        height: out_h,
-        original_size,
-        compressed_size,
-        was_skipped: false,
-        is_hdr_input: hdr_info.is_hdr,
-        hdr_preserved: false,
-        hdr_label: hdr_info.label,
-    })
+    Ok((
+        CompressedOutput {
+            bytes: encoded,
+            extension: out_ext,
+            format_label: out_label,
+            mime_type: out_mime,
+            width: out_w,
+            height: out_h,
+            original_size,
+            compressed_size,
+            was_skipped: false,
+            is_hdr_input: hdr_info.is_hdr,
+            hdr_preserved: false,
+            hdr_label: hdr_info.label,
+        },
+        thumb,
+    ))
 }
 
 /// Generates a compact WebP thumbnail (max edge e.g. 320px) for fast offline Gallery previews.
@@ -537,8 +597,21 @@ pub fn generate_thumbnail(input: &[u8], max_edge: u32) -> Result<Vec<u8>, Compre
     let (orig_ext, _, _) = sniff_format(input, "");
     let icc = extract_icc_profile(input).filter(|p| p.len() <= 16 * 1024);
     let img = decode_input_with_exif_orient(input, orig_ext)?;
-    let thumb = maybe_resize(&img, Some(max_edge), Some(max_edge))?.unwrap_or(img);
-    encode_webp(&thumb, 76, false, icc.as_deref())
+    generate_thumbnail_from_image(&img, max_edge, icc.as_deref())
+}
+
+fn generate_thumbnail_from_image(
+    img: &DynamicImage,
+    max_edge: u32,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>, CompressError> {
+    let (w, h) = img.dimensions();
+    if let Some((dst_w, dst_h)) = compute_target_dims(w, h, Some(max_edge), Some(max_edge)) {
+        let thumb = resize_exact_with_filter(img, dst_w, dst_h, FilterType::CatmullRom)?;
+        encode_webp(&thumb, 76, false, icc)
+    } else {
+        encode_webp(img, 76, false, icc)
+    }
 }
 
 fn decode_input_with_exif_orient(input: &[u8], orig_ext: &str) -> Result<DynamicImage, CompressError> {
@@ -720,21 +793,54 @@ fn compute_target_dims(
     ))
 }
 
-fn resize_exact_rgba8(
+fn has_transparent_pixels(img: &DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    match img {
+        DynamicImage::ImageRgba8(rgba) => rgba.chunks_exact(4).any(|px| px[3] < 255),
+        DynamicImage::ImageRgba16(rgba16) => rgba16.chunks_exact(4).any(|px| px[3] < u16::MAX),
+        DynamicImage::ImageLumaA8(la) => la.chunks_exact(2).any(|px| px[1] < 255),
+        DynamicImage::ImageLumaA16(la16) => la16.chunks_exact(2).any(|px| px[1] < u16::MAX),
+        _ => true,
+    }
+}
+
+fn resize_exact_fast(
     img: &DynamicImage,
     dst_w: u32,
     dst_h: u32,
 ) -> Result<DynamicImage, CompressError> {
+    resize_exact_with_filter(img, dst_w, dst_h, FilterType::Lanczos3)
+}
+
+fn resize_exact_with_filter(
+    img: &DynamicImage,
+    dst_w: u32,
+    dst_h: u32,
+    filter: FilterType,
+) -> Result<DynamicImage, CompressError> {
+    let mut resizer = Resizer::new();
+    let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+
+    if !img.color().has_alpha() {
+        let src_rgb = match img {
+            DynamicImage::ImageRgb8(rgb) => DynamicImage::ImageRgb8(rgb.clone()),
+            other => DynamicImage::ImageRgb8(other.to_rgb8()),
+        };
+        let mut dst_rgb = DynamicImage::ImageRgb8(image::RgbImage::new(dst_w, dst_h));
+        resizer
+            .resize(&src_rgb, &mut dst_rgb, &resize_opts)
+            .map_err(|e| CompressError::Resize(e.to_string()))?;
+        return Ok(dst_rgb);
+    }
+
     let src_rgba = img.to_rgba8();
     let src_img = DynamicImage::ImageRgba8(src_rgba);
     let mut dst_img = DynamicImage::ImageRgba8(RgbaImage::new(dst_w, dst_h));
-
-    let mut resizer = Resizer::new();
-    let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
     resizer
         .resize(&src_img, &mut dst_img, &resize_opts)
         .map_err(|e| CompressError::Resize(e.to_string()))?;
-
     Ok(dst_img)
 }
 
@@ -747,7 +853,7 @@ fn maybe_resize(
     let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
         return Ok(None);
     };
-    resize_exact_rgba8(img, dst_w, dst_h).map(Some)
+    resize_exact_fast(img, dst_w, dst_h).map(Some)
 }
 
 fn resize_exact_preserve_depth(
@@ -780,21 +886,58 @@ fn maybe_resize_preserve_depth(
     resize_exact_preserve_depth(img, dst_w, dst_h).map(Some)
 }
 
+fn encode_webp_inner(
+    encoder: &webp::Encoder<'_>,
+    quality: u8,
+    lossless: bool,
+) -> Result<Vec<u8>, CompressError> {
+    if lossless {
+        return Ok(encoder.encode_lossless().to_vec());
+    }
+    if let Ok(mut cfg) = webp::WebPConfig::new() {
+        cfg.lossless = 0;
+        cfg.quality = quality as f32;
+        cfg.thread_level = 1;
+        cfg.method = 4;
+        if let Ok(mem) = encoder.encode_advanced(&cfg) {
+            return Ok(mem.to_vec());
+        }
+    }
+    Ok(encoder.encode(quality as f32).to_vec())
+}
+
 fn encode_webp(
     img: &DynamicImage,
     quality: u8,
     lossless: bool,
     icc_profile: Option<&[u8]>,
 ) -> Result<Vec<u8>, CompressError> {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let encoder = webp::Encoder::from_rgba(&rgba, w, h);
-    let mem = if lossless {
-        encoder.encode_lossless()
+    let (w, h) = img.dimensions();
+    let raw_webp = if !has_transparent_pixels(img) {
+        match img {
+            DynamicImage::ImageRgb8(rgb) => {
+                let encoder = webp::Encoder::from_rgb(rgb.as_raw(), w, h);
+                encode_webp_inner(&encoder, quality, lossless)?
+            }
+            other => {
+                let rgb = other.to_rgb8();
+                let encoder = webp::Encoder::from_rgb(rgb.as_raw(), w, h);
+                encode_webp_inner(&encoder, quality, lossless)?
+            }
+        }
     } else {
-        encoder.encode(quality as f32)
+        match img {
+            DynamicImage::ImageRgba8(rgba) => {
+                let encoder = webp::Encoder::from_rgba(rgba.as_raw(), w, h);
+                encode_webp_inner(&encoder, quality, lossless)?
+            }
+            other => {
+                let rgba = other.to_rgba8();
+                let encoder = webp::Encoder::from_rgba(rgba.as_raw(), w, h);
+                encode_webp_inner(&encoder, quality, lossless)?
+            }
+        }
     };
-    let raw_webp = mem.to_vec();
     if let Some(icc) = icc_profile.filter(|p| !p.is_empty()) {
         mux_webp_with_icc(&raw_webp, icc, w, h)
     } else {
@@ -803,27 +946,74 @@ fn encode_webp(
 }
 
 fn encode_avif(img: &DynamicImage, quality: u8, speed: u8) -> Result<Vec<u8>, CompressError> {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let pixels: Vec<RGBA8> = rgba
-        .chunks_exact(4)
-        .map(|c| RGBA8::new(c[0], c[1], c[2], c[3]))
-        .collect();
-    let buf = Img::new(pixels.as_slice(), w as usize, h as usize);
-    let encoded = AvifEncoder::new()
+    let (w, h) = img.dimensions();
+    let encoder = AvifEncoder::new()
         .with_quality(quality as f32)
         .with_speed(speed)
-        .encode_rgba(buf)
-        .map_err(|e| CompressError::Encode {
-            format: "AVIF",
-            message: e.to_string(),
-        })?;
+        .with_num_threads(None);
+
+    let encoded = if !has_transparent_pixels(img) {
+        match img {
+            DynamicImage::ImageRgb8(rgb) => {
+                let buf = Img::new(rgb.as_raw().as_rgb(), w as usize, h as usize);
+                encoder.encode_rgb(buf)
+            }
+            other => {
+                let rgb = other.to_rgb8();
+                let buf = Img::new(rgb.as_raw().as_rgb(), w as usize, h as usize);
+                encoder.encode_rgb(buf)
+            }
+        }
+    } else {
+        match img {
+            DynamicImage::ImageRgba8(rgba) => {
+                let buf = Img::new(rgba.as_raw().as_rgba(), w as usize, h as usize);
+                encoder.encode_rgba(buf)
+            }
+            other => {
+                let rgba = other.to_rgba8();
+                let buf = Img::new(rgba.as_raw().as_rgba(), w as usize, h as usize);
+                encoder.encode_rgba(buf)
+            }
+        }
+    }
+    .map_err(|e| CompressError::Encode {
+        format: "AVIF",
+        message: e.to_string(),
+    })?;
     Ok(encoded.avif_file)
 }
 
 fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError> {
+    let (w, h) = img.dimensions();
+    let mut out = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, quality);
+    encoder.set_progressive(true);
+
+    if !has_transparent_pixels(img) {
+        match img {
+            DynamicImage::ImageRgb8(rgb) => {
+                encoder
+                    .encode(rgb.as_raw(), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                    .map_err(|e| CompressError::Encode {
+                        format: "JPEG",
+                        message: e.to_string(),
+                    })?;
+            }
+            other => {
+                let rgb = other.to_rgb8();
+                encoder
+                    .encode(rgb.as_raw(), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                    .map_err(|e| CompressError::Encode {
+                        format: "JPEG",
+                        message: e.to_string(),
+                    })?;
+            }
+        }
+        return Ok(out);
+    }
+
     let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in rgba.chunks_exact(4) {
         let a = px[3] as u32;
@@ -838,9 +1028,6 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError
             rgb.push(((px[2] as u32 * a + 255 * inv) / 255) as u8);
         }
     }
-    let mut out = Vec::new();
-    let mut encoder = jpeg_encoder::Encoder::new(&mut out, quality);
-    encoder.set_progressive(true);
     encoder
         .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| CompressError::Encode {

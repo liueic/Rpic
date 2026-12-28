@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use directories::ProjectDirs;
 use rpic_compress::CompressOptions;
-use rpic_storage::S3Profile;
+use rpic_storage::{HttpConfig, ProviderKind, S3Config, SeeConfig, StorageProfile};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -219,6 +219,8 @@ impl GalleryStore {
                 path_template TEXT NOT NULL,
                 url_suffix TEXT NOT NULL DEFAULT '',
                 cache_control TEXT NOT NULL DEFAULT 'public, max-age=31536000, immutable',
+                provider TEXT NOT NULL DEFAULT 's3',
+                config_json TEXT NOT NULL DEFAULT '{}',
                 is_default INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
@@ -234,21 +236,30 @@ impl GalleryStore {
             "#,
         )?;
 
-        let has_cache_control = {
+        let existing_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
+            let mut list = Vec::new();
             for col in cols {
-                if col? == "cache_control" {
-                    found = true;
-                    break;
-                }
+                list.push(col?);
             }
-            found
+            list
         };
-        if !has_cache_control {
+        if !existing_cols.iter().any(|c| c == "cache_control") {
             conn.execute(
                 "ALTER TABLE profiles ADD COLUMN cache_control TEXT NOT NULL DEFAULT 'public, max-age=31536000, immutable'",
+                [],
+            )?;
+        }
+        if !existing_cols.iter().any(|c| c == "provider") {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN provider TEXT NOT NULL DEFAULT 's3'",
+                [],
+            )?;
+        }
+        if !existing_cols.iter().any(|c| c == "config_json") {
+            conn.execute(
+                "ALTER TABLE profiles ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
                 [],
             )?;
         }
@@ -508,37 +519,93 @@ impl GalleryStore {
         Ok(count)
     }
 
-    // ---- S3 Profiles ----
+    // ---- Storage Profiles (S3 / HTTP / future providers) ----
 
-    pub fn list_profiles(&self) -> Result<Vec<S3Profile>, GalleryError> {
+    pub fn list_profiles(&self) -> Result<Vec<StorageProfile>, GalleryError> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT id, name, endpoint, region, bucket, access_key_id,
                    secret_fallback, force_path_style, custom_domain,
-                   path_template, url_suffix, is_default, cache_control
+                   path_template, url_suffix, is_default, cache_control,
+                   provider, config_json
             FROM profiles
             ORDER BY is_default DESC, updated_at DESC
             "#,
         )?;
         let rows = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let endpoint: String = row.get(2)?;
+            let region: String = row.get(3)?;
+            let bucket: String = row.get(4)?;
+            let access_key_id: String = row.get(5)?;
             let secret_fallback: String = row.get(6)?;
+            let force_path_style: bool = row.get::<_, i64>(7)? != 0;
+            let custom_domain: String = row.get(8)?;
+            let path_template: String = row.get(9)?;
+            let url_suffix: String = row.get(10)?;
+            let is_default: bool = row.get::<_, i64>(11)? != 0;
+            let cache_control: String = row.get(12)?;
+            let provider_str: String = row.get(13)?;
+            let config_json: String = row.get(14)?;
+
+            let provider = ProviderKind::from_db_str(&provider_str);
+            let (s3, see, http) = match provider {
+                ProviderKind::S3 => {
+                    let mut cfg = serde_json::from_str::<S3Config>(&config_json)
+                        .ok()
+                        .filter(|c| {
+                            !c.endpoint.is_empty()
+                                || !c.bucket.is_empty()
+                                || !c.access_key_id.is_empty()
+                        })
+                        .unwrap_or_else(|| S3Config {
+                            endpoint,
+                            region,
+                            bucket,
+                            access_key_id,
+                            secret_access_key: String::new(),
+                            force_path_style,
+                            custom_domain,
+                            cache_control: if cache_control.trim().is_empty() {
+                                rpic_storage::default_cache_control()
+                            } else {
+                                cache_control
+                            },
+                        });
+                    cfg.secret_access_key.clear();
+                    (Some(cfg), None, None)
+                }
+                ProviderKind::See => {
+                    let mut cfg = serde_json::from_str::<SeeConfig>(&config_json)
+                        .unwrap_or_default();
+                    cfg.api_token.clear();
+                    (None, Some(cfg), None)
+                }
+                ProviderKind::Http => {
+                    let mut cfg = serde_json::from_str::<HttpConfig>(&config_json)
+                        .unwrap_or_default();
+                    cfg.auth_secret.clear();
+                    (None, None, Some(cfg))
+                }
+            };
+
             Ok((
-                S3Profile {
+                StorageProfile {
                     id,
-                    name: row.get(1)?,
-                    endpoint: row.get(2)?,
-                    region: row.get(3)?,
-                    bucket: row.get(4)?,
-                    access_key_id: row.get(5)?,
-                    secret_access_key: String::new(),
-                    force_path_style: row.get::<_, i64>(7)? != 0,
-                    custom_domain: row.get(8)?,
-                    path_template: row.get(9)?,
-                    url_suffix: row.get(10)?,
-                    cache_control: row.get(12)?,
-                    is_default: row.get::<_, i64>(11)? != 0,
+                    name,
+                    provider,
+                    path_template: if path_template.trim().is_empty() {
+                        rpic_storage::default_path_template()
+                    } else {
+                        path_template
+                    },
+                    url_suffix,
+                    is_default,
+                    s3,
+                    see,
+                    http,
                 },
                 secret_fallback,
             ))
@@ -547,18 +614,19 @@ impl GalleryStore {
         let mut list = Vec::new();
         for r in rows {
             let (mut profile, fallback) = r?;
-            profile.secret_access_key = self.read_secret(&profile.id, &fallback);
+            let secret = self.read_secret(&profile.id, &fallback);
+            profile.set_secret(secret);
             list.push(profile);
         }
         Ok(list)
     }
 
-    pub fn get_profile(&self, id: &str) -> Result<Option<S3Profile>, GalleryError> {
+    pub fn get_profile(&self, id: &str) -> Result<Option<StorageProfile>, GalleryError> {
         let profiles = self.list_profiles()?;
         Ok(profiles.into_iter().find(|p| p.id == id))
     }
 
-    pub fn get_default_profile(&self) -> Result<Option<S3Profile>, GalleryError> {
+    pub fn get_default_profile(&self) -> Result<Option<StorageProfile>, GalleryError> {
         let profiles = self.list_profiles()?;
         if let Some(def) = profiles.iter().find(|p| p.is_default) {
             return Ok(Some(def.clone()));
@@ -566,7 +634,7 @@ impl GalleryStore {
         Ok(profiles.into_iter().next())
     }
 
-    pub fn save_profile(&self, profile: &S3Profile) -> Result<(), GalleryError> {
+    pub fn save_profile(&self, profile: &StorageProfile) -> Result<(), GalleryError> {
         let conn = self.connect()?;
         let existing_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
@@ -577,24 +645,85 @@ impl GalleryStore {
         }
 
         // Preserve existing secret when UI submits blank secret during metadata-only edit
-        let secret_to_store = if profile.secret_access_key.is_empty() {
+        let incoming_secret = profile.secret();
+        let secret_to_store = if incoming_secret.is_empty() {
             self.get_profile(&profile.id)?
-                .map(|p| p.secret_access_key)
+                .map(|p| p.secret().to_owned())
                 .unwrap_or_default()
         } else {
-            profile.secret_access_key.clone()
+            incoming_secret.to_owned()
         };
 
         let fallback = self.write_secret(&profile.id, &secret_to_store);
         let now = Utc::now().to_rfc3339();
+
+        let (endpoint, region, bucket, access_key_id, force_path_style, custom_domain, cache_control, config_json) =
+            match profile.provider {
+                ProviderKind::S3 => {
+                    let mut cfg = profile.s3.clone().unwrap_or_default();
+                    cfg.secret_access_key.clear();
+                    let json = serde_json::to_string(&cfg)?;
+                    (
+                        cfg.endpoint,
+                        cfg.region,
+                        cfg.bucket,
+                        cfg.access_key_id,
+                        if cfg.force_path_style { 1i64 } else { 0i64 },
+                        cfg.custom_domain,
+                        if cfg.cache_control.trim().is_empty() {
+                            rpic_storage::default_cache_control()
+                        } else {
+                            cfg.cache_control
+                        },
+                        json,
+                    )
+                }
+                ProviderKind::See => {
+                    let mut cfg = profile.see.clone().unwrap_or_default();
+                    cfg.api_token.clear();
+                    let json = serde_json::to_string(&cfg)?;
+                    (
+                        cfg.base_url,
+                        String::new(),
+                        cfg.domain,
+                        "Authorization".to_owned(),
+                        0i64,
+                        String::new(),
+                        String::new(),
+                        json,
+                    )
+                }
+                ProviderKind::Http => {
+                    let mut cfg = profile.http.clone().unwrap_or_default();
+                    cfg.auth_secret.clear();
+                    let json = serde_json::to_string(&cfg)?;
+                    (
+                        cfg.endpoint,
+                        String::new(),
+                        String::new(),
+                        cfg.auth_header_name,
+                        0i64,
+                        String::new(),
+                        String::new(),
+                        json,
+                    )
+                }
+            };
+
+        let path_template = if profile.path_template.trim().is_empty() {
+            rpic_storage::default_path_template()
+        } else {
+            profile.path_template.clone()
+        };
 
         conn.execute(
             r#"
             INSERT INTO profiles (
                 id, name, endpoint, region, bucket, access_key_id,
                 secret_fallback, force_path_style, custom_domain,
-                path_template, url_suffix, cache_control, is_default, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                path_template, url_suffix, cache_control, provider, config_json,
+                is_default, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 endpoint = excluded.endpoint,
@@ -607,26 +736,26 @@ impl GalleryStore {
                 path_template = excluded.path_template,
                 url_suffix = excluded.url_suffix,
                 cache_control = excluded.cache_control,
+                provider = excluded.provider,
+                config_json = excluded.config_json,
                 is_default = excluded.is_default,
                 updated_at = excluded.updated_at
             "#,
             params![
                 profile.id,
                 profile.name,
-                profile.endpoint,
-                profile.region,
-                profile.bucket,
-                profile.access_key_id,
+                endpoint,
+                region,
+                bucket,
+                access_key_id,
                 fallback,
-                if profile.force_path_style { 1i64 } else { 0i64 },
-                profile.custom_domain,
-                if profile.path_template.trim().is_empty() {
-                    rpic_storage::default_path_template()
-                } else {
-                    profile.path_template.clone()
-                },
+                force_path_style,
+                custom_domain,
+                path_template,
                 profile.url_suffix,
-                profile.cache_control,
+                cache_control,
+                profile.provider.as_str(),
+                config_json,
                 if make_default { 1i64 } else { 0i64 },
                 now,
             ],
@@ -773,7 +902,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rpic-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
         let store = GalleryStore::open_in(dir.clone(), false).unwrap();
 
-        let p = S3Profile {
+        let p: StorageProfile = rpic_storage::S3Profile {
             id: "s3-1".into(),
             name: "My R2".into(),
             endpoint: "https://acc.r2.cloudflarestorage.com".into(),
@@ -787,20 +916,85 @@ mod tests {
             url_suffix: "".into(),
             cache_control: "public, max-age=86400".into(),
             is_default: true,
-        };
+        }
+        .into();
         store.save_profile(&p).unwrap();
         let list = store.list_profiles().unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].secret_access_key, "sk456");
-        assert_eq!(list[0].cache_control, "public, max-age=86400");
+        assert_eq!(list[0].secret(), "sk456");
         assert_eq!(
-            store.get_profile("s3-1").unwrap().unwrap().cache_control,
+            list[0].s3.as_ref().unwrap().cache_control,
             "public, max-age=86400"
         );
         assert_eq!(
-            store.get_default_profile().unwrap().unwrap().cache_control,
+            store
+                .get_profile("s3-1")
+                .unwrap()
+                .unwrap()
+                .s3
+                .unwrap()
+                .cache_control,
             "public, max-age=86400"
         );
+        assert_eq!(
+            store
+                .get_default_profile()
+                .unwrap()
+                .unwrap()
+                .s3
+                .unwrap()
+                .cache_control,
+            "public, max-age=86400"
+        );
+
+        // Save and reload an HTTP POST provider (NodeImage preset)
+        let http_p = StorageProfile {
+            id: "http-1".into(),
+            name: "NodeImage".into(),
+            provider: ProviderKind::Http,
+            path_template: rpic_storage::default_path_template(),
+            url_suffix: "".into(),
+            is_default: false,
+            s3: None,
+            see: None,
+            http: Some(HttpConfig::nodeimage_preset("ni-api-key")),
+        };
+        store.save_profile(&http_p).unwrap();
+        let reloaded_http = store.get_profile("http-1").unwrap().unwrap();
+        assert_eq!(reloaded_http.provider, ProviderKind::Http);
+        assert_eq!(reloaded_http.secret(), "ni-api-key");
+        assert_eq!(
+            reloaded_http.http.as_ref().unwrap().endpoint,
+            "https://api.nodeimage.com/api/upload"
+        );
+        assert_eq!(
+            reloaded_http.http.as_ref().unwrap().response_url_path,
+            "links.direct"
+        );
+
+        // Save and reload an S.EE provider
+        let see_p = StorageProfile {
+            id: "see-1".into(),
+            name: "S.EE".into(),
+            provider: ProviderKind::See,
+            path_template: rpic_storage::default_path_template(),
+            url_suffix: "".into(),
+            is_default: false,
+            s3: None,
+            see: Some(SeeConfig {
+                base_url: "https://s.ee/api/v1".into(),
+                api_token: "see-secret-token".into(),
+                domain: "i.see.you".into(),
+                is_private: true,
+            }),
+            http: None,
+        };
+        store.save_profile(&see_p).unwrap();
+        let reloaded_see = store.get_profile("see-1").unwrap().unwrap();
+        assert_eq!(reloaded_see.provider, ProviderKind::See);
+        assert_eq!(reloaded_see.secret(), "see-secret-token");
+        assert_eq!(reloaded_see.see.as_ref().unwrap().domain, "i.see.you");
+        assert!(reloaded_see.see.as_ref().unwrap().is_private);
 
         let item = GalleryItem {
             id: "u1".into(),
@@ -942,24 +1136,37 @@ mod tests {
         let profiles = store.list_profiles().unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].id, "legacy-1");
+        assert_eq!(profiles[0].provider, ProviderKind::S3);
         assert_eq!(
-            profiles[0].cache_control,
+            profiles[0].s3.as_ref().unwrap().cache_control,
             rpic_storage::default_cache_control()
         );
 
         // Updating `cache_control` (including clearing it) should persist cleanly.
         let mut updated = profiles[0].clone();
-        updated.cache_control = "public, max-age=600".into();
+        updated.s3.as_mut().unwrap().cache_control = "public, max-age=600".into();
         store.save_profile(&updated).unwrap();
         assert_eq!(
-            store.get_profile("legacy-1").unwrap().unwrap().cache_control,
+            store
+                .get_profile("legacy-1")
+                .unwrap()
+                .unwrap()
+                .s3
+                .unwrap()
+                .cache_control,
             "public, max-age=600"
         );
 
         // Re-opening should be idempotent (no duplicate column error).
         let store2 = GalleryStore::open_in(dir.clone(), false).unwrap();
         assert_eq!(
-            store2.get_default_profile().unwrap().unwrap().cache_control,
+            store2
+                .get_default_profile()
+                .unwrap()
+                .unwrap()
+                .s3
+                .unwrap()
+                .cache_control,
             "public, max-age=600"
         );
 

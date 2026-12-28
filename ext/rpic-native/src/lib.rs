@@ -6,7 +6,7 @@
 
 mod sf_symbol;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
 use std::path::Path;
@@ -19,7 +19,9 @@ use rpic_core::{
     RpicCore,
 };
 use rpic_gallery::{AppSettings, GalleryQuery};
-use rpic_storage::S3Profile;
+use rpic_storage::{
+    HttpConfig, HttpMethod, ProviderCapabilities, ProviderKind, S3Config, SeeConfig, StorageProfile,
+};
 use serde::Serialize;
 use tokio::task::AbortHandle;
 
@@ -90,38 +92,120 @@ struct EngineInfo {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProfileSummary {
-    id: String,
-    name: String,
+struct S3ConfigSummary {
     endpoint: String,
     region: String,
     bucket: String,
     access_key_id: String,
-    has_secret: bool,
     force_path_style: bool,
     custom_domain: String,
-    path_template: String,
-    url_suffix: String,
     cache_control: String,
-    is_default: bool,
 }
 
-impl From<S3Profile> for ProfileSummary {
-    fn from(p: S3Profile) -> Self {
+impl From<S3Config> for S3ConfigSummary {
+    fn from(c: S3Config) -> Self {
+        Self {
+            endpoint: c.endpoint,
+            region: c.region,
+            bucket: c.bucket,
+            access_key_id: c.access_key_id,
+            force_path_style: c.force_path_style,
+            custom_domain: c.custom_domain,
+            cache_control: c.cache_control,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeeConfigSummary {
+    base_url: String,
+    domain: String,
+    is_private: bool,
+}
+
+impl From<SeeConfig> for SeeConfigSummary {
+    fn from(c: SeeConfig) -> Self {
+        Self {
+            base_url: c.base_url,
+            domain: c.domain,
+            is_private: c.is_private,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpConfigSummary {
+    endpoint: String,
+    method: HttpMethod,
+    file_field: String,
+    auth_header_name: String,
+    auth_header_prefix: String,
+    headers: BTreeMap<String, String>,
+    extra_fields: BTreeMap<String, String>,
+    response_url_path: String,
+    response_key_path: String,
+    response_success_path: String,
+    response_error_path: String,
+}
+
+impl From<HttpConfig> for HttpConfigSummary {
+    fn from(c: HttpConfig) -> Self {
+        Self {
+            endpoint: c.endpoint,
+            method: c.method,
+            file_field: c.file_field,
+            auth_header_name: c.auth_header_name,
+            auth_header_prefix: c.auth_header_prefix,
+            headers: c.headers,
+            extra_fields: c.extra_fields,
+            response_url_path: c.response_url_path,
+            response_key_path: c.response_key_path,
+            response_success_path: c.response_success_path,
+            response_error_path: c.response_error_path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileSummary {
+    id: String,
+    name: String,
+    provider: ProviderKind,
+    capabilities: ProviderCapabilities,
+    subtitle: String,
+    has_secret: bool,
+    path_template: String,
+    url_suffix: String,
+    is_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    s3: Option<S3ConfigSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    see: Option<SeeConfigSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http: Option<HttpConfigSummary>,
+}
+
+impl From<StorageProfile> for ProfileSummary {
+    fn from(p: StorageProfile) -> Self {
+        let capabilities = p.capabilities();
+        let subtitle = p.subtitle();
+        let has_secret = !p.secret().is_empty();
         Self {
             id: p.id,
             name: p.name,
-            endpoint: p.endpoint,
-            region: p.region,
-            bucket: p.bucket,
-            access_key_id: p.access_key_id,
-            has_secret: !p.secret_access_key.is_empty(),
-            force_path_style: p.force_path_style,
-            custom_domain: p.custom_domain,
+            provider: p.provider,
+            capabilities,
+            subtitle,
+            has_secret,
             path_template: p.path_template,
             url_suffix: p.url_suffix,
-            cache_control: p.cache_control,
             is_default: p.is_default,
+            s3: p.s3.map(S3ConfigSummary::from),
+            see: p.see.map(SeeConfigSummary::from),
+            http: p.http.map(HttpConfigSummary::from),
         }
     }
 }
@@ -217,10 +301,10 @@ impl RpicEngine {
         .map_err(|e| format!("后台任务异常: {e}"))?
     }
 
-    /// Creates or updates an S3 storage profile. Secret is stored in OS Keychain when available.
+    /// Creates or updates a storage profile (S3 / HTTP). Secret is stored in OS Keychain when available.
     pub async fn save_profile(profile_json: String) -> Result<String, String> {
         blocking(move || {
-            let profile: S3Profile =
+            let profile: StorageProfile =
                 serde_json::from_str(&profile_json).map_err(|e| format!("配置格式无效: {e}"))?;
             let core = RpicCore::open_default().map_err(|e| e.to_string())?;
             let saved = core.save_profile(profile).map_err(|e| e.to_string())?;
@@ -250,9 +334,9 @@ impl RpicEngine {
         .map_err(|e| format!("后台任务异常: {e}"))?
     }
 
-    /// Tests S3 connectivity by writing & deleting a tiny probe object.
+    /// Tests provider connectivity (for S3 writes & deletes a tiny probe object).
     pub async fn test_profile(profile_json: String) -> Result<String, String> {
-        let profile: S3Profile =
+        let profile: StorageProfile =
             serde_json::from_str(&profile_json).map_err(|e| format!("配置格式无效: {e}"))?;
         let core = RpicCore::open_default().map_err(|e| e.to_string())?;
         core.test_profile(profile).await.map_err(|e| e.to_string())
@@ -650,11 +734,12 @@ impl RpicEngine {
             .map_err(|e| e.to_string())
     }
 
-    /// Imports an existing cloud S3 object into the local Gallery database.
+    /// Imports an existing cloud object into the local Gallery database.
     pub async fn sync_cloud_object_to_gallery(
         profile_id: String,
         key: String,
         size: u64,
+        public_url: String,
     ) -> Result<String, String> {
         let core = RpicCore::open_default().map_err(|e| e.to_string())?;
         let pid = if profile_id.trim().is_empty() {
@@ -662,8 +747,13 @@ impl RpicEngine {
         } else {
             Some(profile_id.as_str())
         };
+        let url_override = if public_url.trim().is_empty() {
+            None
+        } else {
+            Some(public_url.as_str())
+        };
         let item = core
-            .sync_cloud_object_to_gallery(pid, &key, size)
+            .sync_cloud_object_to_gallery(pid, &key, size, url_override)
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&item).map_err(|e| e.to_string())

@@ -124,6 +124,12 @@ fn run_compress(args: &[String]) -> ExitCode {
                     opts.quality = v;
                 }
             }
+            "--speed" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<u8>().ok()) {
+                    opts.avif_speed = v;
+                }
+            }
             "--hdr" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -199,6 +205,7 @@ fn run_compress(args: &[String]) -> ExitCode {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let in_hdr = detect_hdr_info(&bytes);
 
+    let started = std::time::Instant::now();
     let out = match compress_image(&bytes, ext, &opts) {
         Ok(o) => o,
         Err(e) => {
@@ -206,6 +213,7 @@ fn run_compress(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let out_hdr = detect_hdr_info(&out.bytes);
     let saved = if out.original_size > 0 {
         ((out.original_size as f64 - out.compressed_size as f64) / out.original_size as f64) * 100.0
@@ -214,7 +222,7 @@ fn run_compress(args: &[String]) -> ExitCode {
     };
 
     println!(
-        "{}: {} ({} bytes, HDR={}) -> {} ({} bytes, {:.1}% saved, HDR preserved={}, out HDR={:?})",
+        "{}: {} ({} bytes, HDR={}) -> {} ({} bytes, {:.1}% saved, {:.1} ms, HDR preserved={}, out HDR={:?})",
         path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
         ext,
         out.original_size,
@@ -222,6 +230,7 @@ fn run_compress(args: &[String]) -> ExitCode {
         out.format_label,
         out.compressed_size,
         saved,
+        elapsed_ms,
         out.hdr_preserved,
         out_hdr.label,
     );

@@ -2174,10 +2174,13 @@ dependencies = [
 name = "rpic-storage"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "opendal",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+ "tokio",
  "uuid",
 ]
 

@@ -1,37 +1,58 @@
 import { Scroll, signal, Text, token, View } from "nsh";
-import { AlertDialog, Button } from "nsh/base";
+import { AlertDialog } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
 import {
   DEFAULT_CACHE_CONTROL,
+  DEFAULT_SEE_BASE_URL,
+  defaultHttpConfigInput,
+  defaultS3ConfigInput,
+  defaultSeeConfigInput,
+  HTTP_PROVIDER_PRESETS,
+  providerLabel,
   RpicApi,
   S3_PROVIDER_PRESETS,
-  type S3Profile,
-  type S3ProfileInput,
+  type HttpConfigInput,
+  type HttpMethod,
+  type HttpProviderPreset,
+  type ProviderKind,
+  type S3ConfigInput,
   type S3ProviderPreset,
+  type SeeConfigInput,
+  type StorageProfile,
+  type StorageProfileInput,
 } from "../api/rpicApi";
-import { getPlatformPalette } from "../theme/platformTheme";
 import {
-  NativeBadge,
   NativeButton,
   NativeChip,
   NativeGroup,
-  NativeGroupRow,
   NativeInfoBar,
   NativePageEnter,
   NativeSectionTitle,
+  NativeSegmentedControl,
   NativeTextBox,
   NativeToggleRow,
 } from "../ui/NativeControls";
 import { NativeIcon } from "../ui/NativeIcon";
 
 export interface StoragePageProps {
-  profiles: () => S3Profile[];
+  profiles: () => StorageProfile[];
   onRefreshProfiles: () => Promise<void>;
   initialProfileId?: () => string;
   initialCreate?: () => boolean;
 }
 
 const DEFAULT_PATH_TEMPLATE = "{year}/{month}/{day}/{md5}.{ext}";
+
+const PROVIDER_OPTIONS: { id: ProviderKind; label: string }[] = [
+  { id: "s3", label: "S3 对象存储" },
+  { id: "see", label: "S.EE" },
+  { id: "http", label: "HTTP POST" },
+];
+
+const HTTP_METHOD_OPTIONS: { id: HttpMethod; label: string }[] = [
+  { id: "POST", label: "POST" },
+  { id: "PUT", label: "PUT" },
+];
 
 const PATH_TEMPLATE_PRESETS: { label: string; template: string }[] = [
   { label: "YYYY/MM/DD/MD5", template: "{year}/{month}/{day}/{md5}.{ext}" },
@@ -51,84 +72,112 @@ const CACHE_CONTROL_PRESETS: { label: string; value: string }[] = [
 
 const MONO_FONT = "ui-monospace, 'SF Mono', Menlo, monospace";
 
-function emptyDraft(): S3ProfileInput {
+interface KvRow {
+  id: number;
+  key: string;
+  value: string;
+}
+
+let nextKvId = 1;
+
+function recordToKvRows(rec?: Record<string, string>): KvRow[] {
+  if (!rec) return [];
+  return Object.entries(rec).map(([key, value]) => ({ id: nextKvId++, key, value }));
+}
+
+function kvRowsToRecord(rows: KvRow[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    const k = row.key.trim();
+    if (k) out[k] = row.value;
+  }
+  return out;
+}
+
+function emptyDraft(provider: ProviderKind = "s3"): StorageProfileInput {
   return {
     id: "",
     name: "",
-    endpoint: "",
-    region: "us-east-1",
-    bucket: "",
-    accessKeyId: "",
-    secretAccessKey: "",
-    forcePathStyle: true,
-    customDomain: "",
+    provider,
     pathTemplate: DEFAULT_PATH_TEMPLATE,
     urlSuffix: "",
-    cacheControl: DEFAULT_CACHE_CONTROL,
     isDefault: false,
+    s3: defaultS3ConfigInput(),
+    see: defaultSeeConfigInput(),
+    http: defaultHttpConfigInput(),
+  };
+}
+
+function profileToDraft(p: StorageProfile): StorageProfileInput {
+  return {
+    id: p.id,
+    name: p.name,
+    provider: p.provider,
+    pathTemplate: p.pathTemplate || DEFAULT_PATH_TEMPLATE,
+    urlSuffix: p.urlSuffix,
+    isDefault: p.isDefault,
+    s3: p.s3
+      ? {
+          ...p.s3,
+          cacheControl: p.s3.cacheControl ?? DEFAULT_CACHE_CONTROL,
+          secretAccessKey: "",
+        }
+      : defaultS3ConfigInput(),
+    see: p.see
+      ? {
+          ...p.see,
+          baseUrl: p.see.baseUrl || DEFAULT_SEE_BASE_URL,
+          apiToken: "",
+        }
+      : defaultSeeConfigInput(),
+    http: p.http
+      ? {
+          ...p.http,
+          headers: { ...(p.http.headers ?? {}) },
+          extraFields: { ...(p.http.extraFields ?? {}) },
+          authSecret: "",
+        }
+      : defaultHttpConfigInput(),
   };
 }
 
 export function StoragePage(props: StoragePageProps) {
   const requestedId = props.initialProfileId?.() ?? "";
   const target = props.profiles().find((p) => p.id === requestedId);
-  // selectedId === "" means "no profile selected"; editing indicates whether the form is shown.
-  const selectedId = signal(props.initialCreate?.() ? "" : target ? target.id : (props.profiles()[0]?.id ?? ""));
-  const creating = signal(Boolean(props.initialCreate?.()) || props.profiles().length === 0);
-  const draftInitial = target ? target : null;
-  const draft = signal<S3ProfileInput>(
-    draftInitial
-      ? {
-          id: draftInitial.id,
-          name: draftInitial.name,
-          endpoint: draftInitial.endpoint,
-          region: draftInitial.region,
-          bucket: draftInitial.bucket,
-          accessKeyId: draftInitial.accessKeyId,
-          secretAccessKey: "",
-          forcePathStyle: draftInitial.forcePathStyle,
-          customDomain: draftInitial.customDomain,
-          pathTemplate: draftInitial.pathTemplate || DEFAULT_PATH_TEMPLATE,
-          urlSuffix: draftInitial.urlSuffix,
-          cacheControl: draftInitial.cacheControl || DEFAULT_CACHE_CONTROL,
-          isDefault: draftInitial.isDefault,
-        }
-      : emptyDraft()
+  const selectedId = signal(
+    props.initialCreate?.() ? "" : target ? target.id : (props.profiles()[0]?.id ?? "")
   );
-  const editingHasSavedSecret = signal(Boolean(draftInitial?.hasSecret));
+  const creating = signal(Boolean(props.initialCreate?.()) || props.profiles().length === 0);
+  const draft = signal<StorageProfileInput>(target ? profileToDraft(target) : emptyDraft("s3"));
+  const headerRows = signal<KvRow[]>(recordToKvRows(target?.http?.headers));
+  const extraFieldRows = signal<KvRow[]>(recordToKvRows(target?.http?.extraFields));
+  const editingHasSavedSecret = signal(Boolean(target?.hasSecret));
   const busy = signal(false);
   const testing = signal(false);
   const importing = signal(false);
   const feedback = signal<{ kind: "info" | "success" | "error"; message: string } | null>(null);
 
   const isEditingForm = () => creating() || selectedId() !== "";
+  const currentS3 = (): S3ConfigInput => draft().s3 ?? defaultS3ConfigInput();
+  const currentSee = (): SeeConfigInput => draft().see ?? defaultSeeConfigInput();
+  const currentHttp = (): HttpConfigInput => draft().http ?? defaultHttpConfigInput();
 
   function startCreate() {
     selectedId.set("");
-    draft.set(emptyDraft());
+    draft.set(emptyDraft("s3"));
+    headerRows.set([]);
+    extraFieldRows.set([]);
     editingHasSavedSecret.set(false);
     feedback.set(null);
     creating.set(true);
   }
 
-  function startEdit(p: S3Profile) {
+  function startEdit(p: StorageProfile) {
     selectedId.set(p.id);
     creating.set(false);
-    draft.set({
-      id: p.id,
-      name: p.name,
-      endpoint: p.endpoint,
-      region: p.region,
-      bucket: p.bucket,
-      accessKeyId: p.accessKeyId,
-      secretAccessKey: "",
-      forcePathStyle: p.forcePathStyle,
-      customDomain: p.customDomain,
-      pathTemplate: p.pathTemplate || DEFAULT_PATH_TEMPLATE,
-      urlSuffix: p.urlSuffix,
-      cacheControl: p.cacheControl ?? DEFAULT_CACHE_CONTROL,
-      isDefault: p.isDefault,
-    });
+    draft.set(profileToDraft(p));
+    headerRows.set(recordToKvRows(p.http?.headers));
+    extraFieldRows.set(recordToKvRows(p.http?.extraFields));
     editingHasSavedSecret.set(p.hasSecret);
     feedback.set(null);
   }
@@ -139,39 +188,164 @@ export function StoragePage(props: StoragePageProps) {
     feedback.set(null);
   }
 
-  function applyPreset(preset: S3ProviderPreset) {
-    draft.update((cur) => ({
-      ...cur,
-      name: cur.name.trim() ? cur.name : preset.label,
-      endpoint: preset.endpointHint,
-      region: preset.regionHint,
-      forcePathStyle: preset.forcePathStyle,
-      customDomain: cur.customDomain.trim() ? cur.customDomain : preset.domainHint,
-    }));
+  function switchProvider(next: ProviderKind) {
+    draft.update((cur) => {
+      const nextName =
+        next === "see" && !cur.name.trim()
+          ? "S.EE"
+          : cur.provider === "see" && cur.name === "S.EE" && next !== "see" && creating()
+            ? ""
+            : cur.name;
+      return {
+        ...cur,
+        provider: next,
+        name: nextName,
+        s3: cur.s3 ?? defaultS3ConfigInput(),
+        see: cur.see ?? defaultSeeConfigInput(),
+        http: cur.http ?? defaultHttpConfigInput(),
+      };
+    });
+    feedback.set(null);
   }
 
-  function updateField<K extends keyof S3ProfileInput>(key: K, val: S3ProfileInput[K]) {
+  function applyS3Preset(preset: S3ProviderPreset) {
+    draft.update((cur) => {
+      const s3 = cur.s3 ?? defaultS3ConfigInput();
+      return {
+        ...cur,
+        name: cur.name.trim() ? cur.name : preset.label,
+        s3: {
+          ...s3,
+          endpoint: preset.endpointHint,
+          region: preset.regionHint,
+          forcePathStyle: preset.forcePathStyle,
+          customDomain: s3.customDomain.trim() ? s3.customDomain : preset.domainHint,
+        },
+      };
+    });
+  }
+
+  function applyHttpPreset(preset: HttpProviderPreset) {
+    draft.update((cur) => {
+      const http = cur.http ?? defaultHttpConfigInput();
+      return {
+        ...cur,
+        name: cur.name.trim() ? cur.name : preset.label,
+        http: {
+          ...http,
+          endpoint: preset.endpoint,
+          method: preset.method,
+          fileField: preset.fileField,
+          authHeaderName: preset.authHeaderName,
+          authHeaderPrefix: preset.authHeaderPrefix,
+          responseUrlPath: preset.responseUrlPath,
+          responseKeyPath: preset.responseKeyPath,
+          responseSuccessPath: preset.responseSuccessPath,
+          responseErrorPath: preset.responseErrorPath,
+        },
+      };
+    });
+  }
+
+  function updateRootField<K extends keyof StorageProfileInput>(
+    key: K,
+    val: StorageProfileInput[K]
+  ) {
     draft.update((cur) => ({ ...cur, [key]: val }));
   }
 
-  async function handleSave(makeDefault: boolean) {
+  function updateS3Field<K extends keyof S3ConfigInput>(key: K, val: S3ConfigInput[K]) {
+    draft.update((cur) => ({
+      ...cur,
+      s3: { ...(cur.s3 ?? defaultS3ConfigInput()), [key]: val },
+    }));
+  }
+
+  function updateSeeField<K extends keyof SeeConfigInput>(key: K, val: SeeConfigInput[K]) {
+    draft.update((cur) => ({
+      ...cur,
+      see: { ...(cur.see ?? defaultSeeConfigInput()), [key]: val },
+    }));
+  }
+
+  function updateHttpField<K extends keyof HttpConfigInput>(key: K, val: HttpConfigInput[K]) {
+    draft.update((cur) => ({
+      ...cur,
+      http: { ...(cur.http ?? defaultHttpConfigInput()), [key]: val },
+    }));
+  }
+
+  function buildPayload(makeDefault = false): StorageProfileInput {
     const d = draft();
+    return {
+      ...d,
+      isDefault: makeDefault || d.isDefault,
+      s3: d.provider === "s3" ? (d.s3 ?? defaultS3ConfigInput()) : undefined,
+      see: d.provider === "see" ? (d.see ?? defaultSeeConfigInput()) : undefined,
+      http:
+        d.provider === "http"
+          ? {
+              ...(d.http ?? defaultHttpConfigInput()),
+              headers: kvRowsToRecord(headerRows()),
+              extraFields: kvRowsToRecord(extraFieldRows()),
+            }
+          : undefined,
+    };
+  }
+
+  async function handleSave(makeDefault: boolean) {
+    const d = buildPayload(makeDefault);
     if (!d.name.trim()) {
-      feedback.set({ kind: "error", message: "请填写配置名称（例如：我的 R2 / 公司 MinIO）" });
+      feedback.set({ kind: "error", message: "请填写配置名称（例如：我的 R2 / NodeImage）" });
       return;
     }
-    if (!d.endpoint.trim() || !d.bucket.trim() || !d.accessKeyId.trim()) {
-      feedback.set({ kind: "error", message: "Endpoint、Bucket 和 AccessKey ID 为必填项" });
-      return;
-    }
-    if (!d.secretAccessKey.trim() && !editingHasSavedSecret()) {
-      feedback.set({ kind: "error", message: "请填写 SecretAccessKey" });
-      return;
+
+    if (d.provider === "s3") {
+      const s3 = d.s3!;
+      if (!s3.endpoint.trim() || !s3.bucket.trim() || !s3.accessKeyId.trim()) {
+        feedback.set({ kind: "error", message: "Endpoint、Bucket 和 AccessKey ID 为必填项" });
+        return;
+      }
+      if (!s3.secretAccessKey.trim() && !editingHasSavedSecret()) {
+        feedback.set({ kind: "error", message: "请填写 SecretAccessKey" });
+        return;
+      }
+    } else if (d.provider === "see") {
+      const see = d.see!;
+      if (!see.apiToken.trim() && !editingHasSavedSecret()) {
+        feedback.set({ kind: "error", message: "请填写 S.EE API Token" });
+        return;
+      }
+      if (see.baseUrl.trim() && !/^https?:\/\//i.test(see.baseUrl.trim())) {
+        feedback.set({ kind: "error", message: "S.EE API 地址必须以 http:// 或 https:// 开头" });
+        return;
+      }
+    } else {
+      const http = d.http!;
+      if (!http.endpoint.trim()) {
+        feedback.set({ kind: "error", message: "请填写上传接口 URL" });
+        return;
+      }
+      if (!/^https?:\/\//i.test(http.endpoint.trim())) {
+        feedback.set({ kind: "error", message: "上传接口 URL 必须以 http:// 或 https:// 开头" });
+        return;
+      }
+      if (!http.fileField.trim()) {
+        feedback.set({ kind: "error", message: "请填写 multipart 文件字段名（例如 image 或 file）" });
+        return;
+      }
+      if (http.authHeaderName.trim() && !http.authSecret.trim() && !editingHasSavedSecret()) {
+        feedback.set({
+          kind: "error",
+          message: `已设置鉴权 Header「${http.authHeaderName.trim()}」，请填写 API Key / Token`,
+        });
+        return;
+      }
     }
 
     busy.set(true);
     try {
-      const saved = await RpicApi.saveProfile({ ...d, isDefault: makeDefault || d.isDefault });
+      const saved = await RpicApi.saveProfile(d);
       await props.onRefreshProfiles();
       const savedId = saved?.id || d.id;
       const current = props.profiles().find((p) => p.id === savedId);
@@ -182,7 +356,7 @@ export function StoragePage(props: StoragePageProps) {
       }
       feedback.set({
         kind: "success",
-        message: `已保存 S3 配置「${d.name}」（Secret 已加密存入系统凭据库）`,
+        message: `已保存 ${providerLabel(d.provider)} 配置「${d.name}」（密钥已加密存入系统凭据库）`,
       });
     } catch (err) {
       feedback.set({ kind: "error", message: String(err) });
@@ -193,9 +367,15 @@ export function StoragePage(props: StoragePageProps) {
 
   async function handleTestConnection() {
     testing.set(true);
-    feedback.set({ kind: "info", message: "正在向目标存储桶写入并清理探测文件…" });
+    feedback.set({
+      kind: "info",
+      message:
+        draft().provider === "see"
+          ? "正在通过只读域名接口校验 S.EE API Token…"
+          : "正在向目标存储桶写入并清理探测文件…",
+    });
     try {
-      const msg = await RpicApi.testProfile(draft());
+      const msg = await RpicApi.testProfile(buildPayload(false));
       feedback.set({ kind: "success", message: msg });
     } catch (err) {
       feedback.set({ kind: "error", message: String(err) });
@@ -204,7 +384,7 @@ export function StoragePage(props: StoragePageProps) {
     }
   }
 
-  async function handleSetDefault(p: S3Profile) {
+  async function handleSetDefault(p: StorageProfile) {
     try {
       await RpicApi.setDefaultProfile(p.id);
       await props.onRefreshProfiles();
@@ -214,11 +394,11 @@ export function StoragePage(props: StoragePageProps) {
     }
   }
 
-  async function confirmDelete(p: S3Profile) {
+  async function confirmDelete(p: StorageProfile) {
     try {
       const res = await AlertDialog.show({
         title: `删除图床配置「${p.name}」？`,
-        description: "仅移除本地配置与已保存的凭据，不会删除云端存储桶中的图片。",
+        description: "仅移除本地配置与已保存的凭据，不会删除远端图床中的图片。",
         actions: [
           { id: "cancel", label: "取消", role: "cancel" },
           { id: "delete", label: "删除", role: "destructive" },
@@ -226,7 +406,7 @@ export function StoragePage(props: StoragePageProps) {
       });
       if (res.action !== "delete") return;
     } catch {
-      // If the system dialog is unavailable, fall back to direct deletion like before.
+      // Fallback to direct delete when native dialog is unavailable.
     }
 
     try {
@@ -246,12 +426,7 @@ export function StoragePage(props: StoragePageProps) {
     try {
       const path = await FileDialog.openFile({
         title: "选择 PicList / PicGo 配置文件 (data.json)",
-        filters: [
-          {
-            name: "PicList / PicGo 配置 (JSON)",
-            extensions: ["json"],
-          },
-        ],
+        filters: [{ name: "PicList / PicGo 配置 (JSON)", extensions: ["json"] }],
       });
       if (!path) return;
       importing.set(true);
@@ -267,7 +442,7 @@ export function StoragePage(props: StoragePageProps) {
         if (imported[0]) startEdit(imported[0]);
         feedback.set({
           kind: "success",
-          message: `已成功从 PicList / PicGo 导入 ${imported.length} 个 S3 配置：${names}`,
+          message: `已成功从 PicList / PicGo 导入 ${imported.length} 个配置：${names}`,
         });
       }
     } catch (err) {
@@ -280,13 +455,43 @@ export function StoragePage(props: StoragePageProps) {
   const previewKey = () =>
     RpicApi.previewPathTemplate(draft().pathTemplate || DEFAULT_PATH_TEMPLATE, "screenshot", "webp");
 
-  const selectedProfile = (): S3Profile | undefined =>
+  const selectedProfile = (): StorageProfile | undefined =>
     props.profiles().find((p) => p.id === selectedId());
 
-  const canSetDefaultSelected = (): boolean => {
-    const cur = selectedProfile();
-    return Boolean(cur && !cur.isDefault && !creating());
+  const curlPreview = () => {
+    const h = currentHttp();
+    const method = h.method || "POST";
+    const endpoint = h.endpoint.trim() || "https://api.example.com/api/upload";
+    const authHeader = h.authHeaderName.trim();
+    const parts = [`curl -X ${method} "${endpoint}"`];
+    if (authHeader) {
+      parts.push(`-H "${authHeader}: ${h.authHeaderPrefix}<Key>"`);
+    }
+    for (const row of headerRows()) {
+      if (row.key.trim()) parts.push(`-H "${row.key.trim()}: ${row.value}"`);
+    }
+    for (const row of extraFieldRows()) {
+      if (row.key.trim()) parts.push(`-F "${row.key.trim()}=${row.value}"`);
+    }
+    parts.push(`-F "${h.fileField.trim() || "image"}=@/path/to/image.webp"`);
+    return parts.join(" \\\n  ");
   };
+
+  function addKvRow(target: typeof headerRows) {
+    target.update((prev) => [...prev, { id: nextKvId++, key: "", value: "" }]);
+  }
+
+  function updateKvRow(
+    target: typeof headerRows,
+    id: number,
+    patch: Partial<Pick<KvRow, "key" | "value">>
+  ) {
+    target.update((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  }
+
+  function removeKvRow(target: typeof headerRows, id: number) {
+    target.update((prev) => prev.filter((r) => r.id !== id));
+  }
 
   return (
     <NativePageEnter>
@@ -312,7 +517,16 @@ export function StoragePage(props: StoragePageProps) {
             paddingBottom: 12,
           }}
         >
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+            }}
+          >
             <Each of={props.profiles()} key={(p) => p.id}>
               {(pr) => {
                 const active = () => !creating() && selectedId() === pr().id;
@@ -330,7 +544,7 @@ export function StoragePage(props: StoragePageProps) {
               variant="subtle"
               icon="add"
               label="新建配置"
-              accessibilityLabel="新建 S3 配置"
+              accessibilityLabel="新建图床配置"
               onPress={startCreate}
               style={{ height: 24, paddingHorizontal: 6 }}
             />
@@ -348,13 +562,23 @@ export function StoragePage(props: StoragePageProps) {
         <If
           when={isEditingForm()}
           else={
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 28, gap: 10 }}>
+            <View
+              style={{
+                flex: 1,
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 28,
+                gap: 10,
+              }}
+            >
               <NativeIcon name="cloud" size={36} color={token("muted-foreground")} />
               <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground") }}>
-                {props.profiles().length > 0 ? "选择上方图床进行编辑，或新建配置" : "尚未添加 S3 图床"}
+                {props.profiles().length > 0
+                  ? "选择上方图床进行编辑，或新建配置"
+                  : "尚未添加图床配置"}
               </Text>
               <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-                支持 AWS S3、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS 及任意 S3 兼容存储
+                支持 S3 兼容对象存储（R2 / AWS / MinIO / OSS / COS）、S.EE 官方 API 与通用 HTTP POST 接口
               </Text>
               <View style={{ marginTop: 6 }}>
                 <NativeButton
@@ -367,7 +591,11 @@ export function StoragePage(props: StoragePageProps) {
               <If when={feedback()}>
                 {(fb) => (
                   <View style={{ maxWidth: 460, marginTop: 8 }}>
-                    <NativeInfoBar kind={fb().kind} message={fb().message} onDismiss={() => feedback.set(null)} />
+                    <NativeInfoBar
+                      kind={fb().kind}
+                      message={fb().message}
+                      onDismiss={() => feedback.set(null)}
+                    />
                   </View>
                 )}
               </If>
@@ -389,7 +617,9 @@ export function StoragePage(props: StoragePageProps) {
             >
               <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                 <Text style={{ fontSize: 17, fontWeight: "600", color: token("foreground") }}>
-                  {creating() ? "新建 S3 配置" : `编辑「${draft().name}」`}
+                  {creating()
+                    ? `新建 ${providerLabel(draft().provider)} 配置`
+                    : `编辑「${draft().name}」`}
                 </Text>
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
@@ -406,14 +636,16 @@ export function StoragePage(props: StoragePageProps) {
                     style={{ height: 26 }}
                   />
                 </If>
-                <NativeButton
-                  variant="subtle"
-                  icon="plug"
-                  label={testing() ? "测试中…" : "测试连接"}
-                  disabled={testing() || busy()}
-                  onPress={() => void handleTestConnection()}
-                  style={{ height: 26 }}
-                />
+                <If when={draft().provider === "s3" || draft().provider === "see"}>
+                  <NativeButton
+                    variant="subtle"
+                    icon="plug"
+                    label={testing() ? "测试中…" : "测试连接"}
+                    disabled={testing() || busy()}
+                    onPress={() => void handleTestConnection()}
+                    style={{ height: 26 }}
+                  />
+                </If>
                 <NativeButton
                   variant="accent"
                   label={busy() ? "保存中…" : "保存"}
@@ -424,159 +656,588 @@ export function StoragePage(props: StoragePageProps) {
               </View>
             </View>
 
-            <Scroll style={{ flex: 1 }} contentStyle={{ paddingHorizontal: 24, paddingTop: 2, paddingBottom: 24 }}>
+            <Scroll
+              style={{ flex: 1 }}
+              contentStyle={{ paddingHorizontal: 24, paddingTop: 2, paddingBottom: 24 }}
+            >
               <If when={feedback()}>
                 {(fb) => (
                   <View style={{ marginBottom: 8 }}>
-                    <NativeInfoBar kind={fb().kind} message={fb().message} onDismiss={() => feedback.set(null)} />
+                    <NativeInfoBar
+                      kind={fb().kind}
+                      message={fb().message}
+                      onDismiss={() => feedback.set(null)}
+                    />
                   </View>
                 )}
               </If>
 
-              {/* macOS form convention: right-aligned labels + left-aligned controls */}
-              <NativeSectionTitle title="连接与凭据" />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8, marginTop: 2 }}>
-                <Each of={S3_PROVIDER_PRESETS} key={(p) => p.id}>
-                  {(preset) => (
-                    <NativeChip
-                      compact
-                      label={preset().label}
-                      active={draft().endpoint === preset().endpointHint && draft().region === preset().regionHint}
-                      onPress={() => applyPreset(preset())}
-                    />
-                  )}
-                </Each>
-              </View>
-
-              <NativeGroup>
-                <View style={{ paddingHorizontal: 14, paddingVertical: 11, backgroundColor: token("card"), gap: 8 }}>
-                  <NativeTextBox
-                    label="名称："
-                    labelWidth={124}
-                    placeholder="例如：博客图床"
-                    value={draft().name}
-                    onChange={(v) => updateField("name", v)}
-                  />
-                  <NativeTextBox
-                    label="Endpoint："
-                    labelWidth={124}
-                    placeholder="https://<account>.r2.cloudflarestorage.com"
-                    value={draft().endpoint}
-                    onChange={(v) => updateField("endpoint", v)}
-                  />
-                  <View style={{ flexDirection: "row", gap: 10, alignItems: "flex-start" }}>
-                    <NativeTextBox
-                      label="Region："
-                      labelWidth={124}
-                      placeholder="auto / us-east-1"
-                      value={draft().region}
-                      onChange={(v) => updateField("region", v)}
-                      style={{ flex: 1 }}
-                    />
-                  </View>
-                  <NativeTextBox
-                    label="存储桶："
-                    labelWidth={124}
-                    placeholder="Bucket 名称，例如 my-images"
-                    value={draft().bucket}
-                    onChange={(v) => updateField("bucket", v)}
-                  />
-                  <NativeTextBox
-                    label="Access Key："
-                    labelWidth={124}
-                    placeholder="Access Key ID"
-                    value={draft().accessKeyId}
-                    onChange={(v) => updateField("accessKeyId", v)}
-                  />
-                  <NativeTextBox
-                    label="Secret："
-                    labelWidth={124}
-                    placeholder={editingHasSavedSecret() ? "已保存在系统钥匙串，留空保持不变" : "Secret Access Key"}
-                    masked
-                    value={draft().secretAccessKey}
-                    onChange={(v) => updateField("secretAccessKey", v)}
-                  />
-                </View>
-                <NativeToggleRow
-                  title="使用 Path-Style 访问路径"
-                  description="使用 endpoint/bucket/key 格式；MinIO、R2 与自建 S3 推荐开启"
-                  checked={draft().forcePathStyle}
-                  onChange={(v) => updateField("forcePathStyle", v)}
+              {/* Provider selector */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  marginBottom: 10,
+                }}
+              >
+                <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
+                  图床提供方式
+                </Text>
+                <NativeSegmentedControl
+                  options={PROVIDER_OPTIONS}
+                  value={draft().provider}
+                  segmentWidth={96}
+                  onChange={switchProvider}
                 />
-              </NativeGroup>
-
-              <NativeSectionTitle title="外链与路径" />
-              <NativeGroup>
-                <View style={{ paddingHorizontal: 14, paddingVertical: 11, backgroundColor: token("card"), gap: 8 }}>
-                  <NativeTextBox
-                    label="自定义域名："
-                    labelWidth={124}
-                    placeholder="可选，如 https://img.example.com"
-                    value={draft().customDomain}
-                    onChange={(v) => updateField("customDomain", v)}
-                  />
-                  <NativeTextBox
-                    label="URL 后缀："
-                    labelWidth={124}
-                    placeholder="可选，如 ?imageView2/0"
-                    value={draft().urlSuffix}
-                    onChange={(v) => updateField("urlSuffix", v)}
-                  />
-                  <NativeTextBox
-                    label="路径模板："
-                    labelWidth={124}
-                    hint="变量：{year} {month} {day} {md5} {md5_16} {sha256_16} {uuid} {timestamp} {ext}"
-                    value={draft().pathTemplate}
-                    onChange={(v) => updateField("pathTemplate", v)}
-                  />
-                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, paddingTop: 2 }}>
-                    <Text style={{ width: 124, fontSize: 13, color: token("foreground"), textAlign: "right" }}>
-                      预览：
-                    </Text>
-                    <Text style={{ flex: 1, fontSize: 11.5, fontFamily: MONO_FONT, color: token("muted-foreground"), marginTop: 1 }}>
-                      {previewKey()}
-                    </Text>
-                  </View>
-                </View>
-              </NativeGroup>
-
-              <View style={{ marginTop: 10, flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
-                  {(preset) => (
-                    <NativeChip
-                      compact
-                      label={preset().label}
-                      active={(draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template}
-                      onPress={() => updateField("pathTemplate", preset().template)}
-                    />
-                  )}
-                </Each>
               </View>
 
-              <NativeSectionTitle title="缓存策略" />
-              <NativeGroup>
-                <View style={{ paddingHorizontal: 14, paddingVertical: 11, backgroundColor: token("card"), gap: 8 }}>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    <Each of={CACHE_CONTROL_PRESETS} key={(p) => p.label}>
+              {/* ---- S3 Provider Form ---- */}
+              <If when={draft().provider === "s3"}>
+                <View>
+                  <NativeSectionTitle title="连接与凭据" />
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8, marginTop: 2 }}>
+                    <Each of={S3_PROVIDER_PRESETS} key={(p) => p.id}>
                       {(preset) => (
                         <NativeChip
                           compact
                           label={preset().label}
-                          active={draft().cacheControl === preset().value}
-                          onPress={() => updateField("cacheControl", preset().value)}
+                          active={
+                            currentS3().endpoint === preset().endpointHint &&
+                            currentS3().region === preset().regionHint
+                          }
+                          onPress={() => applyS3Preset(preset())}
                         />
                       )}
                     </Each>
                   </View>
-                  <NativeTextBox
-                    label="Cache-Control："
-                    labelWidth={124}
-                    placeholder="public, max-age=31536000, immutable"
-                    value={draft().cacheControl ?? ""}
-                    onChange={(v) => updateField("cacheControl", v)}
-                  />
+
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="名称："
+                        labelWidth={124}
+                        placeholder="例如：博客图床"
+                        value={draft().name}
+                        onChange={(v) => updateRootField("name", v)}
+                      />
+                      <NativeTextBox
+                        label="Endpoint："
+                        labelWidth={124}
+                        placeholder="https://<account>.r2.cloudflarestorage.com"
+                        value={currentS3().endpoint}
+                        onChange={(v) => updateS3Field("endpoint", v)}
+                      />
+                      <NativeTextBox
+                        label="Region："
+                        labelWidth={124}
+                        placeholder="auto / us-east-1"
+                        value={currentS3().region}
+                        onChange={(v) => updateS3Field("region", v)}
+                      />
+                      <NativeTextBox
+                        label="存储桶："
+                        labelWidth={124}
+                        placeholder="Bucket 名称，例如 my-images"
+                        value={currentS3().bucket}
+                        onChange={(v) => updateS3Field("bucket", v)}
+                      />
+                      <NativeTextBox
+                        label="Access Key："
+                        labelWidth={124}
+                        placeholder="Access Key ID"
+                        value={currentS3().accessKeyId}
+                        onChange={(v) => updateS3Field("accessKeyId", v)}
+                      />
+                      <NativeTextBox
+                        label="Secret："
+                        labelWidth={124}
+                        placeholder={
+                          editingHasSavedSecret()
+                            ? "已保存在系统钥匙串，留空保持不变"
+                            : "Secret Access Key"
+                        }
+                        masked
+                        value={currentS3().secretAccessKey}
+                        onChange={(v) => updateS3Field("secretAccessKey", v)}
+                      />
+                    </View>
+                    <NativeToggleRow
+                      title="使用 Path-Style 访问路径"
+                      description="使用 endpoint/bucket/key 格式；MinIO、R2 与自建 S3 推荐开启"
+                      checked={currentS3().forcePathStyle}
+                      onChange={(v) => updateS3Field("forcePathStyle", v)}
+                    />
+                  </NativeGroup>
+
+                  <NativeSectionTitle title="外链与路径" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="自定义域名："
+                        labelWidth={124}
+                        placeholder="可选，如 https://img.example.com"
+                        value={currentS3().customDomain}
+                        onChange={(v) => updateS3Field("customDomain", v)}
+                      />
+                      <NativeTextBox
+                        label="URL 后缀："
+                        labelWidth={124}
+                        placeholder="可选，如 ?imageView2/0"
+                        value={draft().urlSuffix}
+                        onChange={(v) => updateRootField("urlSuffix", v)}
+                      />
+                      <NativeTextBox
+                        label="路径模板："
+                        labelWidth={124}
+                        hint="变量：{year} {month} {day} {md5} {md5_16} {sha256_16} {uuid} {timestamp} {ext}"
+                        value={draft().pathTemplate}
+                        onChange={(v) => updateRootField("pathTemplate", v)}
+                      />
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "flex-start",
+                          gap: 10,
+                          paddingTop: 2,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            width: 124,
+                            fontSize: 13,
+                            color: token("foreground"),
+                            textAlign: "right",
+                          }}
+                        >
+                          预览：
+                        </Text>
+                        <Text
+                          style={{
+                            flex: 1,
+                            fontSize: 11.5,
+                            fontFamily: MONO_FONT,
+                            color: token("muted-foreground"),
+                            marginTop: 1,
+                          }}
+                        >
+                          {previewKey()}
+                        </Text>
+                      </View>
+                    </View>
+                  </NativeGroup>
+
+                  <View style={{ marginTop: 10, flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
+                      {(preset) => (
+                        <NativeChip
+                          compact
+                          label={preset().label}
+                          active={
+                            (draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template
+                          }
+                          onPress={() => updateRootField("pathTemplate", preset().template)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+
+                  <NativeSectionTitle title="缓存策略" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                        <Each of={CACHE_CONTROL_PRESETS} key={(p) => p.label}>
+                          {(preset) => (
+                            <NativeChip
+                              compact
+                              label={preset().label}
+                              active={currentS3().cacheControl === preset().value}
+                              onPress={() => updateS3Field("cacheControl", preset().value)}
+                            />
+                          )}
+                        </Each>
+                      </View>
+                      <NativeTextBox
+                        label="Cache-Control："
+                        labelWidth={124}
+                        placeholder="public, max-age=31536000, immutable"
+                        value={currentS3().cacheControl ?? ""}
+                        onChange={(v) => updateS3Field("cacheControl", v)}
+                      />
+                    </View>
+                  </NativeGroup>
                 </View>
-              </NativeGroup>
+              </If>
+
+              {/* ---- S.EE Provider Form ---- */}
+              <If when={draft().provider === "see"}>
+                <View>
+                  <NativeSectionTitle title="S.EE API 凭据" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="名称："
+                        labelWidth={124}
+                        placeholder="例如：S.EE 图床"
+                        value={draft().name}
+                        onChange={(v) => updateRootField("name", v)}
+                      />
+                      <NativeTextBox
+                        label="API Token："
+                        labelWidth={124}
+                        placeholder={
+                          editingHasSavedSecret()
+                            ? "已保存在系统钥匙串，留空保持不变"
+                            : "在 s.ee 控制台生成的 API Token"
+                        }
+                        masked
+                        value={currentSee().apiToken}
+                        onChange={(v) => updateSeeField("apiToken", v)}
+                      />
+                      <NativeTextBox
+                        label="分享域名："
+                        labelWidth={124}
+                        placeholder="可选，如 s.ee 或 i.see.you"
+                        hint="留空使用账号默认域名；点击右上角「测试连接」可零配额校验 Token 并列出可用域名"
+                        value={currentSee().domain}
+                        onChange={(v) => updateSeeField("domain", v)}
+                      />
+                    </View>
+                    <NativeToggleRow
+                      title="默认设为私有上传"
+                      description="上传时携带 is_private=1 参数"
+                      checked={currentSee().isPrivate}
+                      onChange={(v) => updateSeeField("isPrivate", v)}
+                    />
+                  </NativeGroup>
+
+                  <NativeSectionTitle title="高级选项" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="API 地址："
+                        labelWidth={124}
+                        placeholder={DEFAULT_SEE_BASE_URL}
+                        value={currentSee().baseUrl}
+                        onChange={(v) => updateSeeField("baseUrl", v)}
+                      />
+                      <NativeTextBox
+                        label="URL 后缀："
+                        labelWidth={124}
+                        placeholder="可选，拼接到返回链接末尾"
+                        value={draft().urlSuffix}
+                        onChange={(v) => updateRootField("urlSuffix", v)}
+                      />
+                    </View>
+                  </NativeGroup>
+                </View>
+              </If>
+
+              {/* ---- HTTP POST Provider Form ---- */}
+              <If when={draft().provider === "http"}>
+                <View>
+                  <NativeSectionTitle title="接口与鉴权" />
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      marginBottom: 8,
+                      marginTop: 2,
+                    }}
+                  >
+                    <Each of={HTTP_PROVIDER_PRESETS} key={(p) => p.id}>
+                      {(preset) => (
+                        <NativeChip
+                          compact
+                          label={preset().label}
+                          active={
+                            preset().endpoint !== "" &&
+                            currentHttp().endpoint === preset().endpoint
+                          }
+                          onPress={() => applyHttpPreset(preset())}
+                        />
+                      )}
+                    </Each>
+                  </View>
+
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="名称："
+                        labelWidth={124}
+                        placeholder="例如：NodeImage"
+                        value={draft().name}
+                        onChange={(v) => updateRootField("name", v)}
+                      />
+                      <NativeTextBox
+                        label="上传 URL："
+                        labelWidth={124}
+                        placeholder="https://api.nodeimage.com/api/upload"
+                        value={currentHttp().endpoint}
+                        onChange={(v) => updateHttpField("endpoint", v)}
+                      />
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                        <Text
+                          style={{
+                            width: 124,
+                            fontSize: 13,
+                            color: token("foreground"),
+                            textAlign: "right",
+                          }}
+                        >
+                          请求方式：
+                        </Text>
+                        <NativeSegmentedControl
+                          options={HTTP_METHOD_OPTIONS}
+                          value={currentHttp().method || "POST"}
+                          onChange={(m) => updateHttpField("method", m)}
+                        />
+                      </View>
+                      <NativeTextBox
+                        label="文件字段名："
+                        labelWidth={124}
+                        placeholder="image / file / smfile"
+                        hint="对应 curl -F '<字段名>=@image.jpg'"
+                        value={currentHttp().fileField}
+                        onChange={(v) => updateHttpField("fileField", v)}
+                      />
+                      <NativeTextBox
+                        label="鉴权 Header："
+                        labelWidth={124}
+                        placeholder="X-API-Key 或 Authorization（可留空）"
+                        value={currentHttp().authHeaderName}
+                        onChange={(v) => updateHttpField("authHeaderName", v)}
+                      />
+                      <NativeTextBox
+                        label="Header 前缀："
+                        labelWidth={124}
+                        placeholder="可选，如 Bearer （注意末尾空格）"
+                        value={currentHttp().authHeaderPrefix}
+                        onChange={(v) => updateHttpField("authHeaderPrefix", v)}
+                      />
+                      <NativeTextBox
+                        label="API Key："
+                        labelWidth={124}
+                        placeholder={
+                          editingHasSavedSecret()
+                            ? "已保存在系统钥匙串，留空保持不变"
+                            : "输入 API Key 或 Token"
+                        }
+                        masked
+                        value={currentHttp().authSecret}
+                        onChange={(v) => updateHttpField("authSecret", v)}
+                      />
+                    </View>
+                  </NativeGroup>
+
+                  <NativeSectionTitle title="响应 JSON 解析" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="URL 路径："
+                        labelWidth={124}
+                        placeholder="如 links.direct / data.url"
+                        hint="点分路径（支持数组索引如 data.0.url）；留空则接受纯文本 URL 响应"
+                        value={currentHttp().responseUrlPath}
+                        onChange={(v) => updateHttpField("responseUrlPath", v)}
+                      />
+                      <NativeTextBox
+                        label="远端 ID 路径："
+                        labelWidth={124}
+                        placeholder="可选，如 image_id / filename"
+                        value={currentHttp().responseKeyPath}
+                        onChange={(v) => updateHttpField("responseKeyPath", v)}
+                      />
+                      <NativeTextBox
+                        label="成功标志路径："
+                        labelWidth={124}
+                        placeholder="可选，如 success"
+                        value={currentHttp().responseSuccessPath}
+                        onChange={(v) => updateHttpField("responseSuccessPath", v)}
+                      />
+                      <NativeTextBox
+                        label="错误消息路径："
+                        labelWidth={124}
+                        placeholder="可选，如 message"
+                        value={currentHttp().responseErrorPath}
+                        onChange={(v) => updateHttpField("responseErrorPath", v)}
+                      />
+                      <NativeTextBox
+                        label="URL 后缀："
+                        labelWidth={124}
+                        placeholder="可选，拼接到返回链接末尾"
+                        value={draft().urlSuffix}
+                        onChange={(v) => updateRootField("urlSuffix", v)}
+                      />
+                    </View>
+                  </NativeGroup>
+
+                  <NativeSectionTitle title="自定义请求头与表单字段（可选）" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                          额外请求头（值中可用 {"{secret}"} 引用上方密钥）
+                        </Text>
+                        <NativeButton
+                          variant="subtle"
+                          icon="add"
+                          label="添加请求头"
+                          onPress={() => addKvRow(headerRows)}
+                          style={{ height: 22, paddingHorizontal: 6 }}
+                        />
+                      </View>
+                      <Each of={headerRows()} key={(r) => r.id}>
+                        {(row) => (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <NativeTextBox
+                              placeholder="Header 名称"
+                              value={row().key}
+                              onChange={(v) => updateKvRow(headerRows, row().id, { key: v })}
+                              style={{ flex: 1 }}
+                            />
+                            <NativeTextBox
+                              placeholder="Header 值"
+                              value={row().value}
+                              onChange={(v) => updateKvRow(headerRows, row().id, { value: v })}
+                              style={{ flex: 1.4 }}
+                            />
+                            <NativeButton
+                              variant="subtle"
+                              icon="close"
+                              accessibilityLabel="移除请求头"
+                              onPress={() => removeKvRow(headerRows, row().id)}
+                            />
+                          </View>
+                        )}
+                      </Each>
+
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          paddingTop: 4,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                          额外 multipart 表单字段
+                        </Text>
+                        <NativeButton
+                          variant="subtle"
+                          icon="add"
+                          label="添加字段"
+                          onPress={() => addKvRow(extraFieldRows)}
+                          style={{ height: 22, paddingHorizontal: 6 }}
+                        />
+                      </View>
+                      <Each of={extraFieldRows()} key={(r) => r.id}>
+                        {(row) => (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <NativeTextBox
+                              placeholder="字段名"
+                              value={row().key}
+                              onChange={(v) => updateKvRow(extraFieldRows, row().id, { key: v })}
+                              style={{ flex: 1 }}
+                            />
+                            <NativeTextBox
+                              placeholder="字段值"
+                              value={row().value}
+                              onChange={(v) => updateKvRow(extraFieldRows, row().id, { value: v })}
+                              style={{ flex: 1.4 }}
+                            />
+                            <NativeButton
+                              variant="subtle"
+                              icon="close"
+                              accessibilityLabel="移除字段"
+                              onPress={() => removeKvRow(extraFieldRows, row().id)}
+                            />
+                          </View>
+                        )}
+                      </Each>
+
+                      <View style={{ paddingTop: 6, gap: 4 }}>
+                        <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+                          等效请求预览（保存后直接上传一张图片即可验证，避免发送无用探测请求）：
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontFamily: MONO_FONT,
+                            color: token("muted-foreground"),
+                          }}
+                        >
+                          {curlPreview()}
+                        </Text>
+                      </View>
+                    </View>
+                  </NativeGroup>
+                </View>
+              </If>
 
               <If when={!creating() && selectedProfile()}>
                 <View style={{ marginTop: 12, flexDirection: "row", justifyContent: "flex-end" }}>

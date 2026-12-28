@@ -765,7 +765,7 @@ export function SettingsPage(props: SettingsPageProps) {
                 <NativeSectionTitle title="备份与云同步" />
                 <NativeGroup>
                   <NativeToggleRow
-                    title="导出时包含 Access Secret 密钥"
+                    title="导出时包含图床密钥（Secret / API Key）"
                     description="默认关闭以保护凭据安全"
                     checked={backupIncludeSecrets()}
                     onChange={(v) => backupIncludeSecrets.set(v)}

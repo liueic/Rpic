@@ -8,7 +8,13 @@ members = [
     "rpic-cli",
 ]
 
+[profile.dev.package.rpic-compress]
+opt-level = 3
+
 [profile.dev.package.rav1e]
+opt-level = 3
+
+[profile.dev.package.ravif]
 opt-level = 3
 
 [profile.dev.package.oxipng]
@@ -18,6 +24,18 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.webp]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
 opt-level = 3
 
 [profile.release]

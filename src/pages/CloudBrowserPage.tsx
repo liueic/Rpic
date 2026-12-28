@@ -15,10 +15,11 @@ import { Button } from "nsh/base";
 import {
   formatBytes,
   formatDateTime,
+  profileSubtitle,
   RpicApi,
   type AppSettings,
   type CloudObject,
-  type S3Profile,
+  type StorageProfile,
 } from "../api/rpicApi";
 import { getPlatformPalette } from "../theme/platformTheme";
 import {
@@ -34,7 +35,7 @@ import { NativeIcon } from "../ui/NativeIcon";
 import { NativeEmptyState, PageScaffold } from "../ui/PageScaffold";
 
 export interface CloudBrowserPageProps {
-  profiles: () => S3Profile[];
+  profiles: () => StorageProfile[];
   activeProfileId: () => string;
   onSelectProfileId: (id: string) => void;
   settings: () => AppSettings;
@@ -113,7 +114,7 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
     }
   });
 
-  const activeProfile = (): S3Profile | null => {
+  const activeProfile = (): StorageProfile | null => {
     const list = props.profiles();
     if (list.length === 0) return null;
     const explicit = list.find((p) => p.id === props.activeProfileId());
@@ -143,9 +144,11 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
   const visibleFolderCount = computed(() => filteredObjects().filter((obj) => obj.isDir).length);
   const visibleFileCount = computed(() => filteredObjects().filter((obj) => !obj.isDir).length);
 
+  const canListActive = () => Boolean(activeProfile()?.capabilities?.canList);
+
   async function loadObjects(profileId: string, targetPrefix: string) {
     if (disposed) return;
-    if (!profileId) {
+    if (!profileId || !canListActive()) {
       objects.set([]);
       loading.set(false);
       return;
@@ -234,7 +237,7 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
     if (!prof || syncingKey() || batchSyncing()) return;
     syncingKey.set(obj.key);
     try {
-      await RpicApi.syncCloudObjectToGallery(prof.id, obj.key, obj.size);
+      await RpicApi.syncCloudObjectToGallery(prof.id, obj.key, obj.size, obj.publicUrl);
       if (disposed) return;
       if (!syncedKeySet().has(obj.key)) {
         syncedKeys.set([...syncedKeys(), obj.key]);
@@ -272,7 +275,7 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
         const obj = imgs[i];
         batchProgress.set(`同步中 (${i + 1}/${imgs.length})…`);
         try {
-          await RpicApi.syncCloudObjectToGallery(prof.id, obj.key, obj.size);
+          await RpicApi.syncCloudObjectToGallery(prof.id, obj.key, obj.size, obj.publicUrl);
           succeeded += 1;
           newlySynced.push(obj.key);
         } catch (err) {
@@ -334,9 +337,9 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
   return (
     <PageScaffold
       title="云端桶"
-      subtitle={activeProfile() ? `${activeProfile()!.bucket}` : undefined}
+      subtitle={activeProfile() ? profileSubtitle(activeProfile()!) : undefined}
       trailing={
-        <If when={activeProfile() !== null}>
+        <If when={canListActive()}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <NativeButton
               variant="subtle"
@@ -369,7 +372,7 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
         </If>
 
         {/* Breadcrumb + Filter row */}
-        <If when={activeProfile() !== null}>
+        <If when={canListActive()}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
               <If when={prefix() !== ""}>
@@ -442,13 +445,23 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
           />
         </If>
 
-        <If when={activeProfile() !== null && loading() && objects().length === 0}>
+        <If when={activeProfile() !== null && !canListActive()}>
+          <NativeEmptyState
+            icon="cloud"
+            title={`「${activeProfile()!.name}」不支持浏览云端目录`}
+            description="HTTP POST 接口图床仅支持上传图片，你可以在「相册」中查看和管理本地上传历史；若需浏览云端文件，请切换到 S3 兼容图床。"
+            actionLabel="管理图床配置"
+            onAction={props.onNavigateStorage}
+          />
+        </If>
+
+        <If when={canListActive() && loading() && objects().length === 0}>
           <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
             <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>正在列出云端对象…</Text>
           </View>
         </If>
 
-        <If when={activeProfile() !== null && !loading() && filteredObjects().length === 0}>
+        <If when={canListActive() && !loading() && filteredObjects().length === 0}>
           <NativeEmptyState
             icon={filterText().trim() ? "search" : "folder"}
             title={filterText().trim() ? "未找到匹配的文件" : "当前目录为空"}
@@ -456,7 +469,7 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
           />
         </If>
 
-        <If when={activeProfile() !== null && filteredObjects().length > 0}>
+        <If when={canListActive() && filteredObjects().length > 0}>
           <NativeGroup style={{ flex: 1, minHeight: 0 }}>
             <View
               style={{

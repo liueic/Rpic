@@ -1,6 +1,6 @@
 import { platform, Scroll, signal, Text, token, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
-import type { S3Profile } from "../api/rpicApi";
+import { profileSubtitle, type StorageProfile } from "../api/rpicApi";
 import { getPlatformPalette } from "../theme/platformTheme";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
 import {
@@ -29,7 +29,7 @@ export interface AppShellProps {
   activeTab: () => NavPage;
   onSelectTab: (tab: NavPage) => void;
   itemCount: () => number;
-  profiles: () => S3Profile[];
+  profiles: () => StorageProfile[];
   activeProfileId: () => string;
   onSelectProfileId: (id: string) => void;
   onOpenStorageManager: (profileId?: string, create?: boolean) => void;
@@ -273,7 +273,7 @@ export function AppShell(props: AppShellProps) {
                             numberOfLines: 1,
                           }}
                         >
-                          {prof().bucket || prof().name}
+                          {profileSubtitle(prof())}
                         </Text>
                       </View>
                     </Button>
