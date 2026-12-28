@@ -49,7 +49,7 @@ export interface GalleryPageProps {
   onCountChanged: () => Promise<void>;
 }
 
-const FORMAT_FILTERS = ["all", "WebP", "AVIF", "PNG", "JPEG", "GIF", "SVG"];
+const FORMAT_FILTERS = ["all", "WebP", "AVIF", "PNG", "JPEG", "GIF", "SVG", "MP4", "MOV", "WebM"];
 const PAGE_SIZE = 60;
 const GRID_GAP = 10;
 const ESTIMATED_CARD_HEIGHT = 182;

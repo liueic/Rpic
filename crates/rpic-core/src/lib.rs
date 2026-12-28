@@ -1085,6 +1085,12 @@ fn infer_format_label_from_filename(name: &str) -> String {
         "tif" | "tiff" => "TIFF".to_owned(),
         "ico" => "ICO".to_owned(),
         "heic" | "heif" => "HEIC".to_owned(),
+        "mp4" => "MP4".to_owned(),
+        "mov" => "MOV".to_owned(),
+        "webm" => "WebM".to_owned(),
+        "m4v" => "M4V".to_owned(),
+        "mkv" => "MKV".to_owned(),
+        "avi" => "AVI".to_owned(),
         "" => "FILE".to_owned(),
         other => other.to_ascii_uppercase(),
     }
@@ -1171,7 +1177,25 @@ fn is_image_extension(path: &Path) -> bool {
         .to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "avif" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico" | "heic" | "heif"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "avif"
+            | "gif"
+            | "svg"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "m4v"
+            | "mkv"
+            | "avi"
     )
 }
 
@@ -1236,6 +1260,12 @@ fn extension_from_content_type(content_type: Option<&str>) -> Option<&'static st
         "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
         "image/tiff" => Some("tiff"),
         "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
+        "video/webm" => Some("webm"),
+        "video/x-m4v" => Some("m4v"),
+        "video/x-matroska" => Some("mkv"),
+        "video/x-msvideo" => Some("avi"),
         _ => None,
     }
 }
@@ -1251,6 +1281,12 @@ fn extension_from_sniff_label(label: &str) -> &'static str {
         "bmp" => "bmp",
         "tiff" => "tiff",
         "ico" => "ico",
+        "mp4" => "mp4",
+        "mov" => "mov",
+        "webm" => "webm",
+        "m4v" => "m4v",
+        "mkv" => "mkv",
+        "avi" => "avi",
         _ => "png",
     }
 }
@@ -1278,6 +1314,7 @@ fn derive_filename_from_url(url: &str, content_type: Option<&str>, bytes: &[u8])
 
     let known_exts = [
         "png", "jpg", "jpeg", "webp", "avif", "gif", "svg", "bmp", "tiff", "tif", "ico",
+        "mp4", "mov", "webm", "m4v", "mkv", "avi",
     ];
 
     if !last_seg.is_empty() {
@@ -1856,6 +1893,35 @@ mod tests {
             derive_filename_from_url("https://cdn.example.com/", Some("image/png"), b""),
             "web-image.png"
         );
+        assert_eq!(
+            derive_filename_from_url("https://cdn.example.com/clip", Some("video/mp4"), b""),
+            "clip.mp4"
+        );
+    }
+
+    #[test]
+    fn expand_input_paths_includes_videos() {
+        let dir = std::env::temp_dir().join(format!("rpic-expand-video-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("a.png");
+        let mp4 = dir.join("b.mp4");
+        let mov = dir.join("c.mov");
+        let webm = dir.join("d.webm");
+        let txt = dir.join("ignore.txt");
+        for f in [&img, &mp4, &mov, &webm, &txt] {
+            fs::write(f, b"x").unwrap();
+        }
+        let expanded = RpicCore::expand_input_paths(&[dir.to_string_lossy().into_owned()]);
+        let names: HashSet<String> = expanded
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+            .collect();
+        assert!(names.contains("a.png"));
+        assert!(names.contains("b.mp4"));
+        assert!(names.contains("c.mov"));
+        assert!(names.contains("d.webm"));
+        assert!(!names.contains("ignore.txt"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

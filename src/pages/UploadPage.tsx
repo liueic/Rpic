@@ -170,7 +170,9 @@ function TaskRow(props: {
             </Text>
             <If when={props.task().status === "done" ? props.task().outcome : null}>
               {(out) => {
-                const badge = formatSavedBadge(out().item.originalSize, out().item.uploadedSize);
+                const badge = out().wasCompressionSkipped
+                  ? "直传"
+                  : formatSavedBadge(out().item.originalSize, out().item.uploadedSize);
                 return (
                   <Text style={{ fontSize: 11.5, color: p().successFg }}>
                     {`${out().item.uploadedFormat.toUpperCase()} · ${badge}${out().hdrPreserved ? " · HDR" : ""}`}
@@ -618,11 +620,14 @@ export function UploadPage(props: UploadPageProps) {
   async function handlePickFiles() {
     try {
       const paths = await FileDialog.openFiles({
-        title: "选择要上传的图片",
+        title: "选择要上传的图片或视频",
         filters: [
           {
-            name: "图片文件",
-            extensions: ["png", "jpg", "jpeg", "webp", "avif", "heic", "heif", "gif", "svg", "bmp", "tiff"],
+            name: "图片与视频文件",
+            extensions: [
+              "png", "jpg", "jpeg", "webp", "avif", "heic", "heif", "gif", "svg", "bmp", "tiff",
+              "mp4", "mov", "webm", "m4v", "mkv", "avi",
+            ],
           },
         ],
       });
@@ -864,12 +869,12 @@ export function UploadPage(props: UploadPageProps) {
             color={isDragging() ? token("primary") : token("muted-foreground")}
           />
           <Text style={{ fontSize: 15, fontWeight: "500", color: token("foreground"), marginTop: 12, userSelect: "none" }}>
-            {isDragging() ? "松开即可上传" : "拖入图片或文件夹到这里上传"}
+            {isDragging() ? "松开即可上传" : "拖入图片、视频或文件夹到这里上传"}
           </Text>
           <Text style={{ fontSize: 12.5, color: token("muted-foreground"), marginTop: 6, userSelect: "none" }}>
             {getPlatformPalette().isMac
-              ? "支持多图、文件夹和网页图片，也可以按 ⌘V 直接粘贴截图"
-              : "支持多图、文件夹和网页图片，也可以按 Ctrl+V 直接粘贴截图"}
+              ? "支持图片、短视频（MP4/MOV/WebM 直传）、文件夹，也可以按 ⌘V 粘贴截图"
+              : "支持图片、短视频（MP4/MOV/WebM 直传）、文件夹，也可以按 Ctrl+V 粘贴截图"}
           </Text>
         </Button>
 

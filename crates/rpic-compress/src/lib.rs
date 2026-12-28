@@ -136,6 +136,14 @@ pub struct CompressedOutput {
     pub hdr_label: Option<String>,
 }
 
+/// Returns `true` for supported video container extensions (uploaded as-is without image decoding).
+pub fn is_video_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "webm" | "m4v" | "mkv" | "avi"
+    )
+}
+
 /// Sniffs basic format info from header bytes and optional extension.
 pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str, &'static str) {
     let ext_lower = ext_hint.trim_start_matches('.').to_ascii_lowercase();
@@ -147,6 +155,9 @@ pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str,
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         return ("webp", "WebP", "image/webp");
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"AVI " {
+        return ("avi", "AVI", "video/x-msvideo");
     }
     if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
         return ("gif", "GIF", "image/gif");
@@ -160,6 +171,9 @@ pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str,
     if heic::is_heic_bytes(data) {
         return ("heic", "HEIC", "image/heic");
     }
+    if let Some(video) = sniff_video_container(data, &ext_lower) {
+        return video;
+    }
     if is_svg_bytes(data, &ext_lower) {
         return ("svg", "SVG", "image/svg+xml");
     }
@@ -171,8 +185,75 @@ pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str,
         "heic" | "heif" => ("heic", "HEIC", "image/heic"),
         "gif" => ("gif", "GIF", "image/gif"),
         "bmp" => ("bmp", "BMP", "image/bmp"),
+        "mp4" => ("mp4", "MP4", "video/mp4"),
+        "mov" => ("mov", "MOV", "video/quicktime"),
+        "webm" => ("webm", "WebM", "video/webm"),
+        "m4v" => ("m4v", "M4V", "video/x-m4v"),
+        "mkv" => ("mkv", "MKV", "video/x-matroska"),
+        "avi" => ("avi", "AVI", "video/x-msvideo"),
         _ => ("bin", "Unknown", "application/octet-stream"),
     }
+}
+
+fn sniff_video_container(
+    data: &[u8],
+    ext_lower: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    // EBML header: WebM / Matroska (MKV)
+    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let head = &data[..data.len().min(64)];
+        if head.windows(4).any(|w| w.eq_ignore_ascii_case(b"webm")) || ext_lower == "webm" {
+            return Some(("webm", "WebM", "video/webm"));
+        }
+        if head.windows(8).any(|w| w.eq_ignore_ascii_case(b"matroska")) || ext_lower == "mkv" {
+            return Some(("mkv", "MKV", "video/x-matroska"));
+        }
+    }
+
+    // ISOBMFF `ftyp` video containers (checked after AVIF & HEIC so image brands win)
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let box_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let ftyp_end = if box_size >= 16 {
+            box_size.min(data.len()).min(128)
+        } else {
+            data.len().min(64)
+        };
+        let major = &data[8..12];
+        let mut is_qt = major == b"qt  ";
+        let mut is_m4v = matches!(major, b"M4V " | b"M4VH" | b"M4VP");
+        let mut is_mp4 = matches!(
+            major,
+            b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1" | b"dash" | b"MSNV" | b"f4v "
+        );
+
+        let mut offset = 16usize;
+        while offset + 4 <= ftyp_end {
+            let compat = &data[offset..offset + 4];
+            if compat == b"qt  " {
+                is_qt = true;
+            } else if matches!(compat, b"M4V " | b"M4VH" | b"M4VP") {
+                is_m4v = true;
+            } else if matches!(
+                compat,
+                b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1" | b"dash" | b"MSNV" | b"f4v "
+            ) {
+                is_mp4 = true;
+            }
+            offset += 4;
+        }
+
+        if is_qt || (is_mp4 && ext_lower == "mov") {
+            return Some(("mov", "MOV", "video/quicktime"));
+        }
+        if is_m4v || (is_mp4 && ext_lower == "m4v") {
+            return Some(("m4v", "M4V", "video/x-m4v"));
+        }
+        if is_mp4 {
+            return Some(("mp4", "MP4", "video/mp4"));
+        }
+    }
+
+    None
 }
 
 fn is_svg_bytes(data: &[u8], ext_lower: &str) -> bool {
@@ -242,6 +323,27 @@ fn compress_image_inner(
                 extension: "svg",
                 format_label: "SVG",
                 mime_type: "image/svg+xml",
+                width: 0,
+                height: 0,
+                original_size,
+                compressed_size: original_size,
+                was_skipped: true,
+                is_hdr_input: false,
+                hdr_preserved: false,
+                hdr_label: None,
+            },
+            None,
+        ));
+    }
+
+    // Video passthrough (MP4 / MOV / WebM / M4V / MKV / AVI): upload directly with accurate MIME
+    if is_video_ext(orig_ext) {
+        return Ok((
+            CompressedOutput {
+                bytes: input.to_vec(),
+                extension: orig_ext,
+                format_label: orig_label,
+                mime_type: orig_mime,
                 width: 0,
                 height: 0,
                 original_size,
@@ -1678,6 +1780,53 @@ mod tests {
             msg.contains("HEIC") || msg.contains("HEIF"),
             "Expected clear HEIC/HEIF decode message, got: {msg}"
         );
+    }
+
+    #[test]
+    fn sniffs_and_passes_through_video_containers() {
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&24u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(b"isom");
+        mp4.extend_from_slice(&0u32.to_be_bytes());
+        mp4.extend_from_slice(b"isommp42");
+        mp4.extend_from_slice(b"mdat-payload");
+
+        let mp4_out = compress_image(&mp4, "mp4", &CompressOptions::default()).unwrap();
+        assert_eq!(mp4_out.extension, "mp4");
+        assert_eq!(mp4_out.format_label, "MP4");
+        assert_eq!(mp4_out.mime_type, "video/mp4");
+        assert!(mp4_out.was_skipped);
+        assert_eq!(mp4_out.bytes, mp4);
+
+        let mut mov = Vec::new();
+        mov.extend_from_slice(&20u32.to_be_bytes());
+        mov.extend_from_slice(b"ftyp");
+        mov.extend_from_slice(b"qt  ");
+        mov.extend_from_slice(&0u32.to_be_bytes());
+        mov.extend_from_slice(b"qt  ");
+        let mov_out = compress_image(&mov, "", &CompressOptions::default()).unwrap();
+        assert_eq!(mov_out.extension, "mov");
+        assert_eq!(mov_out.mime_type, "video/quicktime");
+        assert!(mov_out.was_skipped);
+
+        let mut m4v = Vec::new();
+        m4v.extend_from_slice(&20u32.to_be_bytes());
+        m4v.extend_from_slice(b"ftyp");
+        m4v.extend_from_slice(b"M4V ");
+        m4v.extend_from_slice(&0u32.to_be_bytes());
+        m4v.extend_from_slice(b"M4V ");
+        let m4v_out = compress_image(&m4v, "", &CompressOptions::default()).unwrap();
+        assert_eq!(m4v_out.extension, "m4v");
+        assert_eq!(m4v_out.mime_type, "video/x-m4v");
+
+        let mut webm = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x84];
+        webm.extend_from_slice(b"webm");
+        let webm_out = compress_image(&webm, "", &CompressOptions::default()).unwrap();
+        assert_eq!(webm_out.extension, "webm");
+        assert_eq!(webm_out.format_label, "WebM");
+        assert_eq!(webm_out.mime_type, "video/webm");
+        assert!(webm_out.was_skipped);
     }
 
     #[test]
