@@ -1,0 +1,193 @@
+# Codemagic release-only workflow for macOS (arm64 / Apple Silicon).
+# Only triggers on Git tag pushes matching `v*` — normal pushes/PRs and tests
+# stay on GitHub Actions (ubuntu-latest + windows-latest) to preserve the
+# 250 free macOS minutes/month quota on Codemagic.
+#
+# One-time setup in Codemagic UI:
+#   1. Connect the `liueic/Rpic` repository.
+#   2. App settings -> Environment variables:
+#      Create a secret variable named `GITHUB_TOKEN` inside group `github_release`.
+#      Recommended fine-grained PAT permissions on `liueic/Rpic`:
+#        - Contents: Read and write  (upload macOS release assets)
+#        - Actions:  Read and write  (trigger `sign-release` if Windows finished first)
+#      Note: `NSH_UPDATER_SECRET_KEY` stays ONLY in GitHub Secrets; Codemagic
+#      never needs the updater signing private key.
+
+workflows:
+  macos-release:
+    name: Rpic macOS Release (arm64)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+      cancel_previous_builds: true
+
+    environment:
+      groups:
+        - github_release
+      vars:
+        REPO: "liueic/Rpic"
+        CARGO_TERM_COLOR: "always"
+        CARGO_INCREMENTAL: "0"
+
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $HOME/.nsh
+        - $CM_BUILD_DIR/crates/target
+        - $CM_BUILD_DIR/ext/rpic-native/target
+        - $CM_BUILD_DIR/.dmg-venv
+
+    scripts:
+      - name: Resolve release version
+        script: |
+          set -euo pipefail
+          if [ -n "${CM_TAG:-}" ]; then
+            TAG="$CM_TAG"
+          else
+            VER_JSON="$(python3 -c "import json; print(json.load(open('nsh.json'))['version'])")"
+            TAG="v${VER_JSON}"
+          fi
+          VER="${TAG#v}"
+          echo "RELEASE_TAG=${TAG}" >> "$CM_ENV"
+          echo "APP_VERSION=${VER}" >> "$CM_ENV"
+          echo "==> Resolved tag=${TAG}, version=${VER}"
+
+      - name: Install Rust toolchain, NSH CLI, and dmgbuild
+        script: |
+          set -euo pipefail
+
+          # Ensure Rust stable toolchain (nsh-core 0.11.1 requires rustc 1.97+)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup update stable --no-self-update || rustup toolchain install stable
+          rustup default stable
+          rustc --version
+          cargo --version
+
+          # Install NSH CLI
+          curl -fsSL https://nsh.dev/install.sh | sh
+          export PATH="$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
+          echo "PATH=$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.nsh/bin:$PATH" >> "$CM_ENV"
+          nsh --version
+
+          # Prepare cached Python venv with dmgbuild for PrettyDMG-style installer
+          if [ ! -x "$CM_BUILD_DIR/.dmg-venv/bin/dmgbuild" ]; then
+            python3 -m venv "$CM_BUILD_DIR/.dmg-venv"
+            "$CM_BUILD_DIR/.dmg-venv/bin/pip" install --quiet --upgrade pip dmgbuild
+          fi
+
+      - name: Build release rpic-cli (macOS arm64)
+        script: |
+          set -euo pipefail
+          cargo build --manifest-path crates/Cargo.toml --release --bin rpic-cli
+          ls -lh crates/target/release/rpic-cli
+
+      - name: Package NSH macOS app (arm64, ad-hoc signed)
+        script: |
+          set -euo pipefail
+          rm -rf dist/app
+          nsh package \
+            --target macos \
+            --arch arm64 \
+            --app-version "$APP_VERSION" \
+            --sign - \
+            --out dist/app
+          find dist/app -maxdepth 3 -ls
+
+      - name: Build Retina DMG and stage release assets
+        script: |
+          set -euo pipefail
+          rm -rf dist/publish
+          mkdir -p dist/publish dist/dmg-work
+
+          APP_PATH="$(find dist/app -maxdepth 2 -name "*.app" -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: No .app bundle produced under dist/app" >&2
+            exit 1
+          fi
+
+          # Retina multi-resolution TIFF background (660x400 @1x + 1320x800 @2x)
+          BG_SRC="$CM_BUILD_DIR/assets/dmg-background.png"
+          BG_1X="$CM_BUILD_DIR/dist/dmg-work/dmg-bg-1x.png"
+          BG_2X="$CM_BUILD_DIR/dist/dmg-work/dmg-bg-2x.png"
+          BG_TIFF="$CM_BUILD_DIR/dist/dmg-work/dmg-background.tiff"
+          sips -z 400 660 "$BG_SRC" --out "$BG_1X" >/dev/null
+          cp "$BG_SRC" "$BG_2X"
+          tiffutil -cathidpicheck "$BG_1X" "$BG_2X" -out "$BG_TIFF" >/dev/null
+
+          DMG_NAME="Rpic-${APP_VERSION}-macos-arm64.dmg"
+          RPIC_APP_PATH="$APP_PATH" RPIC_DMG_BG="$BG_TIFF" \
+            "$CM_BUILD_DIR/.dmg-venv/bin/dmgbuild" \
+            -s "$CM_BUILD_DIR/scripts/dmg_settings.py" \
+            "Rpic" \
+            "dist/publish/${DMG_NAME}"
+
+          # Preserve NSH update archive verbatim (<name>-<ver>-<os>-<arch>.<ext>)
+          find dist/app -maxdepth 2 -type f \( -name "*-*-*-*.tar.gz" -o -name "*-*-*-*.zip" \) \
+            -exec cp {} dist/publish/ \;
+
+          # Stage standalone rpic-cli binary
+          cp crates/target/release/rpic-cli "dist/publish/rpic-cli-${APP_VERSION}-macos-arm64"
+          chmod +x "dist/publish/rpic-cli-${APP_VERSION}-macos-arm64"
+
+          echo "==> Staged macOS release assets:"
+          ls -lh dist/publish
+
+    artifacts:
+      - dist/publish/*
+
+    publishing:
+      scripts:
+        - name: Upload macOS assets to GitHub Release and trigger manifest signing
+          script: |
+            set -euo pipefail
+
+            if [ -z "${CM_TAG:-}" ]; then
+              echo "Manual non-tag build (CM_TAG empty); skipping GitHub Release upload."
+              echo "Built files are available in Codemagic Artifacts."
+              exit 0
+            fi
+
+            if [ -z "${GITHUB_TOKEN:-}" ]; then
+              echo "WARN: GITHUB_TOKEN is not set; skipping GitHub Release upload."
+              exit 0
+            fi
+
+            if ! command -v gh >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install gh
+            fi
+
+            export GH_TOKEN="$GITHUB_TOKEN"
+            TAG="$CM_TAG"
+
+            echo "==> Uploading macOS assets to GitHub Release ${TAG}..."
+            if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/publish/* --repo "$REPO" --clobber
+            else
+              # Handle rare simultaneous create race with GitHub Actions Windows job
+              gh release create "$TAG" dist/publish/* \
+                --repo "$REPO" \
+                --title "Rpic ${TAG}" \
+                --generate-notes \
+                || gh release upload "$TAG" dist/publish/* --repo "$REPO" --clobber
+            fi
+
+            # Trigger lightweight Ubuntu `sign-release` job in GitHub Actions so that
+            # `latest.json`, `latest.json.sig`, and `SHA256SUMS.txt` are generated
+            # using GitHub's `NSH_UPDATER_SECRET_KEY` once both platforms are uploaded.
+            echo "==> Requesting manifest signing on GitHub Actions for ${TAG}..."
+            if gh workflow run ci.yml --repo "$REPO" -f sign_tag="$TAG"; then
+              echo "==> Triggered sign-release workflow for ${TAG}."
+            else
+              echo "WARN: Could not trigger ci.yml workflow_dispatch (does GITHUB_TOKEN have Actions: write?)."
+              echo "If Windows already finished, manually run CI & Release workflow with sign_tag=${TAG}."
+            fi

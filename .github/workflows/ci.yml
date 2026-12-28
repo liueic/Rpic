@@ -9,6 +9,16 @@ on:
       - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      sign_tag:
+        description: "Optional tag (e.g. v0.1.1) to only sign latest.json & SHA256SUMS.txt from existing release assets"
+        required: false
+        type: string
+      force_sign:
+        description: "Sign latest.json even if only one platform archive is present on the release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,13 +33,12 @@ env:
 jobs:
   rust-core:
     name: Rust Core (${{ matrix.os }})
-    if: "!startsWith(github.ref, 'refs/tags/v')"
+    if: "!startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.sign_tag != '')"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS hosted arm64 runners frequently fail to acquire due to GitHub capacity limits;
-        # macOS is verified and packaged locally via ./scripts/release.sh.
+        # macOS release builds run on Codemagic (codemagic.yaml) on v* tags only.
         os: [windows-latest, ubuntu-latest]
 
     steps:
@@ -71,13 +80,12 @@ jobs:
 
   nsh-verify:
     name: NSH Verify (${{ matrix.os }})
-    if: "!startsWith(github.ref, 'refs/tags/v')"
+    if: "!startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.sign_tag != '')"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS hosted arm64 runners frequently fail to acquire due to GitHub capacity limits;
-        # macOS is verified and packaged locally via ./scripts/release.sh.
+        # macOS release builds run on Codemagic (codemagic.yaml) on v* tags only.
         os: [windows-latest, ubuntu-latest]
 
     steps:
@@ -137,7 +145,7 @@ jobs:
 
   package-release:
     name: Package Release (${{ matrix.artifact_name }})
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign_tag == '')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -287,103 +295,158 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish-release:
-    name: Publish GitHub Release (run ./scripts/release.sh locally to include macOS DMG)
-    if: false && startsWith(github.ref, 'refs/tags/v')
+  publish-windows:
+    name: Upload Windows Assets to Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [package-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install NSH CLI
-        shell: bash
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-
-      - name: Download macOS artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: rpic-macos-arm64
-          path: dist/in/macos
-
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
           name: rpic-windows-x86_64
           path: dist/in/windows
 
-      - name: Collect release assets and generate signed latest.json
-        env:
-          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          VER="${TAG#v}"
-          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
-
-          mkdir -p dist/publish dist/updates
-
-          # Copy installers & CLI binaries
-          find dist/in -path "*/assets/*" -type f -exec cp {} dist/publish/ \;
-          # Copy NSH update archives (also uploaded directly to the GitHub Release)
-          find dist/in -path "*/updates/*" -type f -exec cp {} dist/updates/ \;
-          cp dist/updates/* dist/publish/
-
-          echo "=== Update archives ==="
-          ls -lh dist/updates
-
-          # Sign update manifest (`latest.json` + `latest.json.sig`) when secret is configured
-          if [ -n "${NSH_UPDATER_SECRET_KEY}" ]; then
-            KEY_FILE="${RUNNER_TEMP}/updater.secret"
-            trap 'rm -f "$KEY_FILE"' EXIT
-            printf '%s' "${NSH_UPDATER_SECRET_KEY}" > "$KEY_FILE"
-            chmod 600 "$KEY_FILE"
-
-            # Only pass archives following `<name>-<version>-<os>-<arch>.<ext>`
-            ARCHIVES=()
-            while IFS= read -r f; do
-              ARCHIVES+=("$f")
-            done < <(find dist/updates -maxdepth 1 -type f \( -name "*-*-*-*.tar.gz" -o -name "*-*-*-*.zip" \) | sort)
-
-            if [ "${#ARCHIVES[@]}" -gt 0 ]; then
-              echo "Generating signed manifest for: ${ARCHIVES[*]}"
-              nsh update-manifest \
-                --entry . \
-                --key "$KEY_FILE" \
-                --base-url "$BASE_URL" \
-                --out dist/publish \
-                "${ARCHIVES[@]}"
-            else
-              echo "::warning::No <name>-<version>-<os>-<arch> update archives found; skipping manifest generation."
-            fi
-          else
-            echo "::warning::NSH_UPDATER_SECRET_KEY secret is not configured; skipping latest.json signing."
-          fi
-
-          # Record SHA-256 checksums for all published assets
-          (cd dist/publish && sha256sum * > SHA256SUMS.txt)
-
-          echo "=== Final release assets ==="
-          ls -lh dist/publish
-
-      - name: Create or update GitHub Release
+      - name: Stage and upload Windows assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/publish/* --clobber
+          mkdir -p dist/win-publish
+
+          find dist/in/windows -path "*/assets/*" -type f -exec cp {} dist/win-publish/ \;
+          find dist/in/windows -path "*/updates/*" -type f -exec cp {} dist/win-publish/ \;
+
+          echo "=== Windows release assets ==="
+          ls -lh dist/win-publish
+
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/win-publish/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "$TAG" dist/publish/* \
+            # Handle rare simultaneous create race with Codemagic macOS job
+            gh release create "$TAG" dist/win-publish/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "Rpic ${TAG}" \
-              --generate-notes
+              --generate-notes \
+              || gh release upload "$TAG" dist/win-publish/* --repo "${GITHUB_REPOSITORY}" --clobber
           fi
+
+  sign-release:
+    name: Sign Update Manifest & Checksums
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign_tag != '')) && (needs.publish-windows.result == 'success' || needs.publish-windows.result == 'skipped')
+    needs: [publish-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Resolve target release tag
+        id: target
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.sign_tag }}" ]; then
+            echo "tag=${{ inputs.sign_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout tag source (for nsh.json)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.tag }}
+
+      - name: Download release assets from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.target.outputs.tag }}"
+          mkdir -p dist/release-in
+          gh release download "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist/release-in \
+            --clobber
+          # Drop previously generated manifest/checksums so we recompute cleanly
+          rm -f dist/release-in/latest.json dist/release-in/latest.json.sig dist/release-in/SHA256SUMS.txt
+          echo "=== Downloaded release assets ==="
+          ls -lh dist/release-in
+
+      - name: Check whether both platform update archives are present
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAC_ARC="$(find dist/release-in -maxdepth 1 -type f -name "*-*-macos-*.tar.gz" | head -n 1 || true)"
+          WIN_ARC="$(find dist/release-in -maxdepth 1 -type f -name "*-*-windows-*.zip" | head -n 1 || true)"
+          echo "mac_arc=${MAC_ARC}"
+          echo "win_arc=${WIN_ARC}"
+          if { [ -n "$MAC_ARC" ] && [ -n "$WIN_ARC" ]; } || [ "${{ inputs.force_sign }}" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Waiting for the other platform update archive before signing latest.json."
+          fi
+
+      - name: Install NSH CLI
+        if: steps.check.outputs.ready == 'true'
+        shell: bash
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Generate signed latest.json and SHA256SUMS.txt
+        if: steps.check.outputs.ready == 'true'
+        env:
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.target.outputs.tag }}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          mkdir -p dist/sign-out
+
+          if [ -z "${NSH_UPDATER_SECRET_KEY}" ]; then
+            echo "::warning::NSH_UPDATER_SECRET_KEY secret is not configured; skipping latest.json signing."
+          else
+            KEY_FILE="${RUNNER_TEMP}/updater.secret"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s' "${NSH_UPDATER_SECRET_KEY}" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+
+            ARCHIVES=()
+            while IFS= read -r f; do
+              ARCHIVES+=("$f")
+            done < <(find dist/release-in -maxdepth 1 -type f \( -name "*-*-*-*.tar.gz" -o -name "*-*-*-*.zip" \) | sort)
+
+            echo "Generating signed manifest for: ${ARCHIVES[*]}"
+            nsh update-manifest \
+              --entry . \
+              --key "$KEY_FILE" \
+              --base-url "$BASE_URL" \
+              --out dist/sign-out \
+              "${ARCHIVES[@]}"
+          fi
+
+          # Hash all published assets (original binaries/installers/archives + fresh manifest)
+          cp dist/sign-out/* dist/release-in/ 2>/dev/null || true
+          (cd dist/release-in && sha256sum * > ../sign-out/SHA256SUMS.txt)
+
+          echo "=== Signed metadata to upload ==="
+          ls -lh dist/sign-out
+
+      - name: Upload signed manifest and SHA256SUMS.txt to Release
+        if: steps.check.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.target.outputs.tag }}"
+          gh release upload "$TAG" dist/sign-out/* --repo "${GITHUB_REPOSITORY}" --clobber
