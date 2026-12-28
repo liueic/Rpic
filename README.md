@@ -1,5 +1,9 @@
 # Rpic
 
+<p align="center">
+  <img src="assets/icon.png" width="128" height="128" alt="Rpic Icon" />
+</p>
+
 > **PicList 的原生轻量化平替** —— 基于 [Native Shell (`nsh.dev`)](https://nsh.dev/) 与 Rust 构建的跨平台系统原生图床上传与 HDR/多格式压缩工具。
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0067c0?style=flat-square)
@@ -182,6 +186,8 @@ Rpic/
 │       ├── CloudBrowserPage.tsx  # 云端文件浏览器（支持 S3 与 S.EE；对不支持列举的 HTTP 图床自动降级提示）
 │       ├── StoragePage.tsx       # 多 Provider 配置窗口（S3 / S.EE / HTTP POST 预设、curl 预览与 PicList 导入）
 │       └── SettingsPage.tsx      # 独立设置窗口（压缩 v2、开机自启、Typora 服务、备份恢复与 S3 双向同步）
+├── assets/
+│   └── icon.png                  # 1024×1024 应用图标（macOS / Windows / Linux 打包共用）
 ├── docs/screenshots/             # macOS AppKit 原生渲染截图
 ├── .cargo/config.toml            # Windows MinGW 编译 quickjs-jit-sys 所需 Windows 10 API 宏
 └── .github/workflows/ci.yml      # Windows / macOS / Linux 三端 CI 测试与发布打包流水线
