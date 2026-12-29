@@ -95,7 +95,7 @@ fn default_quality() -> u8 {
     80
 }
 fn default_avif_speed() -> u8 {
-    6
+    8
 }
 
 impl Default for CompressOptions {
@@ -105,7 +105,7 @@ impl Default for CompressOptions {
             target_format: TargetFormat::Webp,
             quality: 80,
             lossless_webp: false,
-            avif_speed: 6,
+            avif_speed: 8,
             max_width: None,
             max_height: None,
             strip_exif: true,

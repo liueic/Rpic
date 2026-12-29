@@ -3,14 +3,21 @@
 //! Currently provides:
 //! - [`ProviderKind::S3`]: S3 and S3-compatible object storage via Apache OpenDAL
 //!   (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Aliyun OSS, Tencent COS, Qiniu Kodo).
+//! - [`ProviderKind::Webdav`]: WebDAV servers via Apache OpenDAL (Nextcloud, ownCloud,
+//!   Alist / OpenList, Jianguoyun, NAS, Nginx/Apache WebDAV).
+//! - [`ProviderKind::Github`]: GitHub repository Contents API via Apache OpenDAL
+//!   (with optional jsDelivr / custom CDN domain).
 //! - [`ProviderKind::See`]: S.EE official API (`https://s.ee/api/v1`) with upload,
 //!   history listing, deletion by hash, and read-only domain-based token testing.
 //! - [`ProviderKind::Http`]: Generic HTTP POST/PUT `multipart/form-data` image hosts
 //!   (NodeImage, Lsky Pro, SM.MS, Chevereto, EasyImage, or any custom upload API).
 
+pub mod github;
 pub mod http;
+pub mod opendal_shared;
 pub mod s3;
 pub mod see;
+pub mod webdav;
 
 use std::collections::BTreeMap;
 
@@ -42,6 +49,8 @@ pub enum StorageError {
 pub enum ProviderKind {
     #[default]
     S3,
+    Webdav,
+    Github,
     See,
     Http,
 }
@@ -50,6 +59,8 @@ impl ProviderKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::S3 => "s3",
+            Self::Webdav => "webdav",
+            Self::Github => "github",
             Self::See => "see",
             Self::Http => "http",
         }
@@ -57,6 +68,8 @@ impl ProviderKind {
 
     pub fn from_db_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "webdav" | "dav" => Self::Webdav,
+            "github" | "gh" => Self::Github,
             "see" | "s.ee" => Self::See,
             "http" | "post" | "custom-http" => Self::Http,
             _ => Self::S3,
@@ -66,6 +79,8 @@ impl ProviderKind {
     pub fn label(&self) -> &'static str {
         match self {
             Self::S3 => "S3 对象存储",
+            Self::Webdav => "WebDAV",
+            Self::Github => "GitHub",
             Self::See => "S.EE",
             Self::Http => "HTTP POST 接口",
         }
@@ -73,7 +88,7 @@ impl ProviderKind {
 
     pub fn capabilities(&self) -> ProviderCapabilities {
         match self {
-            Self::S3 => ProviderCapabilities {
+            Self::S3 | Self::Webdav | Self::Github => ProviderCapabilities {
                 can_upload: true,
                 can_list: true,
                 can_delete: true,
@@ -268,6 +283,79 @@ impl Default for SeeConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavConfig {
+    /// WebDAV server endpoint, e.g. `https://dav.jianguoyun.com/dav` or `https://nas.example.com/dav`.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Working root directory inside WebDAV storage (e.g. `/images`).
+    #[serde(default = "default_root_path")]
+    pub root: String,
+    /// Basic Auth username (ignored when `use_bearer_token` is true).
+    #[serde(default)]
+    pub username: String,
+    /// Basic Auth password or Bearer token stored in OS Keychain when available.
+    #[serde(default)]
+    pub password: String,
+    /// Use `Authorization: Bearer <password>` instead of Basic Auth.
+    #[serde(default)]
+    pub use_bearer_token: bool,
+    /// Optional public download / CDN base URL mapped to `root` (e.g. `https://cdn.example.com/images`).
+    #[serde(default)]
+    pub public_base_url: String,
+}
+
+impl Default for WebDavConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            root: default_root_path(),
+            username: String::new(),
+            password: String::new(),
+            use_bearer_token: false,
+            public_base_url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubConfig {
+    /// GitHub repository owner (user or organization).
+    #[serde(default)]
+    pub owner: String,
+    /// GitHub repository name.
+    #[serde(default)]
+    pub repo: String,
+    /// Working root directory inside the repository (e.g. `/images`).
+    #[serde(default = "default_root_path")]
+    pub root: String,
+    /// GitHub Personal Access Token stored in OS Keychain when available.
+    #[serde(default)]
+    pub token: String,
+    /// Optional CDN / custom domain base URL mapped to `root`
+    /// (e.g. `https://cdn.jsdelivr.net/gh/owner/repo@main/images`).
+    #[serde(default)]
+    pub custom_domain: String,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            owner: String::new(),
+            repo: String::new(),
+            root: default_root_path(),
+            token: String::new(),
+            custom_domain: String::new(),
+        }
+    }
+}
+
+fn default_root_path() -> String {
+    "/".to_owned()
+}
+
 /// Legacy flat S3 profile retained for backward-compatible JSON import/export and tests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,6 +399,10 @@ pub struct StorageProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3: Option<S3Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav: Option<WebDavConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub see: Option<SeeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
@@ -334,6 +426,10 @@ struct TaggedStorageProfile {
     #[serde(default)]
     s3: Option<S3Config>,
     #[serde(default)]
+    webdav: Option<WebDavConfig>,
+    #[serde(default)]
+    github: Option<GithubConfig>,
+    #[serde(default)]
     see: Option<SeeConfig>,
     #[serde(default)]
     http: Option<HttpConfig>,
@@ -347,6 +443,8 @@ impl<'de> Deserialize<'de> for StorageProfile {
         let value = serde_json::Value::deserialize(deserializer)?;
         let has_provider_or_nested = value.get("provider").is_some()
             || value.get("s3").is_some()
+            || value.get("webdav").is_some()
+            || value.get("github").is_some()
             || value.get("see").is_some()
             || value.get("http").is_some();
 
@@ -365,6 +463,8 @@ impl<'de> Deserialize<'de> for StorageProfile {
                 url_suffix: tagged.url_suffix,
                 is_default: tagged.is_default,
                 s3: tagged.s3,
+                webdav: tagged.webdav,
+                github: tagged.github,
                 see: tagged.see,
                 http: tagged.http,
             })
@@ -403,6 +503,8 @@ impl From<S3Profile> for StorageProfile {
                     p.cache_control
                 },
             }),
+            webdav: None,
+            github: None,
             see: None,
             http: None,
         }
@@ -418,6 +520,18 @@ impl StorageProfile {
         self.s3
             .as_ref()
             .ok_or_else(|| StorageError::InvalidConfig("缺少 S3 配置参数".into()))
+    }
+
+    pub fn webdav_config(&self) -> Result<&WebDavConfig, StorageError> {
+        self.webdav
+            .as_ref()
+            .ok_or_else(|| StorageError::InvalidConfig("缺少 WebDAV 配置参数".into()))
+    }
+
+    pub fn github_config(&self) -> Result<&GithubConfig, StorageError> {
+        self.github
+            .as_ref()
+            .ok_or_else(|| StorageError::InvalidConfig("缺少 GitHub 配置参数".into()))
     }
 
     pub fn see_config(&self) -> Result<&SeeConfig, StorageError> {
@@ -439,6 +553,16 @@ impl StorageProfile {
                 .as_ref()
                 .map(|c| c.secret_access_key.as_str())
                 .unwrap_or(""),
+            ProviderKind::Webdav => self
+                .webdav
+                .as_ref()
+                .map(|c| c.password.as_str())
+                .unwrap_or(""),
+            ProviderKind::Github => self
+                .github
+                .as_ref()
+                .map(|c| c.token.as_str())
+                .unwrap_or(""),
             ProviderKind::See => self
                 .see
                 .as_ref()
@@ -456,6 +580,12 @@ impl StorageProfile {
         match self.provider {
             ProviderKind::S3 => {
                 self.s3.get_or_insert_with(S3Config::default).secret_access_key = secret;
+            }
+            ProviderKind::Webdav => {
+                self.webdav.get_or_insert_with(WebDavConfig::default).password = secret;
+            }
+            ProviderKind::Github => {
+                self.github.get_or_insert_with(GithubConfig::default).token = secret;
             }
             ProviderKind::See => {
                 self.see.get_or_insert_with(SeeConfig::default).api_token = secret;
@@ -478,6 +608,26 @@ impl StorageProfile {
                 .map(|c| c.bucket.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| self.name.clone()),
+            ProviderKind::Webdav => self
+                .webdav
+                .as_ref()
+                .map(|c| extract_url_host(&c.endpoint))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "WebDAV".to_owned()),
+            ProviderKind::Github => self
+                .github
+                .as_ref()
+                .map(|c| {
+                    let owner = c.owner.trim();
+                    let repo = c.repo.trim();
+                    if !owner.is_empty() && !repo.is_empty() {
+                        format!("{owner}/{repo}")
+                    } else {
+                        String::new()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "GitHub".to_owned()),
             ProviderKind::See => self
                 .see
                 .as_ref()
@@ -496,6 +646,8 @@ impl StorageProfile {
     pub fn validate(&self) -> Result<(), StorageError> {
         match self.provider {
             ProviderKind::S3 => s3::validate_s3(self.s3_config()?),
+            ProviderKind::Webdav => webdav::validate_webdav(self.webdav_config()?),
+            ProviderKind::Github => github::validate_github(self.github_config()?),
             ProviderKind::See => see::validate_see(self.see_config()?),
             ProviderKind::Http => http::validate_http(self.http_config()?),
         }
@@ -575,12 +727,14 @@ pub async fn upload_object(
 ) -> Result<UploadResult, StorageError> {
     match profile.provider {
         ProviderKind::S3 => s3::upload(profile, req).await,
+        ProviderKind::Webdav => webdav::upload(profile, req).await,
+        ProviderKind::Github => github::upload(profile, req).await,
         ProviderKind::See => see::upload(profile, req).await,
         ProviderKind::Http => http::upload(profile, req).await,
     }
 }
 
-/// Convenience helper for uploading raw bytes with a target key (used by S3 sync index too).
+/// Convenience helper for uploading raw bytes with a target key (used by sync index too).
 pub async fn put_object(
     profile: &StorageProfile,
     key: &str,
@@ -614,6 +768,8 @@ pub async fn list_objects(
 ) -> Result<Vec<CloudObject>, StorageError> {
     match profile.provider {
         ProviderKind::S3 => s3::list(profile, prefix, limit).await,
+        ProviderKind::Webdav => webdav::list(profile, prefix, limit).await,
+        ProviderKind::Github => github::list(profile, prefix, limit).await,
         ProviderKind::See => see::list(profile, limit).await,
         ProviderKind::Http => Err(StorageError::Unsupported(
             "HTTP POST 图床不支持浏览云端目录".into(),
@@ -627,6 +783,8 @@ pub async fn get_object_bytes(
 ) -> Result<Option<Vec<u8>>, StorageError> {
     match profile.provider {
         ProviderKind::S3 => s3::read(profile, key).await,
+        ProviderKind::Webdav => webdav::read(profile, key).await,
+        ProviderKind::Github => github::read(profile, key).await,
         ProviderKind::See => Err(StorageError::Unsupported(
             "S.EE 不支持读取任意云端索引对象".into(),
         )),
@@ -639,6 +797,8 @@ pub async fn get_object_bytes(
 pub async fn delete_object(profile: &StorageProfile, key: &str) -> Result<(), StorageError> {
     match profile.provider {
         ProviderKind::S3 => s3::delete(profile, key).await,
+        ProviderKind::Webdav => webdav::delete(profile, key).await,
+        ProviderKind::Github => github::delete(profile, key).await,
         ProviderKind::See => see::delete(profile, key).await,
         ProviderKind::Http => Err(StorageError::Unsupported(
             "HTTP POST 图床不支持删除云端对象".into(),
@@ -649,6 +809,8 @@ pub async fn delete_object(profile: &StorageProfile, key: &str) -> Result<(), St
 pub async fn test_connection(profile: &StorageProfile) -> Result<String, StorageError> {
     match profile.provider {
         ProviderKind::S3 => s3::test_connection(profile).await,
+        ProviderKind::Webdav => webdav::test_connection(profile).await,
+        ProviderKind::Github => github::test_connection(profile).await,
         ProviderKind::See => see::test_connection(profile).await,
         ProviderKind::Http => {
             http::validate_http(profile.http_config()?)?;
@@ -663,6 +825,14 @@ pub fn build_public_url(profile: &StorageProfile, key: &str) -> String {
     match profile.provider {
         ProviderKind::S3 => match profile.s3.as_ref() {
             Some(config) => s3::build_public_url(config, &profile.url_suffix, key),
+            None => String::new(),
+        },
+        ProviderKind::Webdav => match profile.webdav.as_ref() {
+            Some(config) => webdav::build_public_url(config, &profile.url_suffix, key),
+            None => String::new(),
+        },
+        ProviderKind::Github => match profile.github.as_ref() {
+            Some(config) => github::build_public_url(config, &profile.url_suffix, key),
             None => String::new(),
         },
         ProviderKind::See | ProviderKind::Http => key.to_owned(),
@@ -842,6 +1012,8 @@ mod tests {
             url_suffix: String::new(),
             is_default: true,
             s3: None,
+            webdav: None,
+            github: None,
             see: None,
             http: Some(cfg),
         };
@@ -940,6 +1112,8 @@ mod tests {
             url_suffix: String::new(),
             is_default: true,
             s3: None,
+            webdav: None,
+            github: None,
             see: Some(SeeConfig {
                 base_url: format!("http://127.0.0.1:{port}/api/v1"),
                 api_token: "see-token-xyz".into(),
@@ -1037,15 +1211,73 @@ mod tests {
             },
         ];
 
-        let sorted = s3::sort_and_cap_cloud_objects(items.clone(), 0);
+        let sorted = opendal_shared::sort_and_cap_cloud_objects(items.clone(), 0);
         let keys: Vec<&str> = sorted.iter().map(|o| o.key.as_str()).collect();
         assert_eq!(
             keys,
             vec!["2026/sub-a/", "2026/sub-b/", "2026/new.webp", "2026/old.webp"]
         );
 
-        let capped = s3::sort_and_cap_cloud_objects(items, 2);
+        let capped = opendal_shared::sort_and_cap_cloud_objects(items, 2);
         assert_eq!(capped.len(), 2);
         assert!(capped.iter().all(|o| o.is_dir));
+    }
+
+    #[test]
+    fn builds_webdav_and_github_public_urls_and_deserializes_profiles() {
+        let dav_json = r#"{
+            "id": "dav-1",
+            "name": "My WebDAV",
+            "provider": "webdav",
+            "urlSuffix": "?raw=1",
+            "webdav": {
+                "endpoint": "https://dav.example.com/dav/",
+                "root": "/pics/",
+                "username": "alice",
+                "password": "pw",
+                "publicBaseUrl": ""
+            }
+        }"#;
+        let mut dav: StorageProfile = serde_json::from_str(dav_json).unwrap();
+        assert_eq!(dav.provider, ProviderKind::Webdav);
+        assert_eq!(dav.subtitle(), "dav.example.com");
+        assert_eq!(dav.secret(), "pw");
+        assert!(dav.capabilities().can_sync_index);
+        assert_eq!(
+            build_public_url(&dav, "2026/a b.webp"),
+            "https://dav.example.com/dav/pics/2026/a%20b.webp?raw=1"
+        );
+        dav.webdav.as_mut().unwrap().public_base_url = "https://cdn.example.com/pics/".into();
+        assert_eq!(
+            build_public_url(&dav, "2026/demo.webp"),
+            "https://cdn.example.com/pics/2026/demo.webp?raw=1"
+        );
+
+        let gh_json = r#"{
+            "id": "gh-1",
+            "name": "GitHub Img",
+            "provider": "github",
+            "github": {
+                "owner": "liueic",
+                "repo": "images",
+                "root": "/assets/",
+                "token": "ghp_xxx"
+            }
+        }"#;
+        let mut gh: StorageProfile = serde_json::from_str(gh_json).unwrap();
+        assert_eq!(gh.provider, ProviderKind::Github);
+        assert_eq!(gh.subtitle(), "liueic/images");
+        assert_eq!(gh.secret(), "ghp_xxx");
+        assert!(gh.capabilities().can_list);
+        assert_eq!(
+            build_public_url(&gh, "2026/12/pic.webp"),
+            "https://raw.githubusercontent.com/liueic/images/HEAD/assets/2026/12/pic.webp"
+        );
+        gh.github.as_mut().unwrap().custom_domain =
+            "https://cdn.jsdelivr.net/gh/liueic/images@main/assets".into();
+        assert_eq!(
+            build_public_url(&gh, "2026/12/pic.webp"),
+            "https://cdn.jsdelivr.net/gh/liueic/images@main/assets/2026/12/pic.webp"
+        );
     }
 }

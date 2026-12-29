@@ -20,7 +20,8 @@ use rpic_core::{
 };
 use rpic_gallery::{AppSettings, GalleryQuery};
 use rpic_storage::{
-    HttpConfig, HttpMethod, ProviderCapabilities, ProviderKind, S3Config, SeeConfig, StorageProfile,
+    GithubConfig, HttpConfig, HttpMethod, ProviderCapabilities, ProviderKind, S3Config, SeeConfig,
+    StorageProfile, WebDavConfig,
 };
 use serde::Serialize;
 use tokio::task::AbortHandle;
@@ -118,6 +119,48 @@ impl From<S3Config> for S3ConfigSummary {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct WebDavConfigSummary {
+    endpoint: String,
+    root: String,
+    username: String,
+    use_bearer_token: bool,
+    public_base_url: String,
+}
+
+impl From<WebDavConfig> for WebDavConfigSummary {
+    fn from(c: WebDavConfig) -> Self {
+        Self {
+            endpoint: c.endpoint,
+            root: c.root,
+            username: c.username,
+            use_bearer_token: c.use_bearer_token,
+            public_base_url: c.public_base_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GithubConfigSummary {
+    owner: String,
+    repo: String,
+    root: String,
+    custom_domain: String,
+}
+
+impl From<GithubConfig> for GithubConfigSummary {
+    fn from(c: GithubConfig) -> Self {
+        Self {
+            owner: c.owner,
+            repo: c.repo,
+            root: c.root,
+            custom_domain: c.custom_domain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SeeConfigSummary {
     base_url: String,
     domain: String,
@@ -183,6 +226,10 @@ struct ProfileSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     s3: Option<S3ConfigSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    webdav: Option<WebDavConfigSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github: Option<GithubConfigSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     see: Option<SeeConfigSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     http: Option<HttpConfigSummary>,
@@ -204,6 +251,8 @@ impl From<StorageProfile> for ProfileSummary {
             url_suffix: p.url_suffix,
             is_default: p.is_default,
             s3: p.s3.map(S3ConfigSummary::from),
+            webdav: p.webdav.map(WebDavConfigSummary::from),
+            github: p.github.map(GithubConfigSummary::from),
             see: p.see.map(SeeConfigSummary::from),
             http: p.http.map(HttpConfigSummary::from),
         }

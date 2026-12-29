@@ -46,7 +46,7 @@ export interface EngineInfo {
   dataDir: string;
 }
 
-export type ProviderKind = "s3" | "see" | "http";
+export type ProviderKind = "s3" | "webdav" | "github" | "see" | "http";
 export type HttpMethod = "POST" | "PUT";
 
 export interface ProviderCapabilities {
@@ -70,6 +70,29 @@ export interface S3Config {
 
 export interface S3ConfigInput extends S3Config {
   secretAccessKey: string;
+}
+
+export interface WebDavConfig {
+  endpoint: string;
+  root: string;
+  username: string;
+  useBearerToken: boolean;
+  publicBaseUrl: string;
+}
+
+export interface WebDavConfigInput extends WebDavConfig {
+  password: string;
+}
+
+export interface GithubConfig {
+  owner: string;
+  repo: string;
+  root: string;
+  customDomain: string;
+}
+
+export interface GithubConfigInput extends GithubConfig {
+  token: string;
 }
 
 export interface SeeConfig {
@@ -111,6 +134,8 @@ export interface StorageProfile {
   urlSuffix: string;
   isDefault: boolean;
   s3?: S3Config;
+  webdav?: WebDavConfig;
+  github?: GithubConfig;
   see?: SeeConfig;
   http?: HttpConfig;
 }
@@ -123,6 +148,8 @@ export interface StorageProfileInput {
   urlSuffix: string;
   isDefault: boolean;
   s3?: S3ConfigInput;
+  webdav?: WebDavConfigInput;
+  github?: GithubConfigInput;
   see?: SeeConfigInput;
   http?: HttpConfigInput;
 }
@@ -141,6 +168,27 @@ export function defaultS3ConfigInput(): S3ConfigInput {
     forcePathStyle: true,
     customDomain: "",
     cacheControl: DEFAULT_CACHE_CONTROL,
+  };
+}
+
+export function defaultWebDavConfigInput(): WebDavConfigInput {
+  return {
+    endpoint: "",
+    root: "/",
+    username: "",
+    password: "",
+    useBearerToken: false,
+    publicBaseUrl: "",
+  };
+}
+
+export function defaultGithubConfigInput(): GithubConfigInput {
+  return {
+    owner: "",
+    repo: "",
+    root: "/",
+    token: "",
+    customDomain: "",
   };
 }
 
@@ -173,13 +221,33 @@ export function defaultHttpConfigInput(): HttpConfigInput {
 }
 
 export function providerLabel(kind: ProviderKind): string {
-  if (kind === "see") return "S.EE";
-  return kind === "http" ? "HTTP POST" : "S3";
+  switch (kind) {
+    case "webdav":
+      return "WebDAV";
+    case "github":
+      return "GitHub";
+    case "see":
+      return "S.EE";
+    case "http":
+      return "HTTP POST";
+    default:
+      return "S3";
+  }
 }
 
 export function profileSubtitle(profile: StorageProfile): string {
   if (profile.subtitle) return profile.subtitle;
   if (profile.provider === "s3" && profile.s3?.bucket) return profile.s3.bucket;
+  if (profile.provider === "webdav" && profile.webdav?.endpoint) {
+    try {
+      return new URL(profile.webdav.endpoint).host || "WebDAV";
+    } catch {
+      return profile.webdav.endpoint;
+    }
+  }
+  if (profile.provider === "github" && profile.github?.owner && profile.github?.repo) {
+    return `${profile.github.owner}/${profile.github.repo}`;
+  }
   if (profile.provider === "see") return profile.see?.domain || "s.ee";
   if (profile.provider === "http" && profile.http?.endpoint) {
     try {
@@ -418,6 +486,62 @@ export const HTTP_PROVIDER_PRESETS: HttpProviderPreset[] = [
     hint: "NodeSeek 官方图床，使用 X-API-Key 鉴权与 image 表单字段",
   },
   {
+    id: "lsky-pro",
+    label: "Lsky Pro",
+    endpoint: "https://your-lsky.example.com/api/v1/upload",
+    method: "POST",
+    fileField: "file",
+    authHeaderName: "Authorization",
+    authHeaderPrefix: "Bearer ",
+    responseUrlPath: "data.links.url",
+    responseKeyPath: "data.key",
+    responseSuccessPath: "status",
+    responseErrorPath: "message",
+    hint: "兰空图床 V2：替换为你的实例域名，使用 Bearer Token 鉴权",
+  },
+  {
+    id: "smms",
+    label: "SM.MS",
+    endpoint: "https://sm.ms/api/v2/upload",
+    method: "POST",
+    fileField: "smfile",
+    authHeaderName: "Authorization",
+    authHeaderPrefix: "",
+    responseUrlPath: "data.url",
+    responseKeyPath: "data.hash",
+    responseSuccessPath: "success",
+    responseErrorPath: "message",
+    hint: "SM.MS 图床 API v2：Authorization 直接填 Token（不加 Bearer）",
+  },
+  {
+    id: "chevereto",
+    label: "Chevereto",
+    endpoint: "https://your-chevereto.example.com/api/1/upload",
+    method: "POST",
+    fileField: "source",
+    authHeaderName: "X-API-Key",
+    authHeaderPrefix: "",
+    responseUrlPath: "image.url",
+    responseKeyPath: "image.name",
+    responseSuccessPath: "",
+    responseErrorPath: "error.message",
+    hint: "Chevereto V4：替换为你的实例域名，使用 X-API-Key 鉴权",
+  },
+  {
+    id: "easyimage",
+    label: "EasyImage",
+    endpoint: "https://your-easyimage.example.com/api/index.php",
+    method: "POST",
+    fileField: "image",
+    authHeaderName: "",
+    authHeaderPrefix: "",
+    responseUrlPath: "url",
+    responseKeyPath: "",
+    responseSuccessPath: "",
+    responseErrorPath: "message",
+    hint: "简单图床 2.0：请在下方「额外表单字段」中添加 token = 你的 API Token",
+  },
+  {
     id: "custom-http",
     label: "自定义 HTTP POST",
     endpoint: "",
@@ -429,7 +553,7 @@ export const HTTP_PROVIDER_PRESETS: HttpProviderPreset[] = [
     responseKeyPath: "",
     responseSuccessPath: "",
     responseErrorPath: "message",
-    hint: "适用于任意 multipart/form-data 上传接口（如 Lsky Pro、EasyImage、自建 API）",
+    hint: "适用于任意 multipart/form-data 上传接口（如自建 API）",
   },
 ];
 
@@ -439,7 +563,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     targetFormat: "webp",
     quality: 80,
     losslessWebp: false,
-    avifSpeed: 6,
+    avifSpeed: 8,
     maxWidth: null,
     maxHeight: null,
     stripExif: true,
@@ -477,6 +601,36 @@ function normalizeProfileInput(profile: StorageProfileInput): StorageProfileInpu
         ...s3,
         cacheControl: s3.cacheControl ?? DEFAULT_CACHE_CONTROL,
       },
+      webdav: undefined,
+      github: undefined,
+      see: undefined,
+      http: undefined,
+    };
+  }
+  if (profile.provider === "webdav") {
+    const webdav = profile.webdav ?? defaultWebDavConfigInput();
+    return {
+      ...profile,
+      s3: undefined,
+      webdav: {
+        ...webdav,
+        root: webdav.root.trim() || "/",
+      },
+      github: undefined,
+      see: undefined,
+      http: undefined,
+    };
+  }
+  if (profile.provider === "github") {
+    const github = profile.github ?? defaultGithubConfigInput();
+    return {
+      ...profile,
+      s3: undefined,
+      webdav: undefined,
+      github: {
+        ...github,
+        root: github.root.trim() || "/",
+      },
       see: undefined,
       http: undefined,
     };
@@ -486,6 +640,8 @@ function normalizeProfileInput(profile: StorageProfileInput): StorageProfileInpu
     return {
       ...profile,
       s3: undefined,
+      webdav: undefined,
+      github: undefined,
       see: {
         ...see,
         baseUrl: see.baseUrl.trim() || DEFAULT_SEE_BASE_URL,
@@ -497,6 +653,8 @@ function normalizeProfileInput(profile: StorageProfileInput): StorageProfileInpu
   return {
     ...profile,
     s3: undefined,
+    webdav: undefined,
+    github: undefined,
     see: undefined,
     http: {
       ...http,

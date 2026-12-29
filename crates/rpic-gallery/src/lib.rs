@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use directories::ProjectDirs;
 use rpic_compress::CompressOptions;
-use rpic_storage::{HttpConfig, ProviderKind, S3Config, SeeConfig, StorageProfile};
+use rpic_storage::{
+    GithubConfig, HttpConfig, ProviderKind, S3Config, SeeConfig, StorageProfile, WebDavConfig,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -551,7 +553,7 @@ impl GalleryStore {
             let config_json: String = row.get(14)?;
 
             let provider = ProviderKind::from_db_str(&provider_str);
-            let (s3, see, http) = match provider {
+            let (s3, webdav, github, see, http) = match provider {
                 ProviderKind::S3 => {
                     let mut cfg = serde_json::from_str::<S3Config>(&config_json)
                         .ok()
@@ -575,19 +577,31 @@ impl GalleryStore {
                             },
                         });
                     cfg.secret_access_key.clear();
-                    (Some(cfg), None, None)
+                    (Some(cfg), None, None, None, None)
+                }
+                ProviderKind::Webdav => {
+                    let mut cfg = serde_json::from_str::<WebDavConfig>(&config_json)
+                        .unwrap_or_default();
+                    cfg.password.clear();
+                    (None, Some(cfg), None, None, None)
+                }
+                ProviderKind::Github => {
+                    let mut cfg = serde_json::from_str::<GithubConfig>(&config_json)
+                        .unwrap_or_default();
+                    cfg.token.clear();
+                    (None, None, Some(cfg), None, None)
                 }
                 ProviderKind::See => {
                     let mut cfg = serde_json::from_str::<SeeConfig>(&config_json)
                         .unwrap_or_default();
                     cfg.api_token.clear();
-                    (None, Some(cfg), None)
+                    (None, None, None, Some(cfg), None)
                 }
                 ProviderKind::Http => {
                     let mut cfg = serde_json::from_str::<HttpConfig>(&config_json)
                         .unwrap_or_default();
                     cfg.auth_secret.clear();
-                    (None, None, Some(cfg))
+                    (None, None, None, None, Some(cfg))
                 }
             };
 
@@ -604,6 +618,8 @@ impl GalleryStore {
                     url_suffix,
                     is_default,
                     s3,
+                    webdav,
+                    github,
                     see,
                     http,
                 },
@@ -675,6 +691,36 @@ impl GalleryStore {
                         } else {
                             cfg.cache_control
                         },
+                        json,
+                    )
+                }
+                ProviderKind::Webdav => {
+                    let mut cfg = profile.webdav.clone().unwrap_or_default();
+                    cfg.password.clear();
+                    let json = serde_json::to_string(&cfg)?;
+                    (
+                        cfg.endpoint,
+                        String::new(),
+                        cfg.root,
+                        cfg.username,
+                        0i64,
+                        cfg.public_base_url,
+                        String::new(),
+                        json,
+                    )
+                }
+                ProviderKind::Github => {
+                    let mut cfg = profile.github.clone().unwrap_or_default();
+                    cfg.token.clear();
+                    let json = serde_json::to_string(&cfg)?;
+                    (
+                        format!("{}/{}", cfg.owner, cfg.repo),
+                        String::new(),
+                        cfg.root,
+                        "Authorization".to_owned(),
+                        0i64,
+                        cfg.custom_domain,
+                        String::new(),
                         json,
                     )
                 }
@@ -956,6 +1002,8 @@ mod tests {
             url_suffix: "".into(),
             is_default: false,
             s3: None,
+            webdav: None,
+            github: None,
             see: None,
             http: Some(HttpConfig::nodeimage_preset("ni-api-key")),
         };
@@ -981,6 +1029,8 @@ mod tests {
             url_suffix: "".into(),
             is_default: false,
             s3: None,
+            webdav: None,
+            github: None,
             see: Some(SeeConfig {
                 base_url: "https://s.ee/api/v1".into(),
                 api_token: "see-secret-token".into(),

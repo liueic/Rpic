@@ -4,13 +4,16 @@ import { FileDialog } from "nsh/desktop";
 import {
   DEFAULT_CACHE_CONTROL,
   DEFAULT_SEE_BASE_URL,
+  defaultGithubConfigInput,
   defaultHttpConfigInput,
   defaultS3ConfigInput,
   defaultSeeConfigInput,
+  defaultWebDavConfigInput,
   HTTP_PROVIDER_PRESETS,
   providerLabel,
   RpicApi,
   S3_PROVIDER_PRESETS,
+  type GithubConfigInput,
   type HttpConfigInput,
   type HttpMethod,
   type HttpProviderPreset,
@@ -20,6 +23,7 @@ import {
   type SeeConfigInput,
   type StorageProfile,
   type StorageProfileInput,
+  type WebDavConfigInput,
 } from "../api/rpicApi";
 import {
   NativeButton,
@@ -44,9 +48,17 @@ export interface StoragePageProps {
 const DEFAULT_PATH_TEMPLATE = "{year}/{month}/{day}/{md5}.{ext}";
 
 const PROVIDER_OPTIONS: { id: ProviderKind; label: string }[] = [
-  { id: "s3", label: "S3 对象存储" },
+  { id: "s3", label: "S3" },
+  { id: "webdav", label: "WebDAV" },
+  { id: "github", label: "GitHub" },
   { id: "see", label: "S.EE" },
-  { id: "http", label: "HTTP POST" },
+  { id: "http", label: "HTTP" },
+];
+
+const WEBDAV_PRESETS: { label: string; endpoint: string; root: string }[] = [
+  { label: "Alist / OpenList", endpoint: "https://your-alist.example.com/dav", root: "/images" },
+  { label: "Nextcloud", endpoint: "https://cloud.example.com/remote.php/dav/files/USER", root: "/images" },
+  { label: "坚果云", endpoint: "https://dav.jianguoyun.com/dav", root: "/Rpic" },
 ];
 
 const HTTP_METHOD_OPTIONS: { id: HttpMethod; label: string }[] = [
@@ -103,6 +115,8 @@ function emptyDraft(provider: ProviderKind = "s3"): StorageProfileInput {
     urlSuffix: "",
     isDefault: false,
     s3: defaultS3ConfigInput(),
+    webdav: defaultWebDavConfigInput(),
+    github: defaultGithubConfigInput(),
     see: defaultSeeConfigInput(),
     http: defaultHttpConfigInput(),
   };
@@ -123,6 +137,20 @@ function profileToDraft(p: StorageProfile): StorageProfileInput {
           secretAccessKey: "",
         }
       : defaultS3ConfigInput(),
+    webdav: p.webdav
+      ? {
+          ...p.webdav,
+          root: p.webdav.root || "/",
+          password: "",
+        }
+      : defaultWebDavConfigInput(),
+    github: p.github
+      ? {
+          ...p.github,
+          root: p.github.root || "/",
+          token: "",
+        }
+      : defaultGithubConfigInput(),
     see: p.see
       ? {
           ...p.see,
@@ -151,6 +179,7 @@ export function StoragePage(props: StoragePageProps) {
   const draft = signal<StorageProfileInput>(target ? profileToDraft(target) : emptyDraft("s3"));
   const headerRows = signal<KvRow[]>(recordToKvRows(target?.http?.headers));
   const extraFieldRows = signal<KvRow[]>(recordToKvRows(target?.http?.extraFields));
+  const seeDomains = signal<string[]>([]);
   const editingHasSavedSecret = signal(Boolean(target?.hasSecret));
   const busy = signal(false);
   const testing = signal(false);
@@ -159,6 +188,8 @@ export function StoragePage(props: StoragePageProps) {
 
   const isEditingForm = () => creating() || selectedId() !== "";
   const currentS3 = (): S3ConfigInput => draft().s3 ?? defaultS3ConfigInput();
+  const currentWebDav = (): WebDavConfigInput => draft().webdav ?? defaultWebDavConfigInput();
+  const currentGithub = (): GithubConfigInput => draft().github ?? defaultGithubConfigInput();
   const currentSee = (): SeeConfigInput => draft().see ?? defaultSeeConfigInput();
   const currentHttp = (): HttpConfigInput => draft().http ?? defaultHttpConfigInput();
 
@@ -167,6 +198,7 @@ export function StoragePage(props: StoragePageProps) {
     draft.set(emptyDraft("s3"));
     headerRows.set([]);
     extraFieldRows.set([]);
+    seeDomains.set([]);
     editingHasSavedSecret.set(false);
     feedback.set(null);
     creating.set(true);
@@ -178,6 +210,7 @@ export function StoragePage(props: StoragePageProps) {
     draft.set(profileToDraft(p));
     headerRows.set(recordToKvRows(p.http?.headers));
     extraFieldRows.set(recordToKvRows(p.http?.extraFields));
+    seeDomains.set([]);
     editingHasSavedSecret.set(p.hasSecret);
     feedback.set(null);
   }
@@ -201,6 +234,8 @@ export function StoragePage(props: StoragePageProps) {
         provider: next,
         name: nextName,
         s3: cur.s3 ?? defaultS3ConfigInput(),
+        webdav: cur.webdav ?? defaultWebDavConfigInput(),
+        github: cur.github ?? defaultGithubConfigInput(),
         see: cur.see ?? defaultSeeConfigInput(),
         http: cur.http ?? defaultHttpConfigInput(),
       };
@@ -261,6 +296,20 @@ export function StoragePage(props: StoragePageProps) {
     }));
   }
 
+  function updateWebDavField<K extends keyof WebDavConfigInput>(key: K, val: WebDavConfigInput[K]) {
+    draft.update((cur) => ({
+      ...cur,
+      webdav: { ...(cur.webdav ?? defaultWebDavConfigInput()), [key]: val },
+    }));
+  }
+
+  function updateGithubField<K extends keyof GithubConfigInput>(key: K, val: GithubConfigInput[K]) {
+    draft.update((cur) => ({
+      ...cur,
+      github: { ...(cur.github ?? defaultGithubConfigInput()), [key]: val },
+    }));
+  }
+
   function updateSeeField<K extends keyof SeeConfigInput>(key: K, val: SeeConfigInput[K]) {
     draft.update((cur) => ({
       ...cur,
@@ -281,6 +330,8 @@ export function StoragePage(props: StoragePageProps) {
       ...d,
       isDefault: makeDefault || d.isDefault,
       s3: d.provider === "s3" ? (d.s3 ?? defaultS3ConfigInput()) : undefined,
+      webdav: d.provider === "webdav" ? (d.webdav ?? defaultWebDavConfigInput()) : undefined,
+      github: d.provider === "github" ? (d.github ?? defaultGithubConfigInput()) : undefined,
       see: d.provider === "see" ? (d.see ?? defaultSeeConfigInput()) : undefined,
       http:
         d.provider === "http"
@@ -308,6 +359,34 @@ export function StoragePage(props: StoragePageProps) {
       }
       if (!s3.secretAccessKey.trim() && !editingHasSavedSecret()) {
         feedback.set({ kind: "error", message: "请填写 SecretAccessKey" });
+        return;
+      }
+    } else if (d.provider === "webdav") {
+      const dav = d.webdav!;
+      if (!dav.endpoint.trim()) {
+        feedback.set({ kind: "error", message: "请填写 WebDAV Endpoint URL" });
+        return;
+      }
+      if (!/^https?:\/\//i.test(dav.endpoint.trim())) {
+        feedback.set({ kind: "error", message: "WebDAV Endpoint 必须以 http:// 或 https:// 开头" });
+        return;
+      }
+      if (dav.useBearerToken && !dav.password.trim() && !editingHasSavedSecret()) {
+        feedback.set({ kind: "error", message: "已启用 Bearer Token，请填写 Token" });
+        return;
+      }
+      if (!dav.useBearerToken && dav.username.trim() && !dav.password && !editingHasSavedSecret()) {
+        feedback.set({ kind: "error", message: "已填写用户名，请同时填写密码" });
+        return;
+      }
+    } else if (d.provider === "github") {
+      const gh = d.github!;
+      if (!gh.owner.trim() || !gh.repo.trim()) {
+        feedback.set({ kind: "error", message: "GitHub Owner 和仓库名为必填项" });
+        return;
+      }
+      if (!gh.token.trim() && !editingHasSavedSecret()) {
+        feedback.set({ kind: "error", message: "请填写 GitHub Personal Access Token" });
         return;
       }
     } else if (d.provider === "see") {
@@ -372,11 +451,30 @@ export function StoragePage(props: StoragePageProps) {
       message:
         draft().provider === "see"
           ? "正在通过只读域名接口校验 S.EE API Token…"
-          : "正在向目标存储桶写入并清理探测文件…",
+          : draft().provider === "github"
+            ? "正在向目标 GitHub 仓库写入并删除探测文件…"
+            : "正在向目标存储写入并清理探测文件…",
     });
     try {
       const msg = await RpicApi.testProfile(buildPayload(false));
-      feedback.set({ kind: "success", message: msg });
+      let displayMsg = msg;
+      if (draft().provider === "see") {
+        const match = msg.match(/可用域名：([^（(]+)/);
+        if (match) {
+          const domains = match[1]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (domains.length > 0) {
+            seeDomains.set(domains);
+            if (!currentSee().domain.trim()) {
+              updateSeeField("domain", domains[0]);
+              displayMsg = `${msg} · 已自动填入「${domains[0]}」`;
+            }
+          }
+        }
+      }
+      feedback.set({ kind: "success", message: displayMsg });
     } catch (err) {
       feedback.set({ kind: "error", message: String(err) });
     } finally {
@@ -636,7 +734,7 @@ export function StoragePage(props: StoragePageProps) {
                     style={{ height: 26 }}
                   />
                 </If>
-                <If when={draft().provider === "s3" || draft().provider === "see"}>
+                <If when={draft().provider !== "http"}>
                   <NativeButton
                     variant="subtle"
                     icon="plug"
@@ -688,7 +786,7 @@ export function StoragePage(props: StoragePageProps) {
                 <NativeSegmentedControl
                   options={PROVIDER_OPTIONS}
                   value={draft().provider}
-                  segmentWidth={96}
+                  segmentWidth={74}
                   onChange={switchProvider}
                 />
               </View>
@@ -891,6 +989,278 @@ export function StoragePage(props: StoragePageProps) {
                 </View>
               </If>
 
+              {/* ---- WebDAV Provider Form (OpenDAL) ---- */}
+              <If when={draft().provider === "webdav"}>
+                <View>
+                  <NativeSectionTitle title="WebDAV 连接与凭据" />
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 8, marginTop: 2 }}>
+                    <Each of={WEBDAV_PRESETS} key={(p) => p.label}>
+                      {(preset) => (
+                        <NativeChip
+                          compact
+                          label={preset().label}
+                          active={currentWebDav().endpoint === preset().endpoint}
+                          onPress={() =>
+                            draft.update((cur) => ({
+                              ...cur,
+                              name: cur.name.trim() ? cur.name : preset().label,
+                              webdav: {
+                                ...(cur.webdav ?? defaultWebDavConfigInput()),
+                                endpoint: preset().endpoint,
+                                root: preset().root,
+                              },
+                            }))
+                          }
+                        />
+                      )}
+                    </Each>
+                  </View>
+
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="名称："
+                        labelWidth={124}
+                        placeholder="例如：我的 Alist / NAS"
+                        value={draft().name}
+                        onChange={(v) => updateRootField("name", v)}
+                      />
+                      <NativeTextBox
+                        label="Endpoint："
+                        labelWidth={124}
+                        placeholder="https://dav.example.com/dav"
+                        value={currentWebDav().endpoint}
+                        onChange={(v) => updateWebDavField("endpoint", v)}
+                      />
+                      <NativeTextBox
+                        label="根目录："
+                        labelWidth={124}
+                        placeholder="/images"
+                        value={currentWebDav().root}
+                        onChange={(v) => updateWebDavField("root", v)}
+                      />
+                      <If when={!currentWebDav().useBearerToken}>
+                        <NativeTextBox
+                          label="用户名："
+                          labelWidth={124}
+                          placeholder="留空则尝试匿名访问"
+                          value={currentWebDav().username}
+                          onChange={(v) => updateWebDavField("username", v)}
+                        />
+                      </If>
+                      <NativeTextBox
+                        label={currentWebDav().useBearerToken ? "Token：" : "密码："}
+                        labelWidth={124}
+                        placeholder={
+                          editingHasSavedSecret()
+                            ? "已保存在系统钥匙串，留空保持不变"
+                            : currentWebDav().useBearerToken
+                              ? "Bearer Token"
+                              : "WebDAV 密码 / 应用密码"
+                        }
+                        masked
+                        value={currentWebDav().password}
+                        onChange={(v) => updateWebDavField("password", v)}
+                      />
+                    </View>
+                    <NativeToggleRow
+                      title="使用 Bearer Token 认证"
+                      description="开启后发送 Authorization: Bearer <Token>，替代 Basic Auth"
+                      checked={currentWebDav().useBearerToken}
+                      onChange={(v) => updateWebDavField("useBearerToken", v)}
+                    />
+                  </NativeGroup>
+
+                  <NativeSectionTitle title="外链与路径" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="公开访问前缀："
+                        labelWidth={124}
+                        placeholder="可选，如 https://cdn.example.com/images"
+                        hint="留空则直接使用 Endpoint + 根目录 + 对象路径"
+                        value={currentWebDav().publicBaseUrl}
+                        onChange={(v) => updateWebDavField("publicBaseUrl", v)}
+                      />
+                      <NativeTextBox
+                        label="URL 后缀："
+                        labelWidth={124}
+                        placeholder="可选，拼接到返回链接末尾"
+                        value={draft().urlSuffix}
+                        onChange={(v) => updateRootField("urlSuffix", v)}
+                      />
+                      <NativeTextBox
+                        label="路径模板："
+                        labelWidth={124}
+                        hint="变量：{year} {month} {day} {md5} {md5_16} {sha256_16} {uuid} {timestamp} {ext}"
+                        value={draft().pathTemplate}
+                        onChange={(v) => updateRootField("pathTemplate", v)}
+                      />
+                    </View>
+                  </NativeGroup>
+
+                  <View style={{ marginTop: 10, flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
+                      {(preset) => (
+                        <NativeChip
+                          compact
+                          label={preset().label}
+                          active={
+                            (draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template
+                          }
+                          onPress={() => updateRootField("pathTemplate", preset().template)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </View>
+              </If>
+
+              {/* ---- GitHub Provider Form (OpenDAL) ---- */}
+              <If when={draft().provider === "github"}>
+                <View>
+                  <NativeSectionTitle title="GitHub 仓库与凭据" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <NativeTextBox
+                        label="名称："
+                        labelWidth={124}
+                        placeholder="例如：GitHub 图床"
+                        value={draft().name}
+                        onChange={(v) => updateRootField("name", v)}
+                      />
+                      <NativeTextBox
+                        label="Owner："
+                        labelWidth={124}
+                        placeholder="用户名或组织名，例如 liueic"
+                        value={currentGithub().owner}
+                        onChange={(v) => updateGithubField("owner", v)}
+                      />
+                      <NativeTextBox
+                        label="仓库名："
+                        labelWidth={124}
+                        placeholder="例如 images"
+                        value={currentGithub().repo}
+                        onChange={(v) => updateGithubField("repo", v)}
+                      />
+                      <NativeTextBox
+                        label="目录路径："
+                        labelWidth={124}
+                        placeholder="/images（默认仓库根目录）"
+                        hint="OpenDAL 0.53 使用仓库默认分支，PAT 需授予 Contents: Read and write 权限"
+                        value={currentGithub().root}
+                        onChange={(v) => updateGithubField("root", v)}
+                      />
+                      <NativeTextBox
+                        label="Access Token："
+                        labelWidth={124}
+                        placeholder={
+                          editingHasSavedSecret()
+                            ? "已保存在系统钥匙串，留空保持不变"
+                            : "github_pat_... 或 ghp_..."
+                        }
+                        masked
+                        value={currentGithub().token}
+                        onChange={(v) => updateGithubField("token", v)}
+                      />
+                    </View>
+                  </NativeGroup>
+
+                  <NativeSectionTitle title="外链与路径" />
+                  <NativeGroup>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 11,
+                        backgroundColor: token("card"),
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                        <NativeChip
+                          compact
+                          label="raw.githubusercontent"
+                          active={!currentGithub().customDomain.trim()}
+                          onPress={() => updateGithubField("customDomain", "")}
+                        />
+                        <NativeChip
+                          compact
+                          label="jsDelivr CDN"
+                          active={currentGithub().customDomain.includes("cdn.jsdelivr.net")}
+                          onPress={() => {
+                            const owner = currentGithub().owner.trim() || "owner";
+                            const repo = currentGithub().repo.trim() || "repo";
+                            const root = currentGithub().root.trim().replace(/^\/+|\/+$/g, "");
+                            const base = root
+                              ? `https://cdn.jsdelivr.net/gh/${owner}/${repo}@main/${root}`
+                              : `https://cdn.jsdelivr.net/gh/${owner}/${repo}@main`;
+                            updateGithubField("customDomain", base);
+                          }}
+                        />
+                      </View>
+                      <NativeTextBox
+                        label="自定义域名："
+                        labelWidth={124}
+                        placeholder="可选，如 https://cdn.jsdelivr.net/gh/owner/repo@main/images"
+                        hint="留空默认使用 raw.githubusercontent.com/<owner>/<repo>/HEAD/<path>"
+                        value={currentGithub().customDomain}
+                        onChange={(v) => updateGithubField("customDomain", v)}
+                      />
+                      <NativeTextBox
+                        label="URL 后缀："
+                        labelWidth={124}
+                        placeholder="可选，拼接到返回链接末尾"
+                        value={draft().urlSuffix}
+                        onChange={(v) => updateRootField("urlSuffix", v)}
+                      />
+                      <NativeTextBox
+                        label="路径模板："
+                        labelWidth={124}
+                        hint="变量：{year} {month} {day} {md5} {md5_16} {sha256_16} {uuid} {timestamp} {ext}"
+                        value={draft().pathTemplate}
+                        onChange={(v) => updateRootField("pathTemplate", v)}
+                      />
+                    </View>
+                  </NativeGroup>
+
+                  <View style={{ marginTop: 10, flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <Each of={PATH_TEMPLATE_PRESETS} key={(p) => p.template}>
+                      {(preset) => (
+                        <NativeChip
+                          compact
+                          label={preset().label}
+                          active={
+                            (draft().pathTemplate || DEFAULT_PATH_TEMPLATE) === preset().template
+                          }
+                          onPress={() => updateRootField("pathTemplate", preset().template)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </View>
+              </If>
+
               {/* ---- S.EE Provider Form ---- */}
               <If when={draft().provider === "see"}>
                 <View>
@@ -927,10 +1297,32 @@ export function StoragePage(props: StoragePageProps) {
                         label="分享域名："
                         labelWidth={124}
                         placeholder="可选，如 s.ee 或 i.see.you"
-                        hint="留空使用账号默认域名；点击右上角「测试连接」可零配额校验 Token 并列出可用域名"
+                        hint="留空使用账号默认域名；点击右上角「测试连接」可零配额校验 Token 并自动列出/回填可用域名"
                         value={currentSee().domain}
                         onChange={(v) => updateSeeField("domain", v)}
                       />
+                      <If when={seeDomains().length > 0}>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            gap: 6,
+                            paddingLeft: 134,
+                            paddingTop: 2,
+                          }}
+                        >
+                          <Each of={seeDomains()} key={(d) => d}>
+                            {(domain) => (
+                              <NativeChip
+                                compact
+                                label={domain()}
+                                active={currentSee().domain.trim() === domain()}
+                                onPress={() => updateSeeField("domain", domain())}
+                              />
+                            )}
+                          </Each>
+                        </View>
+                      </If>
                     </View>
                     <NativeToggleRow
                       title="默认设为私有上传"
