@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "rpic-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "image",
  "rpic-compress",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "rpic-compress"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ab_glyph",
  "avif-serialize",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "rpic-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arboard",
  "chrono",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "rpic-gallery"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "directories",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "rpic-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "opendal",
