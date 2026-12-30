@@ -268,24 +268,39 @@ jobs:
 
       - name: Stage Windows release assets and update archive
         if: matrix.target == 'windows'
-        shell: bash
+        shell: pwsh
         run: |
-          VER="${{ steps.version.outputs.app_version }}"
-          mkdir -p dist/out/updates dist/out/assets
+          $ver = "${{ steps.version.outputs.app_version }}"
+          $arch = "${{ matrix.arch }}"
+          $cliSrc = "crates/target/release/${{ matrix.cli_bin }}"
+          New-Item -ItemType Directory -Force -Path "dist/out/updates", "dist/out/assets" | Out-Null
+
+          # Bundle rpic-cli.exe beside Rpic.exe for out-of-the-box Typora integration
+          $appExe = Get-ChildItem -Path "dist/app" -Recurse -Filter "Rpic.exe" | Select-Object -First 1
+          $winZip = Get-ChildItem -Path "dist/app" -Depth 2 -Filter "*.zip" | Select-Object -First 1
+          if ($appExe -and $winZip) {
+            $bundleDir = $appExe.Directory.FullName
+            Copy-Item $cliSrc -Destination (Join-Path $bundleDir "rpic-cli.exe") -Force
+            Remove-Item $winZip.FullName -Force
+            Compress-Archive -Path $bundleDir -DestinationPath $winZip.FullName -Force
+            Write-Host "Rebuilt $($winZip.Name) with bundled rpic-cli.exe"
+          }
 
           # Preserve NSH update archive verbatim for `nsh update-manifest`
-          find dist/app -maxdepth 2 -type f \( -name "*.zip" -o -name "*.tar.gz" \) -exec cp {} dist/out/updates/ \;
+          Get-ChildItem -Path "dist/app" -Depth 2 -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*.tar.gz" } | ForEach-Object {
+            Copy-Item $_.FullName -Destination "dist/out/updates/" -Force
+          }
 
           # Stage standalone rpic-cli.exe
-          cp "crates/target/release/${{ matrix.cli_bin }}" "dist/out/assets/rpic-cli-${VER}-windows-${{ matrix.arch }}.exe"
+          Copy-Item $cliSrc -Destination "dist/out/assets/rpic-cli-${ver}-windows-${arch}.exe" -Force
 
           # Ensure Windows users also have an obvious versioned portable zip if nsh named it Rpic.zip
-          if [ -f "dist/app/Rpic.zip" ] && [ -z "$(find dist/out/updates -name 'Rpic-*-windows-*.zip')" ]; then
-            cp "dist/app/Rpic.zip" "dist/out/assets/Rpic-${VER}-windows-${{ matrix.arch }}.zip"
-          fi
+          if ((Test-Path "dist/app/Rpic.zip") -and -not (Get-ChildItem -Path "dist/out/updates" -Filter "Rpic-*-windows-*.zip")) {
+            Copy-Item "dist/app/Rpic.zip" -Destination "dist/out/assets/Rpic-${ver}-windows-${arch}.zip" -Force
+          }
 
-          echo "=== Staged Windows Release ==="
-          ls -lh dist/out/assets dist/out/updates
+          Write-Host "=== Staged Windows Release ==="
+          Get-ChildItem -Path "dist/out/assets", "dist/out/updates" | Select-Object FullName, Length
 
       - name: Upload staged artifacts
         uses: actions/upload-artifact@v4

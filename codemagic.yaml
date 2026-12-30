@@ -115,6 +115,20 @@ workflows:
             exit 1
           fi
 
+          # Bundle rpic-cli inside Rpic.app/Contents/MacOS/ for out-of-the-box Typora integration
+          cp crates/target/release/rpic-cli "$APP_PATH/Contents/MacOS/rpic-cli"
+          chmod +x "$APP_PATH/Contents/MacOS/rpic-cli"
+          codesign --force --sign - "$APP_PATH/Contents/MacOS/rpic-cli"
+          codesign --force --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+          # Rebuild the NSH update archive so auto-updates also carry the bundled rpic-cli
+          UPDATE_TAR="$(find dist/app -maxdepth 2 -type f \( -name "*-*-*-*.tar.gz" -o -name "*-*-*-*.zip" \) | head -n 1 || true)"
+          if [ -n "$UPDATE_TAR" ] && [[ "$UPDATE_TAR" == *.tar.gz ]]; then
+            echo "==> Rebuilding update archive with bundled rpic-cli: $UPDATE_TAR"
+            COPYFILE_DISABLE=1 tar -czf "$UPDATE_TAR" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+          fi
+
           # Retina multi-resolution TIFF background (660x400 @1x + 1320x800 @2x)
           BG_SRC="$CM_BUILD_DIR/assets/dmg-background.png"
           BG_1X="$CM_BUILD_DIR/dist/dmg-work/dmg-bg-1x.png"

@@ -59,6 +59,20 @@ if [ -z "$APP_PATH" ]; then
   exit 1
 fi
 
+echo "==> Bundling rpic-cli inside Rpic.app/Contents/MacOS/..."
+cp "$SRC_DIR/crates/target/release/rpic-cli" "$APP_PATH/Contents/MacOS/rpic-cli"
+chmod +x "$APP_PATH/Contents/MacOS/rpic-cli"
+codesign --force --sign - "$APP_PATH/Contents/MacOS/rpic-cli"
+codesign --force --sign - "$APP_PATH"
+codesign --verify --deep --strict "$APP_PATH"
+
+# Rebuild NSH update archive so auto-updates also carry the bundled rpic-cli
+UPDATE_TAR="$(find "$WORK_DIR/app" -maxdepth 2 -type f -name "*-*-*-*.tar.gz" | head -n 1 || true)"
+if [ -n "$UPDATE_TAR" ]; then
+  echo "==> Rebuilding update archive with bundled rpic-cli: $UPDATE_TAR"
+  COPYFILE_DISABLE=1 tar -czf "$UPDATE_TAR" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+fi
+
 echo "==> Building Retina multi-res TIFF background (660x400 @1x + 1320x800 @2x)..."
 BG_SRC="$ROOT_DIR/assets/dmg-background.png"
 BG_1X="$WORK_DIR/dmg-bg-1x.png"
