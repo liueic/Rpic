@@ -4,7 +4,6 @@
 //! with `X-API-Key` header and `image` multipart field), Lsky Pro, SM.MS, Chevereto,
 //! EasyImage, and custom API endpoints.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
@@ -12,7 +11,12 @@ use reqwest::Method;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{HttpConfig, HttpMethod, StorageError, StorageProfile, UploadRequest, UploadResult};
+use crate::{
+    shared_reqwest_client, HttpConfig, HttpMethod, StorageError, StorageProfile, UploadRequest,
+    UploadResult,
+};
+
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn validate_http(config: &HttpConfig) -> Result<(), StorageError> {
     let endpoint = config.endpoint.trim();
@@ -39,22 +43,6 @@ pub fn validate_http(config: &HttpConfig) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn shared_client() -> Result<&'static reqwest::Client, StorageError> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
-    }) {
-        Ok(c) => Ok(c),
-        Err(msg) => Err(StorageError::Init(msg.clone())),
-    }
-}
-
 pub async fn upload(
     profile: &StorageProfile,
     req: UploadRequest,
@@ -72,10 +60,11 @@ pub async fn upload(
         HttpMethod::Put => Method::PUT,
     };
 
-    let client = shared_client()?;
+    let client = shared_reqwest_client()?;
 
     let resp = client
         .request(method, config.endpoint.trim())
+        .timeout(HTTP_REQUEST_TIMEOUT)
         .headers(headers)
         .header(CONTENT_TYPE, content_type_header)
         .body(body)

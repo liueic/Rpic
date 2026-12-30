@@ -20,9 +20,36 @@ pub mod see;
 pub mod webdav;
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+
+/// Shared process-wide `reqwest::Client` with keep-alive connection pooling.
+///
+/// Reused by OpenDAL backends (via [`opendal::layers::HttpClientLayer`]), the
+/// generic HTTP backend, and the S.EE backend so TCP/TLS connections are pooled
+/// instead of spinning up separate pools per provider.
+///
+/// Intentionally omits a client-wide request timeout so OpenDAL's `TimeoutLayer`
+/// (`60s` request / `120s` I/O timeout) remains authoritative while direct HTTP
+/// backends set per-request timeouts on each `RequestBuilder`.
+pub fn shared_reqwest_client() -> Result<&'static reqwest::Client, StorageError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(StorageError::Init(msg.clone())),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -1279,5 +1306,288 @@ mod tests {
             build_public_url(&gh, "2026/12/pic.webp"),
             "https://cdn.jsdelivr.net/gh/liueic/images@main/assets/2026/12/pic.webp"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_reqwest_client_is_singleton_and_sends_user_agent() {
+        let c1 = shared_reqwest_client().expect("shared client init");
+        let c2 = opendal_shared::shared_reqwest_client().expect("re-exported client init");
+        assert!(std::ptr::eq(c1, c2));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let resp = c1
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(resp.text().await.unwrap(), "ok");
+
+        let raw_req = server.await.unwrap().to_ascii_lowercase();
+        let expected_ua = format!("user-agent: rpic/{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            raw_req.contains(&expected_ua),
+            "expected `{expected_ua}` in request headers, got:\n{raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opendal_http_client_layer_configures_all_services_and_uses_shared_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).into_owned();
+                captured.push(raw);
+
+                let body = b"hello-opendal-054";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+            captured
+        });
+
+        // Verify S3 and GitHub operators configure cleanly under OpenDAL 0.54 + HttpClientLayer.
+        let s3_cfg = S3Config {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            region: "us-east-1".into(),
+            bucket: "test-bucket".into(),
+            access_key_id: "ak-layer".into(),
+            secret_access_key: "sk-layer".into(),
+            force_path_style: true,
+            custom_domain: String::new(),
+            cache_control: default_cache_control(),
+        };
+        let s3_op = s3::build_operator(&s3_cfg).expect("s3 operator builds under 0.54");
+        assert_eq!(s3_op.info().scheme().into_static(), "s3");
+
+        let gh_cfg = GithubConfig {
+            owner: "octocat".into(),
+            repo: "assets".into(),
+            root: "/img".into(),
+            token: "ghp_layer_test".into(),
+            custom_domain: String::new(),
+        };
+        let gh_op = github::build_operator(&gh_cfg).expect("github operator builds under 0.54");
+        assert_eq!(gh_op.info().scheme().into_static(), "github");
+
+        // Verify WebDAV operator executes real HTTP requests through HttpClientLayer
+        // using the shared reqwest::Client (with Rpic User-Agent) and reuses cached Operator.
+        let dav_profile = StorageProfile {
+            id: "dav-layer-test".into(),
+            name: "Local WebDAV".into(),
+            provider: ProviderKind::Webdav,
+            path_template: default_path_template(),
+            url_suffix: String::new(),
+            is_default: false,
+            s3: None,
+            webdav: Some(WebDavConfig {
+                endpoint: format!("http://127.0.0.1:{port}/dav"),
+                root: "/pics".into(),
+                username: String::new(),
+                password: String::new(),
+                use_bearer_token: false,
+                public_base_url: String::new(),
+            }),
+            github: None,
+            see: None,
+            http: None,
+        };
+
+        let first = get_object_bytes(&dav_profile, "hello.txt").await.unwrap();
+        let second = get_object_bytes(&dav_profile, "hello.txt").await.unwrap();
+        assert_eq!(first.as_deref(), Some(b"hello-opendal-054".as_slice()));
+        assert_eq!(second.as_deref(), Some(b"hello-opendal-054".as_slice()));
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let expected_ua = format!("user-agent: rpic/{}", env!("CARGO_PKG_VERSION"));
+        for req in &requests {
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.starts_with("get /dav/pics/hello.txt "),
+                "unexpected WebDAV request line:\n{req}"
+            );
+            assert!(
+                lower.contains(&expected_ua),
+                "expected HttpClientLayer to inject shared reqwest client with `{expected_ua}`, got:\n{req}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_cache_hits_evicts_lru_and_fingerprints_provider_configs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        assert_eq!(opendal_shared::OPERATOR_CACHE_MAX_ENTRIES, 32);
+
+        let cache = Mutex::new(opendal_shared::OperatorCache::new(2));
+        let builds = AtomicUsize::new(0);
+
+        let make_op = |bucket: &str| -> Result<opendal::Operator, StorageError> {
+            builds.fetch_add(1, Ordering::SeqCst);
+            let builder = opendal::services::S3::default()
+                .bucket(bucket)
+                .region("us-east-1")
+                .endpoint("http://127.0.0.1:9000")
+                .access_key_id("ak")
+                .secret_access_key("sk")
+                .disable_config_load()
+                .disable_ec2_metadata();
+            let op = opendal::Operator::new(builder)
+                .map_err(|e| StorageError::Init(e.to_string()))?
+                .finish();
+            opendal_shared::configure_operator(op)
+        };
+
+        // First insert: miss -> builds = 1
+        let op_a1 =
+            opendal_shared::get_or_build_operator_in(&cache, "k-a".into(), || make_op("bucket-a"))
+                .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(op_a1.info().name(), "bucket-a");
+
+        // Second lookup of same key: cache hit -> builds still 1
+        let op_a2 =
+            opendal_shared::get_or_build_operator_in(&cache, "k-a".into(), || make_op("bucket-a"))
+                .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(op_a2.info().name(), "bucket-a");
+
+        // Insert second entry -> reaches cap of 2
+        let _op_b =
+            opendal_shared::get_or_build_operator_in(&cache, "k-b".into(), || make_op("bucket-b"))
+                .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Touch k-a so k-b becomes least recently used
+        let _ =
+            opendal_shared::get_or_build_operator_in(&cache, "k-a".into(), || make_op("bucket-a"))
+                .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Insert k-c -> must evict k-b (LRU), keeping k-a and k-c
+        let _op_c =
+            opendal_shared::get_or_build_operator_in(&cache, "k-c".into(), || make_op("bucket-c"))
+                .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains_key("k-a"));
+            assert!(!guard.contains_key("k-b"));
+            assert!(guard.contains_key("k-c"));
+        }
+
+        // Lookup evicted k-b -> rebuilds
+        let _op_b2 =
+            opendal_shared::get_or_build_operator_in(&cache, "k-b".into(), || make_op("bucket-b"))
+                .unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+
+        // Fingerprint boundary collision safety
+        assert_ne!(
+            opendal_shared::fingerprint_fields("s3", &["ab", "c"]),
+            opendal_shared::fingerprint_fields("s3", &["a", "bc"])
+        );
+
+        // S3 config fingerprinting: secret change invalidates, non-operator fields share key
+        let mut s3_a = S3Config {
+            endpoint: "https://s3.example.com".into(),
+            region: "".into(),
+            bucket: "photos".into(),
+            access_key_id: "ak1".into(),
+            secret_access_key: "secret-1".into(),
+            force_path_style: true,
+            custom_domain: "https://cdn-a.example.com".into(),
+            cache_control: "max-age=60".into(),
+        };
+        let mut s3_b = s3_a.clone();
+        s3_b.region = " us-east-1 ".into();
+        s3_b.custom_domain = "https://cdn-b.example.com".into();
+        s3_b.cache_control = "max-age=3600".into();
+        assert_eq!(s3::cache_key(&s3_a), s3::cache_key(&s3_b));
+
+        s3_a.secret_access_key = "secret-2".into();
+        assert_ne!(s3::cache_key(&s3_a), s3::cache_key(&s3_b));
+
+        // WebDAV config fingerprinting: trailing slash normalization & credential sensitivity
+        let mut dav_a = WebDavConfig {
+            endpoint: "https://dav.example.com/dav/".into(),
+            root: "pics/".into(),
+            username: "alice".into(),
+            password: "pw1".into(),
+            use_bearer_token: false,
+            public_base_url: "https://a.example.com".into(),
+        };
+        let mut dav_b = dav_a.clone();
+        dav_b.endpoint = "https://dav.example.com/dav".into();
+        dav_b.root = "/pics".into();
+        dav_b.public_base_url = "https://b.example.com".into();
+        assert_eq!(webdav::cache_key(&dav_a), webdav::cache_key(&dav_b));
+
+        dav_a.password = "pw2".into();
+        assert_ne!(webdav::cache_key(&dav_a), webdav::cache_key(&dav_b));
+        dav_a.password = "pw1".into();
+        dav_a.use_bearer_token = true;
+        assert_ne!(webdav::cache_key(&dav_a), webdav::cache_key(&dav_b));
+
+        // GitHub config fingerprinting: token sensitivity & root normalization
+        let mut gh_a = GithubConfig {
+            owner: "alice".into(),
+            repo: "img".into(),
+            root: "/assets/".into(),
+            token: "ghp_1".into(),
+            custom_domain: String::new(),
+        };
+        let mut gh_b = gh_a.clone();
+        gh_b.root = "assets".into();
+        gh_b.custom_domain = "https://cdn.jsdelivr.net/gh/alice/img@main/assets".into();
+        assert_eq!(github::cache_key(&gh_a), github::cache_key(&gh_b));
+
+        gh_a.token = "ghp_2".into();
+        assert_ne!(github::cache_key(&gh_a), github::cache_key(&gh_b));
     }
 }

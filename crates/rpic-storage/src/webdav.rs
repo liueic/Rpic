@@ -7,8 +7,8 @@ use opendal::services::Webdav;
 use opendal::Operator;
 
 use crate::opendal_shared::{
-    configure_operator, delete_key, encode_key_segments, join_root_and_key, list_dir,
-    normalize_root, probe_connection, read_bytes,
+    configure_operator, delete_key, encode_key_segments, fingerprint_fields, get_or_build_operator,
+    join_root_and_key, list_dir, normalize_root, probe_connection, read_bytes,
 };
 use crate::{CloudObject, StorageError, StorageProfile, UploadRequest, UploadResult, WebDavConfig};
 
@@ -36,25 +36,42 @@ pub fn validate_webdav(config: &WebDavConfig) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn build_operator(config: &WebDavConfig) -> Result<Operator, StorageError> {
+pub(crate) fn cache_key(config: &WebDavConfig) -> String {
+    let endpoint = config.endpoint.trim().trim_end_matches('/');
+    let root = normalize_root(&config.root);
+    let (auth_mode, user, secret) = if config.use_bearer_token {
+        ("bearer", "", config.password.trim())
+    } else if !config.username.trim().is_empty() {
+        ("basic", config.username.trim(), config.password.as_str())
+    } else {
+        ("anon", "", "")
+    };
+    fingerprint_fields("webdav", &[endpoint, &root, auth_mode, user, secret])
+}
+
+pub(crate) fn build_operator(config: &WebDavConfig) -> Result<Operator, StorageError> {
     validate_webdav(config)?;
 
-    let root = normalize_root(&config.root);
-    let mut builder = Webdav::default()
-        .endpoint(config.endpoint.trim().trim_end_matches('/'))
-        .root(&root);
+    let key = cache_key(config);
+    get_or_build_operator(key, || {
+        let root = normalize_root(&config.root);
+        let mut builder = Webdav::default()
+            .endpoint(config.endpoint.trim().trim_end_matches('/'))
+            .root(&root);
 
-    if config.use_bearer_token {
-        builder = builder.token(config.password.trim());
-    } else if !config.username.trim().is_empty() {
-        builder = builder
-            .username(config.username.trim())
-            .password(&config.password);
-    }
+        if config.use_bearer_token {
+            builder = builder.token(config.password.trim());
+        } else if !config.username.trim().is_empty() {
+            builder = builder
+                .username(config.username.trim())
+                .password(&config.password);
+        }
 
-    Operator::new(builder)
-        .map_err(|e| StorageError::Init(e.to_string()))
-        .map(|ab| configure_operator(ab.finish()))
+        let op = Operator::new(builder)
+            .map_err(|e| StorageError::Init(e.to_string()))?
+            .finish();
+        configure_operator(op)
+    })
 }
 
 pub async fn upload(

@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 chrono = "0.4"
-opendal = { version = "0.53", features = ["services-s3", "services-webdav", "services-github"] }
+opendal = { version = "0.54", features = ["services-s3", "services-webdav", "services-github"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

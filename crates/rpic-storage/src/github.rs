@@ -1,6 +1,6 @@
 //! GitHub Contents API storage backend powered by Apache OpenDAL.
 //!
-//! Uses a GitHub repository's default branch (OpenDAL 0.53 does not expose a
+//! Uses a GitHub repository's default branch (OpenDAL 0.54 does not expose a
 //! branch override on `services::Github`). Optionally pairs with jsDelivr or a
 //! custom CDN domain for public URLs.
 
@@ -8,8 +8,8 @@ use opendal::services::Github;
 use opendal::Operator;
 
 use crate::opendal_shared::{
-    configure_operator, delete_key, encode_key_segments, join_root_and_key, list_dir,
-    normalize_root, probe_connection, read_bytes,
+    configure_operator, delete_key, encode_key_segments, fingerprint_fields, get_or_build_operator,
+    join_root_and_key, list_dir, normalize_root, probe_connection, read_bytes,
 };
 use crate::{CloudObject, GithubConfig, StorageError, StorageProfile, UploadRequest, UploadResult};
 
@@ -28,19 +28,36 @@ pub fn validate_github(config: &GithubConfig) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn build_operator(config: &GithubConfig) -> Result<Operator, StorageError> {
+pub(crate) fn cache_key(config: &GithubConfig) -> String {
+    let root = normalize_root(&config.root);
+    fingerprint_fields(
+        "github",
+        &[
+            config.owner.trim(),
+            config.repo.trim(),
+            &root,
+            config.token.trim(),
+        ],
+    )
+}
+
+pub(crate) fn build_operator(config: &GithubConfig) -> Result<Operator, StorageError> {
     validate_github(config)?;
 
-    let root = normalize_root(&config.root);
-    let builder = Github::default()
-        .owner(config.owner.trim())
-        .repo(config.repo.trim())
-        .root(&root)
-        .token(config.token.trim());
+    let key = cache_key(config);
+    get_or_build_operator(key, || {
+        let root = normalize_root(&config.root);
+        let builder = Github::default()
+            .owner(config.owner.trim())
+            .repo(config.repo.trim())
+            .root(&root)
+            .token(config.token.trim());
 
-    Operator::new(builder)
-        .map_err(|e| StorageError::Init(e.to_string()))
-        .map(|ab| configure_operator(ab.finish()))
+        let op = Operator::new(builder)
+            .map_err(|e| StorageError::Init(e.to_string()))?
+            .finish();
+        configure_operator(op)
+    })
 }
 
 pub async fn upload(

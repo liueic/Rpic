@@ -7,7 +7,8 @@ use opendal::services::S3;
 use opendal::Operator;
 
 use crate::opendal_shared::{
-    configure_operator, delete_key, encode_key_segments, list_dir, probe_connection, read_bytes,
+    configure_operator, delete_key, encode_key_segments, fingerprint_fields, get_or_build_operator,
+    list_dir, probe_connection, read_bytes,
 };
 use crate::{CloudObject, S3Config, StorageError, StorageProfile, UploadRequest, UploadResult};
 
@@ -26,31 +27,55 @@ pub fn validate_s3(config: &S3Config) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn build_operator(config: &S3Config) -> Result<Operator, StorageError> {
-    validate_s3(config)?;
-
+pub(crate) fn cache_key(config: &S3Config) -> String {
     let region = if config.region.trim().is_empty() {
         "us-east-1"
     } else {
         config.region.trim()
     };
+    let path_style = if config.force_path_style { "1" } else { "0" };
+    fingerprint_fields(
+        "s3",
+        &[
+            config.bucket.trim(),
+            region,
+            config.endpoint.trim(),
+            config.access_key_id.trim(),
+            config.secret_access_key.trim(),
+            path_style,
+        ],
+    )
+}
 
-    let mut builder = S3::default()
-        .bucket(config.bucket.trim())
-        .region(region)
-        .endpoint(config.endpoint.trim())
-        .access_key_id(config.access_key_id.trim())
-        .secret_access_key(config.secret_access_key.trim())
-        .disable_config_load()
-        .disable_ec2_metadata();
+pub(crate) fn build_operator(config: &S3Config) -> Result<Operator, StorageError> {
+    validate_s3(config)?;
 
-    if !config.force_path_style {
-        builder = builder.enable_virtual_host_style();
-    }
+    let key = cache_key(config);
+    get_or_build_operator(key, || {
+        let region = if config.region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            config.region.trim()
+        };
 
-    Operator::new(builder)
-        .map_err(|e| StorageError::Init(e.to_string()))
-        .map(|ab| configure_operator(ab.finish()))
+        let mut builder = S3::default()
+            .bucket(config.bucket.trim())
+            .region(region)
+            .endpoint(config.endpoint.trim())
+            .access_key_id(config.access_key_id.trim())
+            .secret_access_key(config.secret_access_key.trim())
+            .disable_config_load()
+            .disable_ec2_metadata();
+
+        if !config.force_path_style {
+            builder = builder.enable_virtual_host_style();
+        }
+
+        let op = Operator::new(builder)
+            .map_err(|e| StorageError::Init(e.to_string()))?
+            .finish();
+        configure_operator(op)
+    })
 }
 
 pub async fn upload(

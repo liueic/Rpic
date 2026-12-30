@@ -6,7 +6,6 @@
 //! - Delete: `GET  {base_url}/file/delete/{hash}`
 //! - Test:   `GET  {base_url}/file/domains` (read-only token check with zero upload quota usage)
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -14,11 +13,15 @@ use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{CloudObject, SeeConfig, StorageError, StorageProfile, UploadRequest, UploadResult};
+use crate::{
+    shared_reqwest_client, CloudObject, SeeConfig, StorageError, StorageProfile, UploadRequest,
+    UploadResult,
+};
 
 const DEFAULT_BASE_URL: &str = "https://s.ee/api/v1";
 const PAGE_SIZE: usize = 30;
 const MAX_LIST_PAGES: usize = 10;
+const SEE_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn default_base_url() -> String {
     DEFAULT_BASE_URL.to_owned()
@@ -47,22 +50,6 @@ pub fn validate_see(config: &SeeConfig) -> Result<(), StorageError> {
         ));
     }
     Ok(())
-}
-
-fn shared_client() -> Result<&'static reqwest::Client, StorageError> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
-    }) {
-        Ok(c) => Ok(c),
-        Err(msg) => Err(StorageError::Init(msg.clone())),
-    }
 }
 
 /// Official `sdotee/sdk.rs` sends `Authorization: <api_key>` verbatim (no forced `Bearer ` prefix).
@@ -97,9 +84,10 @@ pub async fn upload(
     let body = build_upload_multipart(config, &boundary, &req);
     let content_type = format!("multipart/form-data; boundary={boundary}");
 
-    let client = shared_client()?;
+    let client = shared_reqwest_client()?;
     let resp = client
         .post(&url)
+        .timeout(SEE_REQUEST_TIMEOUT)
         .header(AUTHORIZATION, auth)
         .header(CONTENT_TYPE, content_type)
         .body(body)
@@ -139,7 +127,7 @@ pub async fn list(
 
     let base = normalized_base_url(config);
     let auth = build_auth_header(&config.api_token)?;
-    let client = shared_client()?;
+    let client = shared_reqwest_client()?;
 
     let target = if limit == 0 { 200 } else { limit };
     let max_pages = target.div_ceil(PAGE_SIZE).clamp(1, MAX_LIST_PAGES);
@@ -149,6 +137,7 @@ pub async fn list(
         let url = format!("{base}/files?page={page}");
         let resp = client
             .get(&url)
+            .timeout(SEE_REQUEST_TIMEOUT)
             .header(AUTHORIZATION, auth.clone())
             .send()
             .await
@@ -200,10 +189,11 @@ pub async fn delete(profile: &StorageProfile, key: &str) -> Result<(), StorageEr
         encode_path_segment(hash)
     );
     let auth = build_auth_header(&config.api_token)?;
-    let client = shared_client()?;
+    let client = shared_reqwest_client()?;
 
     let resp = client
         .get(&url)
+        .timeout(SEE_REQUEST_TIMEOUT)
         .header(AUTHORIZATION, auth)
         .send()
         .await
@@ -242,10 +232,11 @@ pub async fn test_connection(profile: &StorageProfile) -> Result<String, Storage
     let started = Instant::now();
     let url = format!("{}/file/domains", normalized_base_url(config));
     let auth = build_auth_header(&config.api_token)?;
-    let client = shared_client()?;
+    let client = shared_reqwest_client()?;
 
     let resp = client
         .get(&url)
+        .timeout(SEE_REQUEST_TIMEOUT)
         .header(AUTHORIZATION, auth)
         .send()
         .await

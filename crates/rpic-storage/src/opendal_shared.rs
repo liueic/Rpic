@@ -1,49 +1,156 @@
 //! Shared helpers for Apache OpenDAL-backed storage providers (S3, WebDAV, GitHub).
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use opendal::layers::{RetryLayer, TimeoutLayer};
+use opendal::layers::{HttpClientLayer, RetryLayer, TimeoutLayer};
 use opendal::raw::HttpClient;
 use opendal::{ErrorKind, Operator};
 use uuid::Uuid;
 
+pub use crate::shared_reqwest_client;
 use crate::{CloudObject, StorageError};
 
-static SHARED_HTTP_CLIENT: OnceLock<HttpClient> = OnceLock::new();
+pub(crate) const OPERATOR_CACHE_MAX_ENTRIES: usize = 32;
 
-fn shared_http_client() -> HttpClient {
-    SHARED_HTTP_CLIENT
-        .get_or_init(|| {
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .build()
-                .expect("failed to build shared reqwest client for OpenDAL");
-            HttpClient::with(client)
-        })
-        .clone()
+static SHARED_OPENDAL_HTTP_CLIENT: OnceLock<Result<HttpClient, String>> = OnceLock::new();
+static OPERATOR_CACHE: OnceLock<Mutex<OperatorCache>> = OnceLock::new();
+
+pub(crate) fn shared_opendal_http_client() -> Result<HttpClient, StorageError> {
+    match SHARED_OPENDAL_HTTP_CLIENT.get_or_init(|| {
+        shared_reqwest_client()
+            .map(|client| HttpClient::with(client.clone()))
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(StorageError::Init(msg.clone())),
+    }
 }
 
-/// Applies OpenDAL best practices uniformly across S3, WebDAV, and GitHub operators:
-/// shared keep-alive HTTP client with connect timeout, `TimeoutLayer`, and `RetryLayer`.
-pub(crate) fn configure_operator(op: Operator) -> Operator {
-    let client = shared_http_client();
-    #[allow(deprecated)]
-    op.update_http_client(|_| client);
-    // Apply RetryLayer outside TimeoutLayer so each retry attempt gets a fresh timeout.
-    op.layer(
-        TimeoutLayer::new()
-            .with_timeout(Duration::from_secs(60))
-            .with_io_timeout(Duration::from_secs(120)),
-    )
-    .layer(
-        RetryLayer::new()
-            .with_jitter()
-            .with_min_delay(Duration::from_millis(300))
-            .with_max_delay(Duration::from_secs(5))
-            .with_max_times(3),
-    )
+/// Applies OpenDAL 0.54 best practices uniformly across S3, WebDAV, and GitHub operators:
+/// shared keep-alive HTTP client via `HttpClientLayer`, `TimeoutLayer`, and `RetryLayer`.
+pub(crate) fn configure_operator(op: Operator) -> Result<Operator, StorageError> {
+    let client = shared_opendal_http_client()?;
+    // Apply HttpClientLayer innermost, then TimeoutLayer, then RetryLayer outside
+    // TimeoutLayer so each retry attempt gets a fresh timeout.
+    Ok(op
+        .layer(HttpClientLayer::new(client))
+        .layer(
+            TimeoutLayer::new()
+                .with_timeout(Duration::from_secs(60))
+                .with_io_timeout(Duration::from_secs(120)),
+        )
+        .layer(
+            RetryLayer::new()
+                .with_jitter()
+                .with_min_delay(Duration::from_millis(300))
+                .with_max_delay(Duration::from_secs(5))
+                .with_max_times(3),
+        ))
+}
+
+/// Builds a deterministic, collision-free cache key from a provider tag and its
+/// normalized configuration fields (including credentials).
+pub(crate) fn fingerprint_fields(provider: &str, fields: &[&str]) -> String {
+    let capacity = provider.len() + fields.iter().map(|f| f.len() + 12).sum::<usize>();
+    let mut out = String::with_capacity(capacity);
+    out.push_str(provider);
+    for field in fields {
+        let _ = write!(out, "|{}:{}", field.len(), field);
+    }
+    out
+}
+
+/// Bounded LRU cache of configured OpenDAL `Operator` instances.
+#[derive(Debug)]
+pub(crate) struct OperatorCache {
+    max_entries: usize,
+    entries: HashMap<String, (Operator, u64)>,
+    access_seq: u64,
+}
+
+impl OperatorCache {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            access_seq: 0,
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &str) -> Option<Operator> {
+        let entry = self.entries.get_mut(key)?;
+        self.access_seq = self.access_seq.wrapping_add(1);
+        entry.1 = self.access_seq;
+        Some(entry.0.clone())
+    }
+
+    pub(crate) fn insert(&mut self, key: String, op: Operator) -> Operator {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.1 = seq;
+            return existing.0.clone();
+        }
+        if self.entries.len() >= self.max_entries
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (op.clone(), seq));
+        op
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+fn global_operator_cache() -> &'static Mutex<OperatorCache> {
+    OPERATOR_CACHE.get_or_init(|| Mutex::new(OperatorCache::new(OPERATOR_CACHE_MAX_ENTRIES)))
+}
+
+pub(crate) fn get_or_build_operator_in<F>(
+    cache: &Mutex<OperatorCache>,
+    cache_key: String,
+    build: F,
+) -> Result<Operator, StorageError>
+where
+    F: FnOnce() -> Result<Operator, StorageError>,
+{
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(op) = guard.get(&cache_key) {
+            return Ok(op);
+        }
+    }
+
+    let op = build()?;
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.insert(cache_key, op))
+}
+
+pub(crate) fn get_or_build_operator<F>(
+    cache_key: String,
+    build: F,
+) -> Result<Operator, StorageError>
+where
+    F: FnOnce() -> Result<Operator, StorageError>,
+{
+    get_or_build_operator_in(global_operator_cache(), cache_key, build)
 }
 
 /// Normalizes a prefix passed to OpenDAL `list_with` (empty string or `foo/bar/`).
