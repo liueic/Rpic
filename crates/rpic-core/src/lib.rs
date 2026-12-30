@@ -6,6 +6,7 @@ pub mod server;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
@@ -67,7 +68,6 @@ pub struct PreparedUpload {
     pub original_name: String,
     pub stem: String,
     pub orig_format_label: String,
-    pub raw_bytes: Vec<u8>,
     pub thumbnail_bytes: Option<Vec<u8>>,
     pub sha256: String,
     pub compressed: CompressedOutput,
@@ -348,11 +348,10 @@ impl RpicCore {
 
         let ext_hint_owned = ext_hint.to_owned();
         let compress_opts = settings.compress.clone();
-        let raw_for_compress = raw_bytes.clone();
 
         // Offload CPU-heavy image decode/resize/encode (+ single-pass 320px thumbnail) to Tokio blocking pool
         let (compressed, thumbnail_bytes) = tokio::task::spawn_blocking(move || {
-            compress_image_with_thumbnail(&raw_for_compress, &ext_hint_owned, &compress_opts, 320)
+            compress_image_with_thumbnail(&raw_bytes, &ext_hint_owned, &compress_opts, 320)
         })
         .await
         .map_err(|e| CoreError::Io {
@@ -393,7 +392,6 @@ impl RpicCore {
             original_name: original_name.to_owned(),
             stem,
             orig_format_label: orig_format_label.to_owned(),
-            raw_bytes,
             thumbnail_bytes,
             sha256,
             compressed,
@@ -446,7 +444,7 @@ impl RpicCore {
             UploadRequest {
                 key: object_key,
                 filename,
-                bytes: prepared.compressed.bytes.clone(),
+                bytes: prepared.compressed.bytes,
                 content_type: prepared.compressed.mime_type.to_owned(),
             },
         )
@@ -779,7 +777,7 @@ impl RpicCore {
         profile.validate()?;
         if !profile.capabilities().can_sync_index {
             return Err(CoreError::Storage(StorageError::Unsupported(
-                "当前默认图床不支持云端索引同步，请切换到 S3 兼容图床后再试".into(),
+                "当前默认图床不支持云端索引同步，请切换到 S3 / WebDAV / GitHub 图床后再试".into(),
             )));
         }
 
@@ -1002,6 +1000,43 @@ fn current_time_ms() -> u64 {
         .as_millis() as u64
 }
 
+static REMOTE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn remote_http_client() -> Result<&'static reqwest::Client, CoreError> {
+    if let Some(client) = REMOTE_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| CoreError::Download(format!("初始化 HTTP 客户端失败: {e}")))?;
+    let _ = REMOTE_HTTP_CLIENT.set(client);
+    Ok(REMOTE_HTTP_CLIENT
+        .get()
+        .expect("remote HTTP client initialized"))
+}
+
+fn is_rejected_remote_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media_type.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "application/json"
+            | "text/plain"
+            | "text/css"
+            | "application/javascript"
+            | "text/javascript"
+    )
+}
+
 async fn download_remote_image(url: &str) -> Result<(Vec<u8>, String), CoreError> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -1011,12 +1046,7 @@ async fn download_remote_image(url: &str) -> Result<(Vec<u8>, String), CoreError
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .user_agent(concat!("Rpic/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| CoreError::Download(format!("初始化 HTTP 客户端失败: {e}")))?;
+    let client = remote_http_client()?;
 
     let mut resp = client
         .get(trimmed)
@@ -1031,6 +1061,21 @@ async fn download_remote_image(url: &str) -> Result<(Vec<u8>, String), CoreError
         )));
     }
 
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_owned());
+
+    if let Some(ref ct) = content_type
+        && is_rejected_remote_content_type(ct)
+    {
+        let media_type = ct.split(';').next().unwrap_or(ct).trim();
+        return Err(CoreError::Download(format!(
+            "远程链接返回的不是图片或视频内容（Content-Type: {media_type}）"
+        )));
+    }
+
     if let Some(len) = resp.content_length() {
         if len > MAX_REMOTE_IMAGE_BYTES as u64 {
             return Err(CoreError::Download(format!(
@@ -1039,12 +1084,6 @@ async fn download_remote_image(url: &str) -> Result<(Vec<u8>, String), CoreError
             )));
         }
     }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned());
 
     let mut bytes = Vec::new();
     while let Some(chunk) = resp
@@ -1169,7 +1208,7 @@ fn collect_images_recursive(dir: &Path, out: &mut Vec<PathBuf>, max_depth: usize
     }
 }
 
-fn is_image_extension(path: &Path) -> bool {
+pub(crate) fn is_image_extension(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -2238,5 +2277,119 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir1);
         let _ = fs::remove_dir_all(dir2);
+    }
+
+    #[tokio::test]
+    async fn download_remote_image_rejects_non_media_content_types_before_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let rejected_cases = [
+                ("/page.html", "text/html; charset=utf-8"),
+                ("/xhtml", "application/xhtml+xml"),
+                ("/api.json", "application/json; charset=utf-8"),
+                ("/note.txt", "text/plain"),
+                ("/style.css", "text/css"),
+                ("/app.js", "application/javascript"),
+            ];
+
+            for _ in 0..(rejected_cases.len() + 1) {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                if path == "/ok.png" {
+                    let png_stub = b"\x89PNG\r\n\x1a\nstub-image-data";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_stub.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(png_stub).await;
+                    let _ = socket.flush().await;
+                } else if let Some((_, ct)) = rejected_cases.iter().find(|(p, _)| *p == path) {
+                    // Send headers with a large Content-Length and intentionally stall body
+                    // to verify early rejection on headers without downloading the body.
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        });
+
+        for (path, expected_ct) in [
+            ("/page.html", "text/html"),
+            ("/xhtml", "application/xhtml+xml"),
+            ("/api.json", "application/json"),
+            ("/note.txt", "text/plain"),
+            ("/style.css", "text/css"),
+            ("/app.js", "application/javascript"),
+        ] {
+            let url = format!("http://{addr}{path}");
+            let err = tokio::time::timeout(Duration::from_secs(3), download_remote_image(&url))
+                .await
+                .expect("should reject immediately on headers without waiting for body")
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("不是图片或视频") && msg.contains(expected_ct),
+                "unexpected error for {path}: {msg}"
+            );
+        }
+
+        // Valid image/png should still succeed using the shared OnceLock client
+        let ok_url = format!("http://{addr}/ok.png");
+        let (bytes, filename) = download_remote_image(&ok_url).await.unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(filename, "ok.png");
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_gallery_with_s3_unsupported_message_mentions_all_sync_providers() {
+        let dir = std::env::temp_dir().join(format!("rpic-core-sync-msg-{}", Uuid::new_v4()));
+        let core = RpicCore::open_in(dir.clone(), false).unwrap();
+
+        let http_profile = StorageProfile {
+            id: "p-http".into(),
+            name: "Custom HTTP".into(),
+            provider: rpic_storage::ProviderKind::Http,
+            path_template: rpic_storage::default_path_template(),
+            url_suffix: String::new(),
+            is_default: true,
+            s3: None,
+            webdav: None,
+            github: None,
+            see: None,
+            http: Some(rpic_storage::HttpConfig {
+                endpoint: "https://upload.example.com/api".into(),
+                auth_secret: "test-token".into(),
+                ..Default::default()
+            }),
+        };
+        core.save_profile(http_profile).unwrap();
+
+        let err = core.sync_gallery_with_s3(Some("p-http")).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("S3 / WebDAV / GitHub"),
+            "expected S3 / WebDAV / GitHub in error, got: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }
