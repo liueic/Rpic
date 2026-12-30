@@ -11,6 +11,7 @@ use std::fs;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use rpic_core::server::{start_typora_server, TyporaServerHandle};
@@ -26,17 +27,58 @@ use rpic_storage::{
 use serde::Serialize;
 use tokio::task::AbortHandle;
 
+const PREPARED_UPLOAD_TTL: Duration = Duration::from_secs(600);
+
+type PreparedUploadMap = HashMap<String, (PreparedUpload, Instant)>;
+
+static SHARED_CORE: OnceLock<Result<RpicCore, String>> = OnceLock::new();
 static TYPORA_SERVER: OnceLock<Mutex<Option<TyporaServerHandle>>> = OnceLock::new();
-static PREPARED_UPLOADS: OnceLock<Arc<Mutex<HashMap<String, PreparedUpload>>>> = OnceLock::new();
+static PREPARED_UPLOADS: OnceLock<Arc<Mutex<PreparedUploadMap>>> = OnceLock::new();
 static INFLIGHT_TASKS: OnceLock<Arc<Mutex<HashMap<String, AbortHandle>>>> = OnceLock::new();
 static TASK_TO_PREPARED: OnceLock<Arc<Mutex<HashMap<String, String>>>> = OnceLock::new();
+
+fn shared_core() -> Result<&'static RpicCore, String> {
+    let res = SHARED_CORE.get_or_init(|| RpicCore::open_default().map_err(|e| e.to_string()));
+    res.as_ref().map_err(Clone::clone)
+}
 
 fn typora_server_slot() -> &'static Mutex<Option<TyporaServerHandle>> {
     TYPORA_SERVER.get_or_init(|| Mutex::new(None))
 }
 
-fn prepared_uploads_slot() -> &'static Arc<Mutex<HashMap<String, PreparedUpload>>> {
+fn prepared_uploads_slot() -> &'static Arc<Mutex<PreparedUploadMap>> {
     PREPARED_UPLOADS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+fn sweep_expired_entries<V>(
+    map: &mut HashMap<String, (V, Instant)>,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<String> {
+    let expired_ids: Vec<String> = map
+        .iter()
+        .filter_map(|(id, (_, created_at))| {
+            if now.saturating_duration_since(*created_at) >= ttl {
+                Some(id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for id in &expired_ids {
+        map.remove(id);
+    }
+    expired_ids
+}
+
+fn sweep_expired_prepared_at(map: &mut PreparedUploadMap, now: Instant) -> Vec<String> {
+    sweep_expired_entries(map, now, PREPARED_UPLOAD_TTL)
+}
+
+fn purge_expired_task_links(links: &mut HashMap<String, String>, expired_ids: &[String]) {
+    if !expired_ids.is_empty() {
+        links.retain(|_, pid| !expired_ids.iter().any(|exp| exp == pid));
+    }
 }
 
 fn inflight_tasks_slot() -> &'static Arc<Mutex<HashMap<String, AbortHandle>>> {
@@ -298,11 +340,17 @@ where
             }
             if let Some(prepared) = maybe_prepared {
                 let prepared_id = prepared.prepared_id.clone();
-                if let Ok(mut map) = prepared_uploads_slot().lock() {
-                    map.insert(prepared_id.clone(), prepared);
-                }
-                if !track_key.is_empty() {
-                    if let Ok(mut map) = task_to_prepared_slot().lock() {
+                let now = Instant::now();
+                let expired = if let Ok(mut map) = prepared_uploads_slot().lock() {
+                    let expired = sweep_expired_prepared_at(&mut map, now);
+                    map.insert(prepared_id.clone(), (prepared, now));
+                    expired
+                } else {
+                    Vec::new()
+                };
+                if let Ok(mut map) = task_to_prepared_slot().lock() {
+                    purge_expired_task_links(&mut map, &expired);
+                    if !track_key.is_empty() {
                         map.insert(track_key, prepared_id);
                     }
                 }
@@ -320,7 +368,7 @@ pub struct RpicEngine;
 impl RpicEngine {
     /// Returns Rust engine metadata, host OS/arch, and local data directory.
     pub fn engine_info() -> String {
-        let data_dir = RpicCore::open_default()
+        let data_dir = shared_core()
             .map(|c| c.store().data_dir().display().to_string())
             .unwrap_or_else(|_| "".to_owned());
         let info = EngineInfo {
@@ -337,7 +385,7 @@ impl RpicEngine {
     /// Lists all configured S3 profiles (secrets masked with `hasSecret`).
     pub async fn list_profiles() -> Result<String, String> {
         blocking(|| {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let summaries: Vec<ProfileSummary> = core
                 .list_profiles()
                 .map_err(|e| e.to_string())?
@@ -355,7 +403,7 @@ impl RpicEngine {
         blocking(move || {
             let profile: StorageProfile =
                 serde_json::from_str(&profile_json).map_err(|e| format!("配置格式无效: {e}"))?;
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let saved = core.save_profile(profile).map_err(|e| e.to_string())?;
             serde_json::to_string(&ProfileSummary::from(saved)).map_err(|e| e.to_string())
         })
@@ -366,7 +414,7 @@ impl RpicEngine {
     /// Marks the specified S3 profile as default.
     pub async fn set_default_profile(id: String) -> Result<(), String> {
         blocking(move || {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             core.set_default_profile(&id).map_err(|e| e.to_string())
         })
         .await
@@ -376,7 +424,7 @@ impl RpicEngine {
     /// Deletes an S3 profile and removes its secret from OS Keychain.
     pub async fn delete_profile(id: String) -> Result<(), String> {
         blocking(move || {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             core.delete_profile(&id).map_err(|e| e.to_string())
         })
         .await
@@ -387,14 +435,14 @@ impl RpicEngine {
     pub async fn test_profile(profile_json: String) -> Result<String, String> {
         let profile: StorageProfile =
             serde_json::from_str(&profile_json).map_err(|e| format!("配置格式无效: {e}"))?;
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         core.test_profile(profile).await.map_err(|e| e.to_string())
     }
 
     /// Imports S3/OSS/COS/Qiniu profiles from a PicList or PicGo `data.json` path or raw JSON text.
     pub async fn import_piclist_config(path_or_json: String) -> Result<String, String> {
         blocking(move || {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let imported: Vec<ProfileSummary> = core
                 .import_piclist_config(&path_or_json)
                 .map_err(|e| e.to_string())?
@@ -412,7 +460,7 @@ impl RpicEngine {
     /// Loads persisted compression and link settings.
     pub async fn load_settings() -> Result<String, String> {
         blocking(|| {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let settings = core.load_settings().map_err(|e| e.to_string())?;
             serde_json::to_string(&settings).map_err(|e| e.to_string())
         })
@@ -425,7 +473,7 @@ impl RpicEngine {
         blocking(move || {
             let settings: AppSettings =
                 serde_json::from_str(&settings_json).map_err(|e| format!("设置格式无效: {e}"))?;
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             core.save_settings(&settings).map_err(|e| e.to_string())
         })
         .await
@@ -455,7 +503,7 @@ impl RpicEngine {
         profile_id: String,
         link_format: String,
     ) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -480,7 +528,7 @@ impl RpicEngine {
         profile_id: String,
         link_format: String,
     ) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -504,7 +552,7 @@ impl RpicEngine {
         profile_id: String,
         link_format: String,
     ) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -532,7 +580,7 @@ impl RpicEngine {
         link_format: String,
     ) -> Result<String, String> {
         run_cancellable_prepare(task_id, async move {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let pid = if profile_id.trim().is_empty() {
                 None
             } else {
@@ -559,7 +607,7 @@ impl RpicEngine {
         link_format: String,
     ) -> Result<String, String> {
         run_cancellable_prepare(task_id, async move {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let pid = if profile_id.trim().is_empty() {
                 None
             } else {
@@ -585,7 +633,7 @@ impl RpicEngine {
         link_format: String,
     ) -> Result<String, String> {
         run_cancellable_prepare(task_id, async move {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let pid = if profile_id.trim().is_empty() {
                 None
             } else {
@@ -608,16 +656,28 @@ impl RpicEngine {
         task_id: String,
         prepared_id: String,
     ) -> Result<String, String> {
-        let prepared = {
+        let now = Instant::now();
+        let (entry, expired) = {
             let mut map = prepared_uploads_slot()
                 .lock()
                 .map_err(|_| "上传队列状态锁异常".to_owned())?;
-            map.remove(&prepared_id)
-                .ok_or_else(|| "上传任务已取消或不存在".to_owned())?
+            let expired = sweep_expired_prepared_at(&mut map, now);
+            let entry = map.remove(&prepared_id);
+            (entry, expired)
         };
         if let Ok(mut map) = task_to_prepared_slot().lock() {
+            purge_expired_task_links(&mut map, &expired);
             map.retain(|k, v| k != task_id.trim() && v != &prepared_id);
         }
+        let (prepared, _) = match entry {
+            Some(pair) => pair,
+            None => {
+                if expired.iter().any(|e| e == &prepared_id) {
+                    return Err("上传准备缓存已过期，请重试".to_owned());
+                }
+                return Err("上传任务已取消或不存在".to_owned());
+            }
+        };
 
         let track_key = if task_id.trim().is_empty() {
             prepared_id.clone()
@@ -626,7 +686,7 @@ impl RpicEngine {
         };
 
         let handle = tokio::spawn(async move {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             core.commit_prepared_upload(prepared)
                 .await
                 .map_err(|e| e.to_string())
@@ -694,7 +754,7 @@ impl RpicEngine {
     /// Runs local compression only (dry run) on a file to preview savings without uploading.
     pub async fn preview_compression_file(path_or_uri: String) -> Result<String, String> {
         blocking(move || {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let settings = core.load_settings().map_err(|e| e.to_string())?;
             let path = decode_file_uri_or_path(&path_or_uri);
             let bytes = fs::read(&path)
@@ -721,7 +781,7 @@ impl RpicEngine {
             } else {
                 serde_json::from_str(&query_json).map_err(|e| format!("查询参数无效: {e}"))?
             };
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let items = core.query_gallery(&query).map_err(|e| e.to_string())?;
             serde_json::to_string(&items).map_err(|e| e.to_string())
         })
@@ -732,7 +792,7 @@ impl RpicEngine {
     /// Returns total uploaded item count in Gallery.
     pub async fn gallery_count() -> Result<i64, String> {
         blocking(|| {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             core.gallery_count().map_err(|e| e.to_string())
         })
         .await
@@ -741,7 +801,7 @@ impl RpicEngine {
 
     /// Deletes a Gallery item locally, and optionally removes the remote object from S3.
     pub async fn delete_gallery_item(id: String, delete_remote: bool) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let deleted = core
             .delete_gallery_item(&id, delete_remote)
             .await
@@ -757,7 +817,7 @@ impl RpicEngine {
         prefix: String,
         limit: u32,
     ) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -772,7 +832,7 @@ impl RpicEngine {
 
     /// Deletes an object directly from the remote S3 bucket.
     pub async fn delete_cloud_object(profile_id: String, key: String) -> Result<(), String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -790,7 +850,7 @@ impl RpicEngine {
         size: u64,
         public_url: String,
     ) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -816,7 +876,7 @@ impl RpicEngine {
         include_secrets: bool,
     ) -> Result<String, String> {
         blocking(move || {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let report = core
                 .export_backup(&file_path, include_secrets)
                 .map_err(|e| e.to_string())?;
@@ -829,7 +889,7 @@ impl RpicEngine {
     /// Restores settings, S3 profiles, and gallery history from a JSON backup file.
     pub async fn import_backup(file_path: String) -> Result<String, String> {
         blocking(move || {
-            let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+            let core = shared_core()?;
             let report = core.import_backup(&file_path).map_err(|e| e.to_string())?;
             serde_json::to_string(&report).map_err(|e| e.to_string())
         })
@@ -839,7 +899,7 @@ impl RpicEngine {
 
     /// Two-way syncs the local Gallery with `.rpic-sync/gallery-index.json` in S3.
     pub async fn sync_gallery_with_s3(profile_id: String) -> Result<String, String> {
-        let core = RpicCore::open_default().map_err(|e| e.to_string())?;
+        let core = shared_core()?;
         let pid = if profile_id.trim().is_empty() {
             None
         } else {
@@ -978,5 +1038,43 @@ mod tests {
     #[test]
     fn cancel_upload_returns_false_for_unknown_task() {
         assert!(!RpicEngine::cancel_upload("nonexistent-task".into()));
+    }
+
+    #[test]
+    fn rpic_core_is_send_and_sync_and_singleton() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RpicCore>();
+
+        let first = shared_core().expect("shared_core should initialize");
+        let second = shared_core().expect("shared_core should return cached singleton");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[test]
+    fn prepared_upload_ttl_sweeps_expired_and_keeps_fresh() {
+        let base = Instant::now();
+        let now = base + Duration::from_secs(700);
+        let mut map: HashMap<String, (&'static str, Instant)> = HashMap::new();
+        map.insert("expired-old".into(), ("old", base));
+        map.insert(
+            "expired-boundary".into(),
+            ("boundary", base + Duration::from_secs(100)),
+        );
+        map.insert("fresh".into(), ("new", base + Duration::from_secs(101)));
+
+        let expired = sweep_expired_entries(&mut map, now, PREPARED_UPLOAD_TTL);
+        assert_eq!(expired.len(), 2);
+        assert!(expired.contains(&"expired-old".to_owned()));
+        assert!(expired.contains(&"expired-boundary".to_owned()));
+        assert!(!map.contains_key("expired-old"));
+        assert!(!map.contains_key("expired-boundary"));
+        assert!(map.contains_key("fresh"));
+
+        let mut links: HashMap<String, String> = HashMap::new();
+        links.insert("task-1".into(), "expired-old".into());
+        links.insert("task-2".into(), "fresh".into());
+        purge_expired_task_links(&mut links, &expired);
+        assert!(!links.contains_key("task-1"));
+        assert_eq!(links.get("task-2").map(String::as_str), Some("fresh"));
     }
 }

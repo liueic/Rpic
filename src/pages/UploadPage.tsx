@@ -68,6 +68,49 @@ export interface UploadBatchSummary {
 }
 
 const CONCURRENCY = 3;
+export const MAX_UPLOAD_TASKS = 100;
+
+function isActiveTask(task: UploadTaskItem): boolean {
+  return task.status === "compressing" || task.status === "uploading";
+}
+
+function canRetryTask(task: UploadTaskItem): boolean {
+  if (task.source === "file") return Boolean(task.sourcePath);
+  if (task.source === "url") return Boolean(task.sourceUrl);
+  return Boolean(task.sourceBytes && task.sourceBytes.byteLength > 0);
+}
+
+/**
+ * Caps upload task history to `maxTasks` while preserving every active
+ * (`compressing` / `uploading`) task and trimming the oldest finished
+ * (`done` / `error` / `cancelled`) tasks first.
+ */
+export function capUploadTasks(
+  tasks: UploadTaskItem[],
+  maxTasks = MAX_UPLOAD_TASKS
+): UploadTaskItem[] {
+  if (tasks.length <= maxTasks) return tasks;
+
+  let activeCount = 0;
+  for (const task of tasks) {
+    if (isActiveTask(task)) activeCount += 1;
+  }
+
+  const finishedBudget = Math.max(0, maxTasks - activeCount);
+  let finishedKept = 0;
+  const kept: UploadTaskItem[] = [];
+
+  for (const task of tasks) {
+    if (isActiveTask(task)) {
+      kept.push(task);
+    } else if (finishedKept < finishedBudget) {
+      kept.push(task);
+      finishedKept += 1;
+    }
+  }
+
+  return kept;
+}
 
 const LINK_FORMATS: { id: LinkFormat; label: string }[] = [
   { id: "markdown", label: "Markdown" },
@@ -223,7 +266,12 @@ function TaskRow(props: {
             onPress={() => props.onCancel(props.task())}
           />
         </If>
-        <If when={props.task().status === "error" || props.task().status === "cancelled"}>
+        <If
+          when={
+            (props.task().status === "error" || props.task().status === "cancelled") &&
+            canRetryTask(props.task())
+          }
+        >
           <NativeButton
             variant="subtle"
             icon="refresh"
@@ -334,7 +382,7 @@ export function UploadPage(props: UploadPageProps) {
     const profile = activeProfile();
     if (!profile) {
       statusKind.set("warn");
-      statusBanner.set("尚未配置 S3 存储桶，请先前往「S3 图床」添加配置");
+      statusBanner.set("尚未配置图床，请先前往「图床配置」添加配置");
       return;
     }
     const targetProfileId = profile.id;
@@ -355,7 +403,7 @@ export function UploadPage(props: UploadPageProps) {
       status: "compressing",
     }));
 
-    props.onSetTasks((prev) => [...created, ...prev]);
+    props.onSetTasks((prev) => capUploadTasks([...created, ...prev]));
 
     const linkSlots: (string | null)[] = new Array(created.length).fill(null);
     let nextIndex = 0;
@@ -378,7 +426,9 @@ export function UploadPage(props: UploadPageProps) {
           cancelledCount += 1;
           props.onSetTasks((prev) =>
             prev.map((it) =>
-              it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+              it.id === task.id
+                ? { ...it, status: "cancelled", error: undefined, sourceBytes: undefined }
+                : it
             )
           );
           cancelledIds.delete(task.id);
@@ -411,7 +461,9 @@ export function UploadPage(props: UploadPageProps) {
             cancelledCount += 1;
             props.onSetTasks((prev) =>
               prev.map((it) =>
-                it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+                it.id === task.id
+                  ? { ...it, status: "cancelled", error: undefined, sourceBytes: undefined }
+                  : it
               )
             );
           } else if (prep.wasDeduplicated && prep.deduplicatedOutcome) {
@@ -444,7 +496,7 @@ export function UploadPage(props: UploadPageProps) {
               )
             );
           } else {
-            // Phase 2: Commit prepared upload to S3
+            // Phase 2: Commit prepared upload to storage
             props.onSetTasks((prev) =>
               prev.map((it) =>
                 it.id === task.id
@@ -464,7 +516,9 @@ export function UploadPage(props: UploadPageProps) {
               cancelledCount += 1;
               props.onSetTasks((prev) =>
                 prev.map((it) =>
-                  it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+                  it.id === task.id
+                    ? { ...it, status: "cancelled", error: undefined, sourceBytes: undefined }
+                    : it
                 )
               );
             } else {
@@ -503,7 +557,9 @@ export function UploadPage(props: UploadPageProps) {
             cancelledCount += 1;
             props.onSetTasks((prev) =>
               prev.map((it) =>
-                it.id === task.id ? { ...it, status: "cancelled", error: undefined } : it
+                it.id === task.id
+                  ? { ...it, status: "cancelled", error: undefined, sourceBytes: undefined }
+                  : it
               )
             );
           } else {
@@ -524,6 +580,8 @@ export function UploadPage(props: UploadPageProps) {
 
     const workerCount = Math.min(CONCURRENCY, created.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    props.onSetTasks((prev) => capUploadTasks(prev));
 
     const succeededLinks = linkSlots.filter((l): l is string => l !== null);
 
@@ -557,7 +615,7 @@ export function UploadPage(props: UploadPageProps) {
       statusBanner.set("上传任务已取消");
     } else {
       statusKind.set("warn");
-      statusBanner.set("上传失败，请检查下方错误信息或测试 S3 连接");
+      statusBanner.set("上传失败，请检查下方错误信息或测试图床连接");
     }
   }
 
@@ -680,13 +738,14 @@ export function UploadPage(props: UploadPageProps) {
     props.onSetTasks((prev) =>
       prev.map((it) =>
         it.id === task.id && (it.status === "compressing" || it.status === "uploading")
-          ? { ...it, status: "cancelled", error: undefined }
+          ? { ...it, status: "cancelled", error: undefined, sourceBytes: undefined }
           : it
       )
     );
   }
 
   async function handleRetryTask(task: UploadTaskItem) {
+    if (!canRetryTask(task)) return;
     props.onSetTasks((prev) => prev.filter((t) => t.id !== task.id));
     await runUploadBatch([
       {
