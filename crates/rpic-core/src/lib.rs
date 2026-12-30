@@ -727,7 +727,8 @@ impl RpicCore {
     }
 
     /// Restores settings, profiles (preserving existing stored secrets when imported profile
-    /// omits `secretAccessKey` for the same `id`), and merges uploads via `upsert_upload_if_missing`.
+    /// omits `secretAccessKey` for the same `id`), and merges uploads in a single transaction
+    /// via `upsert_uploads_batch`.
     pub fn import_backup(&self, file_path: &str) -> Result<BackupReport, CoreError> {
         let path = decode_file_uri_or_path(file_path);
         let raw = fs::read_to_string(&path).map_err(|e| {
@@ -752,14 +753,12 @@ impl RpicCore {
             profiles_imported += 1;
         }
 
-        let mut uploads_imported = 0usize;
-        for mut item in bundle.uploads {
+        let mut uploads = bundle.uploads;
+        for item in &mut uploads {
             item.thumb_path = None;
             item.thumb_uri = None;
-            if self.store.upsert_upload_if_missing(&item)? {
-                uploads_imported += 1;
-            }
         }
+        let uploads_imported = self.store.upsert_uploads_batch(&uploads)?;
 
         Ok(BackupReport {
             profiles_imported,
@@ -782,7 +781,7 @@ impl RpicCore {
         }
 
         let remote_bytes = get_object_bytes(&profile, REMOTE_GALLERY_SYNC_KEY).await?;
-        let remote_items: Vec<GalleryItem> = match remote_bytes {
+        let mut remote_items: Vec<GalleryItem> = match remote_bytes {
             Some(bytes) if !bytes.is_empty() => {
                 let payload: RemoteGalleryPayload = serde_json::from_slice(&bytes)
                     .map_err(|e| CoreError::Import(format!("云端相册索引格式无效: {e}")))?;
@@ -796,9 +795,8 @@ impl RpicCore {
 
         let mut remote_ids: HashSet<String> = HashSet::with_capacity(remote_items.len());
         let mut remote_keys: HashSet<(String, String)> = HashSet::with_capacity(remote_items.len());
-        let mut pulled_count = 0usize;
 
-        for mut remote_item in remote_items {
+        for remote_item in &mut remote_items {
             remote_ids.insert(remote_item.id.clone());
             remote_keys.insert((
                 remote_item.profile_id.clone(),
@@ -806,10 +804,8 @@ impl RpicCore {
             ));
             remote_item.thumb_path = None;
             remote_item.thumb_uri = None;
-            if self.store.upsert_upload_if_missing(&remote_item)? {
-                pulled_count += 1;
-            }
         }
+        let pulled_count = self.store.upsert_uploads_batch(&remote_items)?;
 
         let all_local = self.store.list_all_uploads()?;
         let mut merged = Vec::with_capacity(all_local.len());

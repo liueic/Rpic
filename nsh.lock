@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "rpic-native",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "path": "ext/rpic-native",
       "module": "rpic-native"
     }
