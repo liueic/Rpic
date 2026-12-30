@@ -7,10 +7,12 @@ pub mod icc;
 pub mod watermark;
 
 use std::io::Cursor;
+use std::time::Duration;
 
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{AnimationDecoder, DynamicImage, GenericImageView, RgbaImage};
 use ravif::{Encoder as AvifEncoder, Img};
 use rgb::FromSlice;
 use serde::{Deserialize, Serialize};
@@ -487,7 +489,12 @@ fn compress_image_inner(
                 watermark::apply_watermark(&mut img, &opts.watermark);
                 let (w, h) = img.dimensions();
                 let mut raw_png = Vec::new();
-                img.write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+                let encoder = PngEncoder::new_with_quality(
+                    &mut raw_png,
+                    CompressionType::Fast,
+                    PngFilterType::NoFilter,
+                );
+                img.write_with_encoder(encoder)
                     .map_err(|e| CompressError::Encode {
                         format: "HDR PNG",
                         message: e.to_string(),
@@ -495,8 +502,10 @@ fn compress_image_inner(
                 let with_hdr_chunks = hdr::copy_hdr_png_chunks(input, &raw_png);
                 let opt_bytes = hdr::optimize_hdr_png(&with_hdr_chunks, opts.strip_exif)?;
                 let final_len = opt_bytes.len();
-                let thumb = thumb_max_edge
-                    .and_then(|edge| generate_thumbnail_from_image(&img, edge, None).ok());
+                let mut resizer = Resizer::new();
+                let thumb = thumb_max_edge.and_then(|edge| {
+                    generate_thumbnail_from_image(&mut resizer, &img, edge, None).ok()
+                });
                 return Ok((
                     CompressedOutput {
                         bytes: opt_bytes,
@@ -517,8 +526,11 @@ fn compress_image_inner(
             }
 
             // Encode true 10-bit HDR AVIF (auto-upgrades WebP/JPEG targets so HDR is never crushed to SDR!)
+            let mut resizer = Resizer::new();
             let mut img = decode_with_exif_orient(input)?;
-            if let Some(resized) = maybe_resize_preserve_depth(&img, opts.max_width, opts.max_height)? {
+            if let Some(resized) =
+                maybe_resize_preserve_depth(&mut resizer, &img, opts.max_width, opts.max_height)?
+            {
                 img = resized;
             }
             if watermark_active {
@@ -533,12 +545,15 @@ fn compress_image_inner(
                 |candidate, q| {
                     hdr::encode_hdr_avif_10bit(candidate, &hdr_info, q, avif_speed, hdr_chroma)
                 },
-                resize_exact_preserve_depth,
+                |candidate, nw, nh| {
+                    resize_exact_preserve_depth(&mut resizer, candidate, nw, nh)
+                },
             )?;
             let (out_w, out_h) = final_img.dimensions();
             let out_len = avif_bytes.len();
-            let thumb = thumb_max_edge
-                .and_then(|edge| generate_thumbnail_from_image(&final_img, edge, None).ok());
+            let thumb = thumb_max_edge.and_then(|edge| {
+                generate_thumbnail_from_image(&mut resizer, &final_img, edge, None).ok()
+            });
             return Ok((
                 CompressedOutput {
                     bytes: avif_bytes,
@@ -560,10 +575,11 @@ fn compress_image_inner(
     }
 
     // ---- Standard SDR Compression Path ----
+    let mut resizer = Resizer::new();
     let mut img = decode_input_with_exif_orient(input, orig_ext)?;
     let (orig_w, orig_h) = img.dimensions();
 
-    let resized = maybe_resize(&img, opts.max_width, opts.max_height)?;
+    let resized = maybe_resize(&mut resizer, &img, opts.max_width, opts.max_height)?;
     let mut was_resized = resized.is_some();
     if let Some(new_img) = resized {
         img = new_img;
@@ -602,7 +618,7 @@ fn compress_image_inner(
                     quality,
                     target_bytes,
                     |candidate, q| encode_webp(candidate, q, false, icc_profile.as_deref()),
-                    resize_exact_fast,
+                    |candidate, nw, nh| resize_exact_fast(&mut resizer, candidate, nw, nh),
                 )?;
                 (bytes, final_img, downscaled, "webp", "WebP", "image/webp")
             }
@@ -613,7 +629,7 @@ fn compress_image_inner(
                     quality,
                     target_bytes,
                     |candidate, q| encode_avif(candidate, q, speed),
-                    resize_exact_fast,
+                    |candidate, nw, nh| resize_exact_fast(&mut resizer, candidate, nw, nh),
                 )?;
                 (bytes, final_img, downscaled, "avif", "AVIF", "image/avif")
             }
@@ -623,7 +639,7 @@ fn compress_image_inner(
                     quality,
                     target_bytes,
                     encode_jpeg,
-                    resize_exact_fast,
+                    |candidate, nw, nh| resize_exact_fast(&mut resizer, candidate, nw, nh),
                 )?;
                 (bytes, final_img, downscaled, "jpg", "JPEG", "image/jpeg")
             }
@@ -634,8 +650,9 @@ fn compress_image_inner(
             TargetFormat::Original => unreachable!(),
         };
 
-    let thumb = thumb_max_edge
-        .and_then(|edge| generate_thumbnail_from_image(&final_img, edge, thumb_icc).ok());
+    let thumb = thumb_max_edge.and_then(|edge| {
+        generate_thumbnail_from_image(&mut resizer, &final_img, edge, thumb_icc).ok()
+    });
 
     if did_target_downscale {
         was_resized = true;
@@ -699,17 +716,19 @@ pub fn generate_thumbnail(input: &[u8], max_edge: u32) -> Result<Vec<u8>, Compre
     let (orig_ext, _, _) = sniff_format(input, "");
     let icc = extract_icc_profile(input).filter(|p| p.len() <= 16 * 1024);
     let img = decode_input_with_exif_orient(input, orig_ext)?;
-    generate_thumbnail_from_image(&img, max_edge, icc.as_deref())
+    let mut resizer = Resizer::new();
+    generate_thumbnail_from_image(&mut resizer, &img, max_edge, icc.as_deref())
 }
 
 fn generate_thumbnail_from_image(
+    resizer: &mut Resizer,
     img: &DynamicImage,
     max_edge: u32,
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, CompressError> {
     let (w, h) = img.dimensions();
     if let Some((dst_w, dst_h)) = compute_target_dims(w, h, Some(max_edge), Some(max_edge)) {
-        let thumb = resize_exact_with_filter(img, dst_w, dst_h, FilterType::CatmullRom)?;
+        let thumb = resize_exact_with_filter(resizer, img, dst_w, dst_h, FilterType::CatmullRom)?;
         encode_webp(&thumb, 76, false, icc)
     } else {
         encode_webp(img, 76, false, icc)
@@ -909,44 +928,60 @@ fn has_transparent_pixels(img: &DynamicImage) -> bool {
 }
 
 fn resize_exact_fast(
+    resizer: &mut Resizer,
     img: &DynamicImage,
     dst_w: u32,
     dst_h: u32,
 ) -> Result<DynamicImage, CompressError> {
-    resize_exact_with_filter(img, dst_w, dst_h, FilterType::Lanczos3)
+    resize_exact_with_filter(resizer, img, dst_w, dst_h, FilterType::Lanczos3)
 }
 
 fn resize_exact_with_filter(
+    resizer: &mut Resizer,
     img: &DynamicImage,
     dst_w: u32,
     dst_h: u32,
     filter: FilterType,
 ) -> Result<DynamicImage, CompressError> {
-    let mut resizer = Resizer::new();
     let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
 
     if !img.color().has_alpha() {
-        let src_rgb = match img {
-            DynamicImage::ImageRgb8(rgb) => DynamicImage::ImageRgb8(rgb.clone()),
-            other => DynamicImage::ImageRgb8(other.to_rgb8()),
-        };
         let mut dst_rgb = DynamicImage::ImageRgb8(image::RgbImage::new(dst_w, dst_h));
-        resizer
-            .resize(&src_rgb, &mut dst_rgb, &resize_opts)
-            .map_err(|e| CompressError::Resize(e.to_string()))?;
+        match img {
+            DynamicImage::ImageRgb8(_) => {
+                resizer
+                    .resize(img, &mut dst_rgb, &resize_opts)
+                    .map_err(|e| CompressError::Resize(e.to_string()))?;
+            }
+            other => {
+                let src_rgb = DynamicImage::ImageRgb8(other.to_rgb8());
+                resizer
+                    .resize(&src_rgb, &mut dst_rgb, &resize_opts)
+                    .map_err(|e| CompressError::Resize(e.to_string()))?;
+            }
+        }
         return Ok(dst_rgb);
     }
 
-    let src_rgba = img.to_rgba8();
-    let src_img = DynamicImage::ImageRgba8(src_rgba);
     let mut dst_img = DynamicImage::ImageRgba8(RgbaImage::new(dst_w, dst_h));
-    resizer
-        .resize(&src_img, &mut dst_img, &resize_opts)
-        .map_err(|e| CompressError::Resize(e.to_string()))?;
+    match img {
+        DynamicImage::ImageRgba8(_) => {
+            resizer
+                .resize(img, &mut dst_img, &resize_opts)
+                .map_err(|e| CompressError::Resize(e.to_string()))?;
+        }
+        other => {
+            let src_img = DynamicImage::ImageRgba8(other.to_rgba8());
+            resizer
+                .resize(&src_img, &mut dst_img, &resize_opts)
+                .map_err(|e| CompressError::Resize(e.to_string()))?;
+        }
+    }
     Ok(dst_img)
 }
 
 fn maybe_resize(
+    resizer: &mut Resizer,
     img: &DynamicImage,
     max_width: Option<u32>,
     max_height: Option<u32>,
@@ -955,28 +990,56 @@ fn maybe_resize(
     let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
         return Ok(None);
     };
-    resize_exact_fast(img, dst_w, dst_h).map(Some)
+    resize_exact_fast(resizer, img, dst_w, dst_h).map(Some)
 }
 
 fn resize_exact_preserve_depth(
+    resizer: &mut Resizer,
     img: &DynamicImage,
     dst_w: u32,
     dst_h: u32,
 ) -> Result<DynamicImage, CompressError> {
-    let src_16 = DynamicImage::ImageRgba16(img.to_rgba16());
-    let mut dst_16 = DynamicImage::ImageRgba16(image::ImageBuffer::new(dst_w, dst_h));
-
-    let mut resizer = Resizer::new();
     let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    resizer
-        .resize(&src_16, &mut dst_16, &resize_opts)
-        .map_err(|e| CompressError::Resize(e.to_string()))?;
+
+    if !img.color().has_alpha() {
+        let mut dst_16 = DynamicImage::ImageRgb16(image::ImageBuffer::new(dst_w, dst_h));
+        match img {
+            DynamicImage::ImageRgb16(_) => {
+                resizer
+                    .resize(img, &mut dst_16, &resize_opts)
+                    .map_err(|e| CompressError::Resize(e.to_string()))?;
+            }
+            other => {
+                let src_16 = DynamicImage::ImageRgb16(other.to_rgb16());
+                resizer
+                    .resize(&src_16, &mut dst_16, &resize_opts)
+                    .map_err(|e| CompressError::Resize(e.to_string()))?;
+            }
+        }
+        return Ok(dst_16);
+    }
+
+    let mut dst_16 = DynamicImage::ImageRgba16(image::ImageBuffer::new(dst_w, dst_h));
+    match img {
+        DynamicImage::ImageRgba16(_) => {
+            resizer
+                .resize(img, &mut dst_16, &resize_opts)
+                .map_err(|e| CompressError::Resize(e.to_string()))?;
+        }
+        other => {
+            let src_16 = DynamicImage::ImageRgba16(other.to_rgba16());
+            resizer
+                .resize(&src_16, &mut dst_16, &resize_opts)
+                .map_err(|e| CompressError::Resize(e.to_string()))?;
+        }
+    }
 
     Ok(dst_16)
 }
 
 /// Resizes while preserving full 16-bit channel precision for HDR images.
 fn maybe_resize_preserve_depth(
+    resizer: &mut Resizer,
     img: &DynamicImage,
     max_width: Option<u32>,
     max_height: Option<u32>,
@@ -985,7 +1048,7 @@ fn maybe_resize_preserve_depth(
     let Some((dst_w, dst_h)) = compute_target_dims(w, h, max_width, max_height) else {
         return Ok(None);
     };
-    resize_exact_preserve_depth(img, dst_w, dst_h).map(Some)
+    resize_exact_preserve_depth(resizer, img, dst_w, dst_h).map(Some)
 }
 
 fn encode_webp_inner(
@@ -1086,8 +1149,71 @@ fn encode_avif(img: &DynamicImage, quality: u8, speed: u8) -> Result<Vec<u8>, Co
     Ok(encoded.avif_file)
 }
 
+pub(crate) const OXIPNG_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_PNG_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
+
+/// Rejects PNG payloads whose `IHDR` implies a decompressed pixel buffer exceeding `max_bytes`.
+/// Acts as a decompression-bomb guard (note: `oxipng` 9.1.5 does not yet expose
+/// `Options::max_decompressed_size`, which was added in `oxipng` 10.x).
+pub(crate) fn check_png_decompressed_size_limit(
+    png_bytes: &[u8],
+    max_bytes: usize,
+    format: &'static str,
+) -> Result<(), CompressError> {
+    const PNG_SIG: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png_bytes.len() < 29 || !png_bytes.starts_with(PNG_SIG) || &png_bytes[12..16] != b"IHDR" {
+        return Ok(());
+    }
+    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    let bit_depth = png_bytes[24];
+    let color_type = png_bytes[25];
+
+    let channels: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Ok(()),
+    };
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+        return Ok(());
+    }
+
+    let decompressed = (width as u64)
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(bit_depth as u64))
+        .map(|bits| bits.div_ceil(8))
+        .and_then(|row| row.checked_add(1)) // 1 filter byte per scanline
+        .and_then(|row_with_filter| row_with_filter.checked_mul(height as u64));
+
+    match decompressed {
+        Some(size) if size <= max_bytes as u64 => Ok(()),
+        _ => Err(CompressError::Encode {
+            format,
+            message: format!(
+                "PNG 解压后像素数据超过安全上限 ({} MiB)",
+                max_bytes / (1024 * 1024)
+            ),
+        }),
+    }
+}
+
+fn validate_jpeg_dimensions(w: u32, h: u32) -> Result<(u16, u16), CompressError> {
+    let w16 = u16::try_from(w).map_err(|_| CompressError::Encode {
+        format: "JPEG",
+        message: format!("图片宽度 {w} 超过 JPEG 最大支持尺寸 (65535)"),
+    })?;
+    let h16 = u16::try_from(h).map_err(|_| CompressError::Encode {
+        format: "JPEG",
+        message: format!("图片高度 {h} 超过 JPEG 最大支持尺寸 (65535)"),
+    })?;
+    Ok((w16, h16))
+}
+
 fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError> {
     let (w, h) = img.dimensions();
+    let (w16, h16) = validate_jpeg_dimensions(w, h)?;
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, quality);
     encoder.set_progressive(true);
@@ -1096,7 +1222,7 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError
         match img {
             DynamicImage::ImageRgb8(rgb) => {
                 encoder
-                    .encode(rgb.as_raw(), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                    .encode(rgb.as_raw(), w16, h16, jpeg_encoder::ColorType::Rgb)
                     .map_err(|e| CompressError::Encode {
                         format: "JPEG",
                         message: e.to_string(),
@@ -1105,7 +1231,7 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError
             other => {
                 let rgb = other.to_rgb8();
                 encoder
-                    .encode(rgb.as_raw(), w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                    .encode(rgb.as_raw(), w16, h16, jpeg_encoder::ColorType::Rgb)
                     .map_err(|e| CompressError::Encode {
                         format: "JPEG",
                         message: e.to_string(),
@@ -1131,7 +1257,7 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError
         }
     }
     encoder
-        .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+        .encode(&rgb, w16, h16, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| CompressError::Encode {
             format: "JPEG",
             message: e.to_string(),
@@ -1139,20 +1265,90 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, CompressError
     Ok(out)
 }
 
-fn encode_png(img: &DynamicImage, strip_exif: bool) -> Result<Vec<u8>, CompressError> {
-    let mut raw_png = Vec::new();
-    img.write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
-        .map_err(|e| CompressError::Encode {
-            format: "PNG",
-            message: e.to_string(),
-        })?;
-
+fn build_oxipng_options(strip_exif: bool) -> oxipng::Options {
     let mut opt = oxipng::Options::from_preset(2);
+    opt.optimize_alpha = true;
+    opt.timeout = Some(OXIPNG_TIMEOUT);
     opt.strip = if strip_exif {
         oxipng::StripChunks::Safe
     } else {
         oxipng::StripChunks::None
     };
+    opt
+}
+
+fn encode_png(img: &DynamicImage, strip_exif: bool) -> Result<Vec<u8>, CompressError> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(CompressError::Encode {
+            format: "PNG",
+            message: "图片尺寸为 0".to_owned(),
+        });
+    }
+
+    let opt = build_oxipng_options(strip_exif);
+
+    // Fast path for standard 8-bit color types: feed raw pixels directly into oxipng::RawImage
+    // to skip the redundant PNG deflate + inflate round-trip.
+    let raw_spec: Option<(oxipng::ColorType, &[u8])> = match img {
+        DynamicImage::ImageRgb8(buf) => Some((
+            oxipng::ColorType::RGB {
+                transparent_color: None,
+            },
+            buf.as_raw().as_slice(),
+        )),
+        DynamicImage::ImageRgba8(buf) => Some((oxipng::ColorType::RGBA, buf.as_raw().as_slice())),
+        DynamicImage::ImageLuma8(buf) => Some((
+            oxipng::ColorType::Grayscale {
+                transparent_shade: None,
+            },
+            buf.as_raw().as_slice(),
+        )),
+        DynamicImage::ImageLumaA8(buf) => {
+            Some((oxipng::ColorType::GrayscaleAlpha, buf.as_raw().as_slice()))
+        }
+        _ => None,
+    };
+
+    if let Some((color_type, pixels)) = raw_spec {
+        let est_decompressed = pixels.len().checked_add(h as usize);
+        if est_decompressed.is_none_or(|n| n > MAX_PNG_DECOMPRESSED_SIZE) {
+            return Err(CompressError::Encode {
+                format: "PNG",
+                message: format!(
+                    "PNG 解压后像素数据超过安全上限 ({} MiB)",
+                    MAX_PNG_DECOMPRESSED_SIZE / (1024 * 1024)
+                ),
+            });
+        }
+        let raw = oxipng::RawImage::new(w, h, color_type, oxipng::BitDepth::Eight, pixels.to_vec())
+            .map_err(|e| CompressError::Encode {
+                format: "PNG",
+                message: e.to_string(),
+            })?;
+        return raw
+            .create_optimized_png(&opt)
+            .map_err(|e| CompressError::Encode {
+                format: "PNG",
+                message: e.to_string(),
+            });
+    }
+
+    // Fallback for non-8-bit color types (e.g., 16-bit Luma16/Rgb16/Rgba16): encode quickly
+    // without row filtering so oxipng performs the sole real compression pass.
+    let mut raw_png = Vec::new();
+    let encoder = PngEncoder::new_with_quality(
+        &mut raw_png,
+        CompressionType::Fast,
+        PngFilterType::NoFilter,
+    );
+    img.write_with_encoder(encoder)
+        .map_err(|e| CompressError::Encode {
+            format: "PNG",
+            message: e.to_string(),
+        })?;
+
+    check_png_decompressed_size_limit(&raw_png, MAX_PNG_DECOMPRESSED_SIZE, "PNG")?;
 
     oxipng::optimize_from_memory(&raw_png, &opt).map_err(|e| CompressError::Encode {
         format: "PNG",
@@ -1176,7 +1372,7 @@ mod image_dims {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgba};
+    use image::{ImageBuffer, ImageFormat, Luma, LumaA, Rgb, Rgba};
 
     fn sample_png(w: u32, h: u32) -> Vec<u8> {
         let img = ImageBuffer::from_fn(w, h, |x, y| {
@@ -1880,5 +2076,273 @@ mod tests {
         assert_eq!(parsed_full.watermark.position, WatermarkPosition::Tile);
         assert_eq!(parsed_full.watermark.font_size, 32);
         assert_eq!(parsed_full.watermark.color, "#FFD700");
+    }
+
+    #[test]
+    fn zero_copy_resizes_rgb8_rgba8_rgb16_and_reuses_resizer() {
+        let mut resizer = Resizer::new();
+
+        // 1) Rgb8 -> Rgb8 without alpha expansion
+        let rgb8 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(64, 48, |x, y| {
+            Rgb([(x * 3) as u8, (y * 4) as u8, 200u8])
+        }));
+        let out_rgb8 =
+            resize_exact_with_filter(&mut resizer, &rgb8, 32, 24, FilterType::Lanczos3).unwrap();
+        assert!(
+            matches!(out_rgb8, DynamicImage::ImageRgb8(_)),
+            "Rgb8 input must stay Rgb8"
+        );
+        assert_eq!(out_rgb8.dimensions(), (32, 24));
+        assert_eq!(out_rgb8.to_rgb8().get_pixel(16, 12)[2], 200);
+
+        // 2) Rgba8 -> Rgba8 preserving alpha
+        let rgba8 = DynamicImage::ImageRgba8(ImageBuffer::from_fn(64, 48, |x, y| {
+            Rgba([(x * 3) as u8, (y * 4) as u8, 120u8, 128u8])
+        }));
+        let out_rgba8 =
+            resize_exact_with_filter(&mut resizer, &rgba8, 32, 24, FilterType::CatmullRom).unwrap();
+        assert!(
+            matches!(out_rgba8, DynamicImage::ImageRgba8(_)),
+            "Rgba8 input must stay Rgba8"
+        );
+        assert_eq!(out_rgba8.dimensions(), (32, 24));
+        assert_eq!(out_rgba8.to_rgba8().get_pixel(16, 12)[3], 128);
+
+        // 3) Opaque Rgb16 -> Rgb16 (must NOT convert to Rgba16!)
+        let rgb16 = DynamicImage::ImageRgb16(ImageBuffer::from_fn(64, 48, |x, y| {
+            Rgb([
+                (x * 900) as u16,
+                (y * 1200) as u16,
+                40_000u16,
+            ])
+        }));
+        let out_rgb16 = resize_exact_preserve_depth(&mut resizer, &rgb16, 32, 24).unwrap();
+        match &out_rgb16 {
+            DynamicImage::ImageRgb16(buf) => {
+                assert_eq!(buf.dimensions(), (32, 24));
+                assert!(
+                    (buf.get_pixel(16, 12)[2] as i32 - 40_000).abs() <= 10,
+                    "Expected 16-bit precision preserved around 40000, got {}",
+                    buf.get_pixel(16, 12)[2]
+                );
+            }
+            other => panic!("Expected ImageRgb16, got {:?}", other.color()),
+        }
+
+        // 4) Rgba16 -> Rgba16 preserving 16-bit alpha
+        let rgba16 = DynamicImage::ImageRgba16(ImageBuffer::from_fn(64, 48, |_, _| {
+            Rgba([10_000u16, 20_000u16, 30_000u16, 32_768u16])
+        }));
+        let out_rgba16 = resize_exact_preserve_depth(&mut resizer, &rgba16, 32, 24).unwrap();
+        match &out_rgba16 {
+            DynamicImage::ImageRgba16(buf) => {
+                assert_eq!(buf.dimensions(), (32, 24));
+                assert!((buf.get_pixel(10, 10)[3] as i32 - 32_768).abs() <= 10);
+            }
+            other => panic!("Expected ImageRgba16, got {:?}", other.color()),
+        }
+
+        // 5) Full pipeline resize + thumbnail generation reusing Resizer cleanly
+        let png = sample_png(400, 200);
+        let (out, thumb) = compress_image_with_thumbnail(
+            &png,
+            "png",
+            &CompressOptions {
+                target_format: TargetFormat::Webp,
+                max_width: Some(200),
+                skip_if_larger: false,
+                ..Default::default()
+            },
+            80,
+        )
+        .unwrap();
+        assert_eq!((out.width, out.height), (200, 100));
+        let thumb_img = image::load_from_memory(&thumb.expect("thumbnail")).unwrap();
+        assert_eq!(thumb_img.dimensions(), (80, 40));
+    }
+
+    #[test]
+    fn encode_png_fast_raw_image_all_8bit_types_and_16bit_fallback() {
+        let opt_strip = build_oxipng_options(true);
+        assert!(opt_strip.optimize_alpha);
+        assert_eq!(opt_strip.timeout, Some(Duration::from_secs(15)));
+        assert_eq!(opt_strip.strip, oxipng::StripChunks::Safe);
+
+        let opt_keep = build_oxipng_options(false);
+        assert!(opt_keep.optimize_alpha);
+        assert_eq!(opt_keep.timeout, Some(Duration::from_secs(15)));
+        assert_eq!(opt_keep.strip, oxipng::StripChunks::None);
+
+        // Standard 8-bit variants via oxipng::RawImage fast path
+        let rgb8 = DynamicImage::ImageRgb8(ImageBuffer::from_fn(32, 24, |x, y| {
+            Rgb([(x * 7) as u8, (y * 9) as u8, ((x + y) * 3) as u8])
+        }));
+        let rgba8 = DynamicImage::ImageRgba8(ImageBuffer::from_fn(32, 24, |x, y| {
+            Rgba([
+                (x * 7) as u8,
+                (y * 9) as u8,
+                180u8,
+                if x < 16 { 128 } else { 255 },
+            ])
+        }));
+        let luma8 = DynamicImage::ImageLuma8(ImageBuffer::from_fn(32, 24, |x, y| {
+            Luma([((x * 5 + y * 3) % 256) as u8])
+        }));
+        let lumaa8 = DynamicImage::ImageLumaA8(ImageBuffer::from_fn(32, 24, |x, y| {
+            LumaA([((x * 5 + y * 3) % 256) as u8, if y < 12 { 100 } else { 255 }])
+        }));
+
+        for (label, img) in [
+            ("Rgb8", rgb8),
+            ("Rgba8", rgba8),
+            ("Luma8", luma8),
+            ("LumaA8", lumaa8),
+        ] {
+            let bytes = encode_png(&img, true).unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+            let decoded = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(decoded.dimensions(), (32, 24), "{label} dims mismatch");
+            assert_eq!(
+                decoded.to_rgba8().as_raw(),
+                img.to_rgba8().as_raw(),
+                "{label} pixels must round-trip losslessly"
+            );
+        }
+
+        // 16-bit fallback via PngEncoder::new_with_quality(Fast, NoFilter) + oxipng
+        let rgb16 = DynamicImage::ImageRgb16(ImageBuffer::from_fn(24, 16, |x, y| {
+            Rgb([(x * 2000 + 13) as u16, (y * 3000 + 29) as u16, 45_123u16])
+        }));
+        let bytes16 = encode_png(&rgb16, true).expect("16-bit PNG fallback succeeds");
+        let decoded16 = image::load_from_memory(&bytes16).unwrap();
+        assert_eq!(decoded16.dimensions(), (24, 16));
+        assert_eq!(
+            decoded16.to_rgb16().as_raw(),
+            rgb16.to_rgb16().as_raw(),
+            "16-bit PNG fallback must round-trip losslessly"
+        );
+    }
+
+    #[test]
+    fn oxipng_optimize_alpha_reduces_transparent_png_size_losslessly() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let rgba = ImageBuffer::from_fn(128, 128, |x, y| {
+            if x < 64 {
+                Rgba([(x * 3) as u8, (y * 2) as u8, 220u8, 255u8])
+            } else {
+                // Fully transparent pixels carrying incompressible RGB noise
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((x as u64) ^ ((y as u64) << 16) ^ 7);
+                Rgba([
+                    ((seed >> 16) & 0xFF) as u8,
+                    ((seed >> 24) & 0xFF) as u8,
+                    ((seed >> 32) & 0xFF) as u8,
+                    0u8,
+                ])
+            }
+        });
+        let img = DynamicImage::ImageRgba8(rgba.clone());
+
+        let optimized = encode_png(&img, true).expect("encode_png succeeds");
+
+        // Compare against identical oxipng options WITHOUT optimize_alpha
+        let mut no_alpha_opt = build_oxipng_options(true);
+        no_alpha_opt.optimize_alpha = false;
+        let raw = oxipng::RawImage::new(
+            128,
+            128,
+            oxipng::ColorType::RGBA,
+            oxipng::BitDepth::Eight,
+            rgba.as_raw().to_vec(),
+        )
+        .unwrap();
+        let unoptimized_alpha = raw.create_optimized_png(&no_alpha_opt).unwrap();
+
+        assert!(
+            optimized.len() < unoptimized_alpha.len(),
+            "Expected optimize_alpha PNG ({}) to be strictly smaller than non-alpha-optimized ({})",
+            optimized.len(),
+            unoptimized_alpha.len()
+        );
+
+        let decoded = image::load_from_memory(&optimized).unwrap().to_rgba8();
+        for y in 0..128 {
+            for x in 0..128 {
+                let expected = rgba.get_pixel(x, y);
+                let actual = decoded.get_pixel(x, y);
+                if x < 64 {
+                    assert_eq!(actual, expected, "Opaque pixel ({x},{y}) must match exactly");
+                } else {
+                    assert_eq!(actual[3], 0, "Transparent pixel ({x},{y}) must stay alpha=0");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn png_decompressed_size_guard_rejects_oversized_ihdr() {
+        // Craft a minimal 33-byte PNG signature + IHDR claiming 20000x20000 RGBA8 (~1.6 GB > 256 MiB)
+        let mut bomb = Vec::with_capacity(33);
+        bomb.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&20_000u32.to_be_bytes()); // width
+        bomb.extend_from_slice(&20_000u32.to_be_bytes()); // height
+        bomb.push(8); // bit depth
+        bomb.push(6); // RGBA
+        bomb.extend_from_slice(&[0, 0, 0]); // compression, filter, interlace
+        let crc = crc32_ieee(&bomb[12..29]);
+        bomb.extend_from_slice(&crc.to_be_bytes());
+
+        let err = hdr::optimize_hdr_png(&bomb, true)
+            .expect_err("Oversized PNG IHDR must be rejected by 256 MiB guard");
+        match err {
+            CompressError::Encode { format, message } => {
+                assert_eq!(format, "HDR PNG");
+                assert!(
+                    message.contains("256 MiB"),
+                    "Expected 256 MiB limit message, got: {message}"
+                );
+            }
+            other => panic!("Expected CompressError::Encode, got: {other:?}"),
+        }
+
+        // Normal PNG passes the guard
+        let small = sample_png(32, 32);
+        assert!(check_png_decompressed_size_limit(&small, MAX_PNG_DECOMPRESSED_SIZE, "PNG").is_ok());
+    }
+
+    #[test]
+    fn jpeg_dimension_guard_rejects_over_65535() {
+        let too_wide = DynamicImage::ImageRgb8(ImageBuffer::new(65_536, 1));
+        let err_w = encode_jpeg(&too_wide, 80).expect_err("width > 65535 must fail");
+        match err_w {
+            CompressError::Encode { format, message } => {
+                assert_eq!(format, "JPEG");
+                assert!(
+                    message.contains("65535"),
+                    "Expected clear 65535 error message, got: {message}"
+                );
+            }
+            other => panic!("Expected CompressError::Encode, got: {other:?}"),
+        }
+
+        let too_tall = DynamicImage::ImageRgb8(ImageBuffer::new(1, 65_536));
+        let err_h = encode_jpeg(&too_tall, 80).expect_err("height > 65535 must fail");
+        match err_h {
+            CompressError::Encode { format, message } => {
+                assert_eq!(format, "JPEG");
+                assert!(
+                    message.contains("65535"),
+                    "Expected clear 65535 error message, got: {message}"
+                );
+            }
+            other => panic!("Expected CompressError::Encode, got: {other:?}"),
+        }
+
+        let valid = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 16, Rgb([100, 150, 200])));
+        let ok = encode_jpeg(&valid, 80).expect("valid dimensions must encode");
+        assert!(ok.starts_with(&[0xFF, 0xD8, 0xFF]));
     }
 }

@@ -291,7 +291,11 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 /// Optimizes an HDR PNG directly from original bytes without down-converting 16-bit depth
 /// or stripping HDR color/luminance chunks (`cICP`, `cLLi`, `mDCv`, `iCCP`, `gAMA`, `cHRM`).
 pub fn optimize_hdr_png(input: &[u8], strip_exif: bool) -> Result<Vec<u8>, CompressError> {
+    crate::check_png_decompressed_size_limit(input, crate::MAX_PNG_DECOMPRESSED_SIZE, "HDR PNG")?;
+
     let mut opt = oxipng::Options::from_preset(2);
+    opt.optimize_alpha = true;
+    opt.timeout = Some(crate::OXIPNG_TIMEOUT);
     opt.bit_depth_reduction = false;
     opt.color_type_reduction = false;
     opt.palette_reduction = false;
