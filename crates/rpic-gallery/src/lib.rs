@@ -1,8 +1,11 @@
 //! Local SQLite persistence for Gallery upload history, S3 profiles (with OS
 //! Keychain secret protection), application settings, and 320px thumbnail cache.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use directories::ProjectDirs;
@@ -10,11 +13,35 @@ use rpic_compress::CompressOptions;
 use rpic_storage::{
     GithubConfig, HttpConfig, ProviderKind, S3Config, SeeConfig, StorageProfile, WebDavConfig,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const KEYRING_SERVICE: &str = "dev.rpic.app.s3";
+const SCHEMA_VERSION: i32 = 1;
+
+const PROFILE_SELECT_COLS: &str = "id, name, endpoint, region, bucket, access_key_id, \
+    secret_fallback, force_path_style, custom_domain, \
+    path_template, url_suffix, is_default, cache_control, \
+    provider, config_json";
+
+type SecretCacheKey = (PathBuf, String);
+
+static MIGRATED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static SECRET_CACHE: OnceLock<Mutex<HashMap<SecretCacheKey, String>>> = OnceLock::new();
+static KEYRING_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn migrated_dbs() -> &'static Mutex<HashSet<PathBuf>> {
+    MIGRATED_DBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn secret_cache() -> &'static Mutex<HashMap<SecretCacheKey, String>> {
+    SECRET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn keyring_lock() -> &'static Mutex<()> {
+    KEYRING_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Error)]
 pub enum GalleryError {
@@ -164,7 +191,7 @@ impl GalleryStore {
             thumbs_dir,
             use_keyring,
         };
-        store.migrate()?;
+        store.ensure_migrated()?;
         Ok(store)
     }
 
@@ -177,14 +204,45 @@ impl GalleryStore {
     }
 
     fn connect(&self) -> Result<Connection, GalleryError> {
-        let conn = Connection::open(&self.db_path)?;
+        let mut conn = Connection::open(&self.db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Ok(conn)
     }
 
+    fn ensure_migrated(&self) -> Result<(), GalleryError> {
+        {
+            let migrated = migrated_dbs().lock().unwrap_or_else(|e| e.into_inner());
+            if migrated.contains(&self.db_path) && self.db_path.exists() {
+                return Ok(());
+            }
+        }
+
+        self.migrate()?;
+
+        let mut migrated = migrated_dbs().lock().unwrap_or_else(|e| e.into_inner());
+        migrated.insert(self.db_path.clone());
+        Ok(())
+    }
+
     fn migrate(&self) -> Result<(), GalleryError> {
-        let conn = self.connect()?;
-        conn.execute_batch(
+        let mut conn = self.connect()?;
+        let current_version: i32 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if current_version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if tx_version >= SCHEMA_VERSION {
+            tx.commit()?;
+            return Ok(());
+        }
+
+        tx.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS uploads (
                 id TEXT PRIMARY KEY,
@@ -239,7 +297,7 @@ impl GalleryStore {
         )?;
 
         let existing_cols: Vec<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(profiles)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
             let mut list = Vec::new();
             for col in cols {
@@ -248,24 +306,26 @@ impl GalleryStore {
             list
         };
         if !existing_cols.iter().any(|c| c == "cache_control") {
-            conn.execute(
+            tx.execute(
                 "ALTER TABLE profiles ADD COLUMN cache_control TEXT NOT NULL DEFAULT 'public, max-age=31536000, immutable'",
                 [],
             )?;
         }
         if !existing_cols.iter().any(|c| c == "provider") {
-            conn.execute(
+            tx.execute(
                 "ALTER TABLE profiles ADD COLUMN provider TEXT NOT NULL DEFAULT 's3'",
                 [],
             )?;
         }
         if !existing_cols.iter().any(|c| c == "config_json") {
-            conn.execute(
+            tx.execute(
                 "ALTER TABLE profiles ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
                 [],
             )?;
         }
 
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -453,6 +513,59 @@ impl GalleryStore {
         Ok(inserted > 0)
     }
 
+    /// Inserts multiple items in a single `Immediate` transaction using a prepared statement,
+    /// skipping any item whose `id` or `(profile_id, object_key)` already exists.
+    /// Returns the number of newly inserted rows.
+    pub fn upsert_uploads_batch(&self, items: &[GalleryItem]) -> Result<usize, GalleryError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut inserted_count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                r#"
+                INSERT OR IGNORE INTO uploads (
+                    id, profile_id, profile_name, object_key, public_url,
+                    original_name, original_format, original_size,
+                    uploaded_format, uploaded_size, width, height,
+                    thumb_path, sha256, created_at
+                )
+                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM uploads
+                    WHERE id = ?1 OR (profile_id = ?2 AND object_key = ?4)
+                )
+                "#,
+            )?;
+            for item in items {
+                let inserted = stmt.execute(params![
+                    item.id,
+                    item.profile_id,
+                    item.profile_name,
+                    item.object_key,
+                    item.public_url,
+                    item.original_name,
+                    item.original_format,
+                    item.original_size,
+                    item.uploaded_format,
+                    item.uploaded_size,
+                    item.width,
+                    item.height,
+                    item.thumb_path,
+                    item.sha256,
+                    item.created_at,
+                ])?;
+                if inserted > 0 {
+                    inserted_count += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(inserted_count)
+    }
+
     pub fn query_uploads(&self, query: &GalleryQuery) -> Result<Vec<GalleryItem>, GalleryError> {
         let conn = self.connect()?;
         let mut sql = String::from(
@@ -525,107 +638,11 @@ impl GalleryStore {
 
     pub fn list_profiles(&self) -> Result<Vec<StorageProfile>, GalleryError> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, name, endpoint, region, bucket, access_key_id,
-                   secret_fallback, force_path_style, custom_domain,
-                   path_template, url_suffix, is_default, cache_control,
-                   provider, config_json
-            FROM profiles
-            ORDER BY is_default DESC, updated_at DESC
-            "#,
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let endpoint: String = row.get(2)?;
-            let region: String = row.get(3)?;
-            let bucket: String = row.get(4)?;
-            let access_key_id: String = row.get(5)?;
-            let secret_fallback: String = row.get(6)?;
-            let force_path_style: bool = row.get::<_, i64>(7)? != 0;
-            let custom_domain: String = row.get(8)?;
-            let path_template: String = row.get(9)?;
-            let url_suffix: String = row.get(10)?;
-            let is_default: bool = row.get::<_, i64>(11)? != 0;
-            let cache_control: String = row.get(12)?;
-            let provider_str: String = row.get(13)?;
-            let config_json: String = row.get(14)?;
-
-            let provider = ProviderKind::from_db_str(&provider_str);
-            let (s3, webdav, github, see, http) = match provider {
-                ProviderKind::S3 => {
-                    let mut cfg = serde_json::from_str::<S3Config>(&config_json)
-                        .ok()
-                        .filter(|c| {
-                            !c.endpoint.is_empty()
-                                || !c.bucket.is_empty()
-                                || !c.access_key_id.is_empty()
-                        })
-                        .unwrap_or_else(|| S3Config {
-                            endpoint,
-                            region,
-                            bucket,
-                            access_key_id,
-                            secret_access_key: String::new(),
-                            force_path_style,
-                            custom_domain,
-                            cache_control: if cache_control.trim().is_empty() {
-                                rpic_storage::default_cache_control()
-                            } else {
-                                cache_control
-                            },
-                        });
-                    cfg.secret_access_key.clear();
-                    (Some(cfg), None, None, None, None)
-                }
-                ProviderKind::Webdav => {
-                    let mut cfg = serde_json::from_str::<WebDavConfig>(&config_json)
-                        .unwrap_or_default();
-                    cfg.password.clear();
-                    (None, Some(cfg), None, None, None)
-                }
-                ProviderKind::Github => {
-                    let mut cfg = serde_json::from_str::<GithubConfig>(&config_json)
-                        .unwrap_or_default();
-                    cfg.token.clear();
-                    (None, None, Some(cfg), None, None)
-                }
-                ProviderKind::See => {
-                    let mut cfg = serde_json::from_str::<SeeConfig>(&config_json)
-                        .unwrap_or_default();
-                    cfg.api_token.clear();
-                    (None, None, None, Some(cfg), None)
-                }
-                ProviderKind::Http => {
-                    let mut cfg = serde_json::from_str::<HttpConfig>(&config_json)
-                        .unwrap_or_default();
-                    cfg.auth_secret.clear();
-                    (None, None, None, None, Some(cfg))
-                }
-            };
-
-            Ok((
-                StorageProfile {
-                    id,
-                    name,
-                    provider,
-                    path_template: if path_template.trim().is_empty() {
-                        rpic_storage::default_path_template()
-                    } else {
-                        path_template
-                    },
-                    url_suffix,
-                    is_default,
-                    s3,
-                    webdav,
-                    github,
-                    see,
-                    http,
-                },
-                secret_fallback,
-            ))
-        })?;
+        let sql = format!(
+            "SELECT {PROFILE_SELECT_COLS} FROM profiles ORDER BY is_default DESC, updated_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_profile)?;
 
         let mut list = Vec::new();
         for r in rows {
@@ -638,28 +655,32 @@ impl GalleryStore {
     }
 
     pub fn get_profile(&self, id: &str) -> Result<Option<StorageProfile>, GalleryError> {
-        let profiles = self.list_profiles()?;
-        Ok(profiles.into_iter().find(|p| p.id == id))
+        let conn = self.connect()?;
+        let sql = format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE id = ?1 LIMIT 1");
+        let row = conn
+            .query_row(&sql, params![id], row_to_profile)
+            .optional()?;
+        Ok(row.map(|(mut profile, fallback)| {
+            let secret = self.read_secret(&profile.id, &fallback);
+            profile.set_secret(secret);
+            profile
+        }))
     }
 
     pub fn get_default_profile(&self) -> Result<Option<StorageProfile>, GalleryError> {
-        let profiles = self.list_profiles()?;
-        if let Some(def) = profiles.iter().find(|p| p.is_default) {
-            return Ok(Some(def.clone()));
-        }
-        Ok(profiles.into_iter().next())
+        let conn = self.connect()?;
+        let sql = format!(
+            "SELECT {PROFILE_SELECT_COLS} FROM profiles ORDER BY is_default DESC, updated_at DESC LIMIT 1"
+        );
+        let row = conn.query_row(&sql, [], row_to_profile).optional()?;
+        Ok(row.map(|(mut profile, fallback)| {
+            let secret = self.read_secret(&profile.id, &fallback);
+            profile.set_secret(secret);
+            profile
+        }))
     }
 
     pub fn save_profile(&self, profile: &StorageProfile) -> Result<(), GalleryError> {
-        let conn = self.connect()?;
-        let existing_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
-        let make_default = profile.is_default || existing_count == 0;
-
-        if make_default {
-            conn.execute("UPDATE profiles SET is_default = 0", [])?;
-        }
-
         // Preserve existing secret when UI submits blank secret during metadata-only edit
         let incoming_secret = profile.secret();
         let secret_to_store = if incoming_secret.is_empty() {
@@ -669,9 +690,6 @@ impl GalleryStore {
         } else {
             incoming_secret.to_owned()
         };
-
-        let fallback = self.write_secret(&profile.id, &secret_to_store);
-        let now = Utc::now().to_rfc3339();
 
         let (endpoint, region, bucket, access_key_id, force_path_style, custom_domain, cache_control, config_json) =
             match profile.provider {
@@ -756,13 +774,26 @@ impl GalleryStore {
                 }
             };
 
+        let fallback = self.write_secret(&profile.id, &secret_to_store);
+        let now = Utc::now().to_rfc3339();
+
         let path_template = if profile.path_template.trim().is_empty() {
             rpic_storage::default_path_template()
         } else {
             profile.path_template.clone()
         };
 
-        conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let existing_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        let make_default = profile.is_default || existing_count == 0;
+
+        if make_default {
+            tx.execute("UPDATE profiles SET is_default = 0", [])?;
+        }
+
+        tx.execute(
             r#"
             INSERT INTO profiles (
                 id, name, endpoint, region, bucket, access_key_id,
@@ -806,29 +837,34 @@ impl GalleryStore {
                 now,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_default_profile(&self, id: &str) -> Result<(), GalleryError> {
-        let conn = self.connect()?;
-        conn.execute("UPDATE profiles SET is_default = 0", [])?;
-        conn.execute("UPDATE profiles SET is_default = 1 WHERE id = ?1", params![id])?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE profiles SET is_default = 0", [])?;
+        tx.execute("UPDATE profiles SET is_default = 1 WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<(), GalleryError> {
-        let conn = self.connect()?;
-        conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
-        self.delete_secret(id);
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
         // Ensure another profile becomes default if any remain
         let has_default: i64 =
-            conn.query_row("SELECT COUNT(*) FROM profiles WHERE is_default = 1", [], |r| r.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM profiles WHERE is_default = 1", [], |r| r.get(0))?;
         if has_default == 0 {
-            conn.execute(
+            tx.execute(
                 "UPDATE profiles SET is_default = 1 WHERE id = (SELECT id FROM profiles ORDER BY updated_at DESC LIMIT 1)",
                 [],
             )?;
         }
+        tx.commit()?;
+        self.delete_secret(id);
         Ok(())
     }
 
@@ -861,36 +897,159 @@ impl GalleryStore {
     }
 
     fn write_secret(&self, profile_id: &str, secret: &str) -> String {
-        if self.use_keyring && !secret.is_empty() {
+        let _guard = keyring_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let fallback = if self.use_keyring && !secret.is_empty() {
             if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
                 if entry.set_password(secret).is_ok() {
-                    return String::new(); // Stored safely in OS Keychain
+                    String::new() // Stored safely in OS Keychain
+                } else {
+                    secret.to_owned()
                 }
+            } else {
+                secret.to_owned()
             }
-        }
-        secret.to_owned()
+        } else {
+            secret.to_owned()
+        };
+
+        let mut cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            (self.db_path.clone(), profile_id.to_owned()),
+            secret.to_owned(),
+        );
+        fallback
     }
 
     fn read_secret(&self, profile_id: &str, fallback: &str) -> String {
-        if self.use_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
-                if let Ok(pw) = entry.get_password() {
-                    if !pw.is_empty() {
-                        return pw;
-                    }
-                }
+        let key = (self.db_path.clone(), profile_id.to_owned());
+        {
+            let cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
             }
         }
-        fallback.to_owned()
+
+        let _guard = keyring_lock().lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
+
+        let resolved = if self.use_keyring {
+            keyring::Entry::new(KEYRING_SERVICE, profile_id)
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .filter(|pw| !pw.is_empty())
+                .unwrap_or_else(|| fallback.to_owned())
+        } else {
+            fallback.to_owned()
+        };
+
+        let mut cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(key, resolved.clone());
+        resolved
     }
 
     fn delete_secret(&self, profile_id: &str) {
-        if self.use_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
-                let _ = entry.delete_credential();
-            }
+        let _guard = keyring_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if self.use_keyring
+            && let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id)
+        {
+            let _ = entry.delete_credential();
         }
+        let mut cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&(self.db_path.clone(), profile_id.to_owned()));
     }
+}
+
+fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<(StorageProfile, String)> {
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let endpoint: String = row.get(2)?;
+    let region: String = row.get(3)?;
+    let bucket: String = row.get(4)?;
+    let access_key_id: String = row.get(5)?;
+    let secret_fallback: String = row.get(6)?;
+    let force_path_style: bool = row.get::<_, i64>(7)? != 0;
+    let custom_domain: String = row.get(8)?;
+    let path_template: String = row.get(9)?;
+    let url_suffix: String = row.get(10)?;
+    let is_default: bool = row.get::<_, i64>(11)? != 0;
+    let cache_control: String = row.get(12)?;
+    let provider_str: String = row.get(13)?;
+    let config_json: String = row.get(14)?;
+
+    let provider = ProviderKind::from_db_str(&provider_str);
+    let (s3, webdav, github, see, http) = match provider {
+        ProviderKind::S3 => {
+            let mut cfg = serde_json::from_str::<S3Config>(&config_json)
+                .ok()
+                .filter(|c| {
+                    !c.endpoint.is_empty()
+                        || !c.bucket.is_empty()
+                        || !c.access_key_id.is_empty()
+                })
+                .unwrap_or_else(|| S3Config {
+                    endpoint,
+                    region,
+                    bucket,
+                    access_key_id,
+                    secret_access_key: String::new(),
+                    force_path_style,
+                    custom_domain,
+                    cache_control: if cache_control.trim().is_empty() {
+                        rpic_storage::default_cache_control()
+                    } else {
+                        cache_control
+                    },
+                });
+            cfg.secret_access_key.clear();
+            (Some(cfg), None, None, None, None)
+        }
+        ProviderKind::Webdav => {
+            let mut cfg = serde_json::from_str::<WebDavConfig>(&config_json).unwrap_or_default();
+            cfg.password.clear();
+            (None, Some(cfg), None, None, None)
+        }
+        ProviderKind::Github => {
+            let mut cfg = serde_json::from_str::<GithubConfig>(&config_json).unwrap_or_default();
+            cfg.token.clear();
+            (None, None, Some(cfg), None, None)
+        }
+        ProviderKind::See => {
+            let mut cfg = serde_json::from_str::<SeeConfig>(&config_json).unwrap_or_default();
+            cfg.api_token.clear();
+            (None, None, None, Some(cfg), None)
+        }
+        ProviderKind::Http => {
+            let mut cfg = serde_json::from_str::<HttpConfig>(&config_json).unwrap_or_default();
+            cfg.auth_secret.clear();
+            (None, None, None, None, Some(cfg))
+        }
+    };
+
+    Ok((
+        StorageProfile {
+            id,
+            name,
+            provider,
+            path_template: if path_template.trim().is_empty() {
+                rpic_storage::default_path_template()
+            } else {
+                path_template
+            },
+            url_suffix,
+            is_default,
+            s3,
+            webdav,
+            github,
+            see,
+            http,
+        },
+        secret_fallback,
+    ))
 }
 
 fn row_to_gallery_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<GalleryItem> {
@@ -1296,5 +1455,370 @@ mod tests {
         assert_eq!(ids, vec!["sync-3", "sync-2", "sync-1"]);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}-{n}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ))
+    }
+
+    fn sample_item(id: &str, profile_id: &str, object_key: &str, created_at: &str) -> GalleryItem {
+        GalleryItem {
+            id: id.into(),
+            profile_id: profile_id.into(),
+            profile_name: "R2".into(),
+            object_key: object_key.into(),
+            public_url: format!("https://cdn.example.com/{object_key}"),
+            original_name: format!("{id}.png"),
+            original_format: "PNG".into(),
+            original_size: 1024,
+            uploaded_format: "WebP".into(),
+            uploaded_size: 256,
+            width: 320,
+            height: 240,
+            thumb_path: None,
+            thumb_uri: None,
+            sha256: format!("sha-{id}"),
+            created_at: created_at.into(),
+        }
+    }
+
+    fn sample_s3_profile(id: &str, name: &str, secret: &str, is_default: bool) -> StorageProfile {
+        rpic_storage::S3Profile {
+            id: id.into(),
+            name: name.into(),
+            endpoint: "https://acc.r2.cloudflarestorage.com".into(),
+            region: "auto".into(),
+            bucket: "blog".into(),
+            access_key_id: "ak123".into(),
+            secret_access_key: secret.into(),
+            force_path_style: false,
+            custom_domain: "https://img.example.com".into(),
+            path_template: rpic_storage::default_path_template(),
+            url_suffix: "".into(),
+            cache_control: rpic_storage::default_cache_control(),
+            is_default,
+        }
+        .into()
+    }
+
+    #[test]
+    fn user_version_migration_idempotency() {
+        let dir1 = unique_test_dir("rpic-migrate-ver-1");
+        let dir2 = unique_test_dir("rpic-migrate-ver-2");
+
+        let store1 = GalleryStore::open_in(dir1.clone(), false).unwrap();
+        let conn = store1.connect().unwrap();
+        let user_version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let synchronous: i32 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        assert_eq!(user_version, SCHEMA_VERSION);
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        assert_eq!(synchronous, 1); // NORMAL = 1
+        assert!(migrated_dbs()
+            .lock()
+            .unwrap()
+            .contains(&store1.db_path));
+
+        store1
+            .insert_upload(&sample_item("m1", "p1", "a.webp", "2026-04-01T00:00:00Z"))
+            .unwrap();
+
+        // Re-opening in the same process hits OnceLock cache and stays idempotent
+        let store1_reopen = GalleryStore::open_in(dir1.clone(), false).unwrap();
+        assert_eq!(store1_reopen.count_uploads().unwrap(), 1);
+
+        // Simulate a fresh process restart by removing db_path from MIGRATED_DBS;
+        // PRAGMA user_version >= SCHEMA_VERSION should skip DDL cleanly.
+        migrated_dbs().lock().unwrap().remove(&store1.db_path);
+        let store1_cold = GalleryStore::open_in(dir1.clone(), false).unwrap();
+        assert_eq!(store1_cold.count_uploads().unwrap(), 1);
+        assert!(migrated_dbs()
+            .lock()
+            .unwrap()
+            .contains(&store1_cold.db_path));
+        let user_version_after: i32 = store1_cold
+            .connect()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_version_after, SCHEMA_VERSION);
+
+        // A second isolated temp dir must still migrate independently
+        let store2 = GalleryStore::open_in(dir2.clone(), false).unwrap();
+        assert_eq!(store2.count_uploads().unwrap(), 0);
+        let ver2: i32 = store2
+            .connect()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver2, SCHEMA_VERSION);
+
+        let _ = fs::remove_dir_all(dir1);
+        let _ = fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn concurrent_writes_with_busy_timeout() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let dir = unique_test_dir("rpic-concurrent-writes");
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+
+        // 1) Hold an IMMEDIATE write lock on a separate connection for 150ms while a writer thread
+        //    attempts to insert; busy_timeout(5s) must wait and succeed without SQLITE_BUSY.
+        let lock_acquired = Arc::new(Barrier::new(2));
+        let lock_acquired_bg = Arc::clone(&lock_acquired);
+        let db_path = store.db_path.clone();
+        let blocker = thread::spawn(move || {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.set_transaction_behavior(TransactionBehavior::Immediate);
+            let tx = conn.transaction().unwrap();
+            lock_acquired_bg.wait();
+            thread::sleep(Duration::from_millis(150));
+            tx.commit().unwrap();
+        });
+
+        lock_acquired.wait();
+        store
+            .insert_upload(&sample_item(
+                "after-lock",
+                "p1",
+                "lock.webp",
+                "2026-04-01T00:00:00Z",
+            ))
+            .unwrap();
+        blocker.join().unwrap();
+
+        // 2) Hammer concurrent writes from 8 threads simultaneously.
+        let thread_count = 8usize;
+        let per_thread = 15usize;
+        let start_barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+
+        for t in 0..thread_count {
+            let barrier = Arc::clone(&start_barrier);
+            let dir_clone = dir.clone();
+            handles.push(thread::spawn(move || {
+                let s = GalleryStore::open_in(dir_clone, false).unwrap();
+                barrier.wait();
+                for i in 0..per_thread {
+                    let id = format!("t{t}-i{i}");
+                    let key = format!("concurrent/{id}.webp");
+                    s.insert_upload(&sample_item(&id, "p1", &key, "2026-04-02T00:00:00Z"))
+                        .unwrap();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(
+            store.count_uploads().unwrap() as usize,
+            1 + thread_count * per_thread
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_uploads_batch_deduplication_and_count() {
+        let dir = unique_test_dir("rpic-batch-upsert");
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+
+        // Empty batch returns 0
+        assert_eq!(store.upsert_uploads_batch(&[]).unwrap(), 0);
+
+        // Batch with intra-batch duplicates (same id, same (profile_id, object_key))
+        // and cross-profile same object_key (allowed)
+        let batch1 = vec![
+            sample_item("b1", "p1", "2026/a.webp", "2026-04-01T01:00:00Z"),
+            sample_item("b1", "p1", "2026/a-other.webp", "2026-04-01T02:00:00Z"), // dup id
+            sample_item("b1-dup-key", "p1", "2026/a.webp", "2026-04-01T03:00:00Z"), // dup (profile_id, object_key)
+            sample_item("b2", "p2", "2026/a.webp", "2026-04-01T04:00:00Z"), // diff profile, same key -> allowed
+            sample_item("b3", "p1", "2026/b.webp", "2026-04-01T05:00:00Z"), // new
+        ];
+        let inserted1 = store.upsert_uploads_batch(&batch1).unwrap();
+        assert_eq!(inserted1, 3);
+        assert_eq!(store.count_uploads().unwrap(), 3);
+
+        // Second batch mixing existing records and new ones
+        let batch2 = vec![
+            sample_item("b1", "p1", "2026/a.webp", "2026-04-01T01:00:00Z"), // existing id
+            sample_item("b4-dup-key", "p1", "2026/b.webp", "2026-04-01T06:00:00Z"), // existing (profile_id, object_key)
+            sample_item("b4", "p1", "2026/c.webp", "2026-04-01T07:00:00Z"), // new
+            sample_item("b5", "p2", "2026/d.webp", "2026-04-01T08:00:00Z"), // new
+        ];
+        let inserted2 = store.upsert_uploads_batch(&batch2).unwrap();
+        assert_eq!(inserted2, 2);
+        assert_eq!(store.count_uploads().unwrap(), 5);
+
+        let all_ids: Vec<String> = store
+            .list_all_uploads()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(all_ids, vec!["b5", "b4", "b3", "b2", "b1"]);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn direct_get_profile_and_get_default_profile() {
+        let dir = unique_test_dir("rpic-direct-profile");
+        let store = GalleryStore::open_in(dir.clone(), false).unwrap();
+
+        assert!(store.get_profile("missing").unwrap().is_none());
+        assert!(store.get_default_profile().unwrap().is_none());
+
+        let p1 = sample_s3_profile("p1", "First", "sec-1", true);
+        let p2 = sample_s3_profile("p2", "Second", "sec-2", false);
+        let p3 = sample_s3_profile("p3", "Third", "sec-3", false);
+        store.save_profile(&p1).unwrap();
+        store.save_profile(&p2).unwrap();
+        store.save_profile(&p3).unwrap();
+
+        let got_p2 = store.get_profile("p2").unwrap().unwrap();
+        assert_eq!(got_p2.name, "Second");
+        assert_eq!(got_p2.secret(), "sec-2");
+        assert!(!got_p2.is_default);
+        assert!(store.get_profile("nonexistent").unwrap().is_none());
+
+        let def = store.get_default_profile().unwrap().unwrap();
+        assert_eq!(def.id, "p1");
+        assert_eq!(def.secret(), "sec-1");
+
+        store.set_default_profile("p3").unwrap();
+        let def2 = store.get_default_profile().unwrap().unwrap();
+        assert_eq!(def2.id, "p3");
+        assert_eq!(def2.secret(), "sec-3");
+
+        // When no profile has is_default = 1, get_default_profile falls back to most recently updated
+        let conn = store.connect().unwrap();
+        conn.execute("UPDATE profiles SET is_default = 0", []).unwrap();
+        conn.execute(
+            "UPDATE profiles SET updated_at = '2026-01-01T00:00:00Z' WHERE id = 'p1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE profiles SET updated_at = '2026-06-01T00:00:00Z' WHERE id = 'p2'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE profiles SET updated_at = '2026-03-01T00:00:00Z' WHERE id = 'p3'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let fallback_def = store.get_default_profile().unwrap().unwrap();
+        assert_eq!(fallback_def.id, "p2");
+        assert_eq!(fallback_def.secret(), "sec-2");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secret_cache_update_and_eviction() {
+        let dir1 = unique_test_dir("rpic-secret-cache-1");
+        let dir2 = unique_test_dir("rpic-secret-cache-2");
+        let store1 = GalleryStore::open_in(dir1.clone(), false).unwrap();
+        let store2 = GalleryStore::open_in(dir2.clone(), false).unwrap();
+
+        let p1 = sample_s3_profile("shared-id", "Store1", "secret-v1", true);
+        let p2 = sample_s3_profile("shared-id", "Store2", "other-db-secret", true);
+        store1.save_profile(&p1).unwrap();
+        store2.save_profile(&p2).unwrap();
+
+        // Write-through cache populated and isolated per (db_path, profile_id)
+        {
+            let cache = secret_cache().lock().unwrap();
+            assert_eq!(
+                cache.get(&(store1.db_path.clone(), "shared-id".into())).map(String::as_str),
+                Some("secret-v1")
+            );
+            assert_eq!(
+                cache.get(&(store2.db_path.clone(), "shared-id".into())).map(String::as_str),
+                Some("other-db-secret")
+            );
+        }
+
+        // Clear secret_fallback in SQLite directly to verify read_secret serves from cache
+        store1
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE profiles SET secret_fallback = '' WHERE id = 'shared-id'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            store1.get_profile("shared-id").unwrap().unwrap().secret(),
+            "secret-v1"
+        );
+        assert_eq!(store1.list_profiles().unwrap()[0].secret(), "secret-v1");
+
+        // Updating profile with new secret updates write-through cache
+        let p1_v2 = sample_s3_profile("shared-id", "Store1 Updated", "secret-v2", true);
+        store1.save_profile(&p1_v2).unwrap();
+        assert_eq!(
+            secret_cache()
+                .lock()
+                .unwrap()
+                .get(&(store1.db_path.clone(), "shared-id".into()))
+                .map(String::as_str),
+            Some("secret-v2")
+        );
+        assert_eq!(
+            store1.get_profile("shared-id").unwrap().unwrap().secret(),
+            "secret-v2"
+        );
+
+        // Metadata-only edit (empty secret) preserves existing secret in DB & cache
+        let p1_meta = sample_s3_profile("shared-id", "Store1 Renamed", "", true);
+        store1.save_profile(&p1_meta).unwrap();
+        assert_eq!(
+            store1.get_profile("shared-id").unwrap().unwrap().secret(),
+            "secret-v2"
+        );
+
+        // Deleting profile evicts only store1's cache entry, leaving store2 intact
+        store1.delete_profile("shared-id").unwrap();
+        {
+            let cache = secret_cache().lock().unwrap();
+            assert!(!cache.contains_key(&(store1.db_path.clone(), "shared-id".into())));
+            assert_eq!(
+                cache.get(&(store2.db_path.clone(), "shared-id".into())).map(String::as_str),
+                Some("other-db-secret")
+            );
+        }
+        assert!(store1.get_profile("shared-id").unwrap().is_none());
+        assert_eq!(
+            store2.get_profile("shared-id").unwrap().unwrap().secret(),
+            "other-db-secret"
+        );
+
+        let _ = fs::remove_dir_all(dir1);
+        let _ = fs::remove_dir_all(dir2);
     }
 }
