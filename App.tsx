@@ -1,6 +1,13 @@
 import { cleanup, effect, lifecycle, mount, Notifications, platform, signal, type Signal } from "nsh";
 import { Application, currentWindow, GlobalShortcut, Menu, Tray, Window, type WindowRef } from "nsh/desktop";
-import { promptForUpdate } from "nsh/updater";
+import {
+  applyUpdateNow,
+  checkForAppUpdate,
+  hasActionableUpdate,
+  startAutoUpdatePolling,
+  updateDownloadPercent,
+  updateState,
+} from "./src/updater/appUpdater";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WATERMARK_OPTIONS,
@@ -144,13 +151,47 @@ function App(props: AppProps) {
   effect(() => {
     const count = galleryCount();
     const miniDropOpen = Boolean(settings().showMiniDropWindow);
+    const upd = updateState();
+    const showUpdateItem = hasActionableUpdate(upd) && upd.update !== null;
+    const updVer = upd.update?.version ?? "";
+    const updPct = updateDownloadPercent(upd);
+
+    const updateMenuEntry = showUpdateItem
+      ? [
+          {
+            label:
+              upd.phase === "downloaded"
+                ? `立即重启并更新至 v${updVer}`
+                : upd.phase === "scheduled-on-quit"
+                  ? `退出时更新至 v${updVer}（立即重启）`
+                  : upd.phase === "downloading"
+                    ? `正在下载更新 v${updVer}${updPct !== null ? ` (${updPct}%)` : "…"}`
+                    : `发现新版本 v${updVer}…`,
+            symbol: platform.os === "macos" ? "arrow.down.circle" : undefined,
+            onSelect: () => {
+              if (upd.phase === "downloaded" || upd.phase === "scheduled-on-quit") {
+                void applyUpdateNow();
+              } else {
+                win.show();
+                win.focus();
+                props.onOpenSettings("data");
+              }
+            },
+          },
+          { type: "separator" as const },
+        ]
+      : [];
+
     Tray.set({
-      tooltip: `Rpic — 轻量原生图床（已上传 ${count} 张）`,
+      tooltip: showUpdateItem
+        ? `Rpic — 发现新版本 v${updVer}（已上传 ${count} 张）`
+        : `Rpic — 轻量原生图床（已上传 ${count} 张）`,
       onClick: () => {
         win.show();
         win.focus();
       },
       menu: [
+        ...updateMenuEntry,
         {
           label: "打开主窗口",
           symbol: platform.os === "macos" ? "macwindow" : undefined,
@@ -340,15 +381,14 @@ function Root() {
     ]);
   }
 
-  let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopUpdatePolling: (() => void) | null = null;
   cleanup(() => {
-    if (updateCheckTimer !== null) clearTimeout(updateCheckTimer);
+    stopUpdatePolling?.();
+    stopUpdatePolling = null;
   });
 
   void loadInitialState().then(() => {
-    updateCheckTimer = setTimeout(() => {
-      void promptForUpdate({ quiet: true });
-    }, 3000);
+    stopUpdatePolling = startAutoUpdatePolling(() => settings().enableNotifications);
   });
 
   async function handleUpdateSettings(next: AppSettings) {
@@ -487,6 +527,8 @@ function Root() {
   // Native macOS menu bar: Appearance menu (Follow System / Light / Dark) and Settings... (⌘,)
   effect(() => {
     const pref = appearancePreference();
+    const upd = updateState();
+    const hasUpd = hasActionableUpdate(upd) && upd.update !== null;
     const menus = [
       {
         label: "文件",
@@ -503,12 +545,15 @@ function Root() {
           {
             label: "设置…",
             shortcut: "mod+,",
-            onSelect: openSettingsWindow,
+            onSelect: () => openSettingsWindow(),
           },
           {
-            label: "检查更新…",
+            label: hasUpd ? `发现新版本 v${upd.update!.version}…` : "检查更新…",
             onSelect: () => {
-              void promptForUpdate();
+              openSettingsWindow("data");
+              if (!hasUpd) {
+                void checkForAppUpdate({ quiet: false });
+              }
             },
           },
         ],

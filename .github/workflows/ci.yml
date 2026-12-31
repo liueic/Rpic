@@ -419,6 +419,7 @@ jobs:
       - name: Generate signed latest.json and SHA256SUMS.txt
         if: steps.check.outputs.ready == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
         shell: bash
         run: |
@@ -431,20 +432,41 @@ jobs:
             echo "::warning::NSH_UPDATER_SECRET_KEY secret is not configured; skipping latest.json signing."
           else
             KEY_FILE="${RUNNER_TEMP}/updater.secret"
-            trap 'rm -f "$KEY_FILE"' EXIT
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+            trap 'rm -f "$KEY_FILE" "$NOTES_FILE"' EXIT
             printf '%s' "${NSH_UPDATER_SECRET_KEY}" > "$KEY_FILE"
             chmod 600 "$KEY_FILE"
+
+            # Pull GitHub Release body as update notes (fall back to git log since previous tag)
+            gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body // ""' > "$NOTES_FILE" || true
+            if [ ! -s "$NOTES_FILE" ]; then
+              PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+              if [ -n "$PREV_TAG" ]; then
+                git log --pretty=format:'- %s' "${PREV_TAG}..${TAG}" > "$NOTES_FILE" || true
+              else
+                git log -n 10 --pretty=format:'- %s' "$TAG" > "$NOTES_FILE" || true
+              fi
+            fi
 
             ARCHIVES=()
             while IFS= read -r f; do
               ARCHIVES+=("$f")
             done < <(find dist/release-in -maxdepth 1 -type f \( -name "*-*-*-*.tar.gz" -o -name "*-*-*-*.zip" \) | sort)
 
+            NOTES_ARGS=()
+            if [ -s "$NOTES_FILE" ]; then
+              echo "=== Release notes embedded in update manifest ==="
+              cat "$NOTES_FILE"
+              echo ""
+              NOTES_ARGS=(--notes "$NOTES_FILE")
+            fi
+
             echo "Generating signed manifest for: ${ARCHIVES[*]}"
             nsh update-manifest \
               --entry . \
               --key "$KEY_FILE" \
               --base-url "$BASE_URL" \
+              "${NOTES_ARGS[@]}" \
               --out dist/sign-out \
               "${ARCHIVES[@]}"
           fi

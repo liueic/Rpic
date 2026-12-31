@@ -1,7 +1,16 @@
 import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
 import { Button } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
-import { promptForUpdate } from "nsh/updater";
+import {
+  applyUpdateNow,
+  applyUpdateOnQuit,
+  cancelUpdateDownload,
+  checkForAppUpdate,
+  hasActionableUpdate,
+  startUpdateDownload,
+  updateDownloadPercent,
+  updateState,
+} from "../updater/appUpdater";
 import {
   DEFAULT_WATERMARK_OPTIONS,
   formatBytes,
@@ -139,7 +148,7 @@ function ChoiceList<T extends string>(props: {
 }
 
 export function SettingsPage(props: SettingsPageProps) {
-  const category = signal<SettingsCategory>(settingsCategoryRequest());
+  const category = settingsCategoryRequest;
   const dryRunBusy = signal(false);
   const backupIncludeSecrets = signal(false);
   const backupBusy = signal(false);
@@ -319,10 +328,21 @@ export function SettingsPage(props: SettingsPageProps) {
                       fontWeight: selected() ? "600" : "400",
                       color: token("foreground"),
                       userSelect: "none",
+                      flex: 1,
                     }}
                   >
                     {c().label}
                   </Text>
+                  <If when={c().id === "data" && hasActionableUpdate(updateState())}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: token("primary"),
+                      }}
+                    />
+                  </If>
                 </Button>
               );
             }}
@@ -796,8 +816,182 @@ export function SettingsPage(props: SettingsPageProps) {
                   </View>
                 </NativeGroup>
 
-                <NativeSectionTitle title="关于" />
+                <NativeSectionTitle title="软件更新与关于" />
                 <NativeGroup>
+                  {() => {
+                    const upd = () => updateState();
+                    const pct = () => updateDownloadPercent(upd());
+                    const target = () => upd().update;
+                    const versionSubtitle = () => {
+                      const u = upd();
+                      if (u.phase === "checking") return "正在向 GitHub Releases 检查更新…";
+                      if (u.phase === "downloading" && u.update) {
+                        const rec = formatBytes(u.receivedBytes);
+                        const tot = u.totalBytes ? ` / ${formatBytes(u.totalBytes)}` : "";
+                        const p = pct() !== null ? ` (${pct()}%)` : "";
+                        return `正在下载 v${u.update.version}：${rec}${tot}${p}`;
+                      }
+                      if (u.phase === "downloaded" && u.update) {
+                        return `v${u.update.version} 已下载并校验签名通过，可立即重启或退出时更新`;
+                      }
+                      if (u.phase === "scheduled-on-quit" && u.update) {
+                        return `已就绪：下次退出 Rpic 时将自动安装 v${u.update.version}`;
+                      }
+                      if (u.phase === "installing" && u.update) {
+                        return `正在替换为 v${u.update.version} 并重启…`;
+                      }
+                      if (u.phase === "available" && u.update) {
+                        return u.update.canInstall
+                          ? `发现新版本 v${u.update.version}（已通过签名校验）`
+                          : `发现新版本 v${u.update.version}（当前目录只读，可前往下载安装包）`;
+                      }
+                      if (u.phase === "error" && u.error) return u.error;
+                      if (u.isDevBuild && u.lastCheckedAt) {
+                        return "当前为开发运行环境（仅打包安装包支持在线自动更新）";
+                      }
+                      if (u.phase === "up-to-date") {
+                        return `当前 v${props.engineInfo.version} 已是最新版本`;
+                      }
+                      return "自动定时感知 GitHub Releases 签名更新（每 4 小时静默检查）";
+                    };
+
+                    return (
+                      <View style={{ backgroundColor: token("card") }}>
+                        <NativeGroupRow
+                          title={
+                            target()
+                              ? `软件更新 · v${props.engineInfo.version} → v${target()!.version}`
+                              : "软件更新"
+                          }
+                          description={versionSubtitle()}
+                          trailing={
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <If when={upd().phase === "downloading"}>
+                                <NativeButton
+                                  variant="standard"
+                                  icon="close"
+                                  label="取消"
+                                  onPress={() => cancelUpdateDownload()}
+                                />
+                              </If>
+                              <If when={upd().phase === "available" && target() !== null}>
+                                <NativeButton
+                                  variant="accent"
+                                  icon={target()?.canInstall ? "download" : "open"}
+                                  label={target()?.canInstall ? "下载更新" : "前往下载"}
+                                  onPress={() => void startUpdateDownload()}
+                                />
+                              </If>
+                              <If when={upd().phase === "downloaded" || upd().phase === "scheduled-on-quit"}>
+                                <NativeButton
+                                  variant="accent"
+                                  icon="refresh"
+                                  label="立即重启更新"
+                                  onPress={() => void applyUpdateNow()}
+                                />
+                              </If>
+                              <If when={upd().phase === "downloaded"}>
+                                <NativeButton
+                                  variant="standard"
+                                  label="退出时更新"
+                                  onPress={() => void applyUpdateOnQuit()}
+                                />
+                              </If>
+                              <If when={upd().phase === "error" && target() !== null}>
+                                <NativeButton
+                                  variant="accent"
+                                  icon="download"
+                                  label="重试下载"
+                                  onPress={() => void startUpdateDownload()}
+                                />
+                              </If>
+                              <If
+                                when={
+                                  upd().phase === "idle" ||
+                                  upd().phase === "checking" ||
+                                  upd().phase === "up-to-date" ||
+                                  upd().phase === "error" ||
+                                  upd().phase === "available"
+                                }
+                              >
+                                <NativeButton
+                                  variant="standard"
+                                  icon="refresh"
+                                  label={upd().phase === "checking" ? "检查中…" : "检查更新"}
+                                  disabled={upd().phase === "checking"}
+                                  onPress={() => void checkForAppUpdate({ quiet: false })}
+                                />
+                              </If>
+                            </View>
+                          }
+                        />
+
+                        {/* Real-time download progress bar */}
+                        <If when={upd().phase === "downloading"}>
+                          <View
+                            style={{
+                              paddingHorizontal: 14,
+                              paddingBottom: 12,
+                              gap: 6,
+                            }}
+                          >
+                            <View
+                              style={{
+                                height: 6,
+                                borderRadius: 3,
+                                backgroundColor: token("muted"),
+                                overflow: "hidden",
+                              }}
+                            >
+                              <View
+                                style={{
+                                  height: 6,
+                                  borderRadius: 3,
+                                  width: `${pct() ?? 15}%`,
+                                  backgroundColor: token("primary"),
+                                }}
+                              />
+                            </View>
+                          </View>
+                        </If>
+
+                        {/* Release notes when manifest provides them */}
+                        <If when={Boolean(target()?.notes && target()!.notes!.trim().length > 0)}>
+                          <View
+                            style={{
+                              marginHorizontal: 14,
+                              marginBottom: 12,
+                              paddingHorizontal: 12,
+                              paddingVertical: 10,
+                              borderRadius: 8,
+                              borderCurve: "continuous",
+                              backgroundColor: token("muted"),
+                              gap: 4,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "600",
+                                color: token("foreground"),
+                              }}
+                            >
+                              {`v${target()!.version} 更新日志`}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                lineHeight: 17,
+                                color: token("muted-foreground"),
+                              }}
+                            >
+                              {target()!.notes!.trim()}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
                   <NativeGroupRow
                     title="Rpic Core"
                     description={`版本 ${props.engineInfo.version} · ${props.engineInfo.os} / ${props.engineInfo.arch}`}
@@ -805,18 +999,6 @@ export function SettingsPage(props: SettingsPageProps) {
                   <NativeGroupRow
                     title="本地数据目录"
                     description={props.engineInfo.dataDir || "系统默认应用数据目录"}
-                  />
-                  <NativeGroupRow
-                    title="软件更新"
-                    description="通过 GitHub Releases 检查并安装经过签名的最新版本"
-                    trailing={
-                      <NativeButton
-                        variant="standard"
-                        icon="refresh"
-                        label="检查更新…"
-                        onPress={() => void promptForUpdate()}
-                      />
-                    }
                   />
                 </NativeGroup>
               </View>

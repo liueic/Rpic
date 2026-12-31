@@ -26,10 +26,14 @@ test("renders Tahoe glass shell, navigates sections, and opens Settings & Storag
   await app.press("上传");
   await app.wait(100);
 
-  // Open Settings window via gear
+  // Open Settings window via gear and verify inline updater UI in 备份与关于
   await app.press("label:设置");
   expect(app.window("rpic-settings").state()?.visible).toBe(true);
   expect(app.texts()).toContain("服务与兼容");
+  await app.press("label:设置分类：备份与关于");
+  await app.wait(100);
+  expect(app.texts()).toContain("软件更新");
+  expect(app.texts()).toContain("检查更新");
   await app.window("rpic-settings").pressClose();
 
   // Open Storage manager via sidebar button

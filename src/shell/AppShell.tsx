@@ -4,6 +4,11 @@ import { profileSubtitle, type StorageProfile } from "../api/rpicApi";
 import { getPlatformPalette } from "../theme/platformTheme";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
 import {
+  hasActionableUpdate,
+  updateDownloadPercent,
+  updateState,
+} from "../updater/appUpdater";
+import {
   SIDEBAR_DEFAULT_WIDTH,
   setSidebarWidth,
   sidebarHidden,
@@ -33,7 +38,7 @@ export interface AppShellProps {
   activeProfileId: () => string;
   onSelectProfileId: (id: string) => void;
   onOpenStorageManager: (profileId?: string, create?: boolean) => void;
-  onOpenSettings?: () => void;
+  onOpenSettings?: (initialCategory?: "general" | "compress" | "links" | "service" | "data") => void;
   miniDropOpen?: () => boolean;
   onToggleMiniDrop?: () => void;
   children: () => JSX.Element;
@@ -319,6 +324,96 @@ export function AppShell(props: AppShellProps) {
             </Button>
           </Scroll>
 
+          {/* Subtle in-app update pill above sidebar footer when a new version is available */}
+          <If when={() => hasActionableUpdate(updateState()) && updateState().update !== null}>
+            {() => {
+              const upd = () => updateState();
+              const ver = () => upd().update?.version ?? "";
+              const pct = () => updateDownloadPercent(upd());
+              const isReady = () =>
+                upd().phase === "downloaded" || upd().phase === "scheduled-on-quit";
+              const label = () => {
+                switch (upd().phase) {
+                  case "downloading":
+                    return pct() !== null
+                      ? `下载更新 v${ver()} · ${pct()}%`
+                      : `正在下载 v${ver()}…`;
+                  case "downloaded":
+                    return `v${ver()} 已就绪 · 点击更新`;
+                  case "scheduled-on-quit":
+                    return `退出时更新至 v${ver()}`;
+                  case "installing":
+                    return `正在安装 v${ver()}…`;
+                  default:
+                    return `发现新版本 v${ver()}`;
+                }
+              };
+              return (
+                <Button
+                  accessibilityLabel={label()}
+                  onPress={() => props.onOpenSettings?.("data")}
+                  style={{
+                    marginTop: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 10,
+                    borderCurve: "continuous",
+                    backgroundColor: getPlatformPalette().dropActiveBg,
+                    borderWidth: 0.5,
+                    borderColor: token("border"),
+                    gap: 5,
+                    cursor: "pointer",
+                  }}
+                  hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: isReady()
+                          ? getPlatformPalette().successFg
+                          : token("primary"),
+                        flexShrink: 0,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: "500",
+                        color: token("foreground"),
+                        numberOfLines: 1,
+                        flex: 1,
+                      }}
+                    >
+                      {label()}
+                    </Text>
+                  </View>
+                  <If when={upd().phase === "downloading"}>
+                    <View
+                      style={{
+                        height: 3,
+                        borderRadius: 1.5,
+                        backgroundColor: token("border"),
+                        overflow: "hidden",
+                      }}
+                    >
+                      <View
+                        style={{
+                          height: 3,
+                          borderRadius: 1.5,
+                          width: `${pct() ?? 20}%`,
+                          backgroundColor: token("primary"),
+                        }}
+                      />
+                    </View>
+                  </If>
+                </Button>
+              );
+            }}
+          </If>
+
           <View
             style={{
               flexDirection: "row",
@@ -373,7 +468,7 @@ export function AppShell(props: AppShellProps) {
                 {(openSettings) => (
                   <Button
                     accessibilityLabel="设置"
-                    onPress={openSettings()}
+                    onPress={() => openSettings()()}
                     style={{
                       width: 28,
                       height: 26,
@@ -385,11 +480,26 @@ export function AppShell(props: AppShellProps) {
                     }}
                     hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
                   >
-                    <NativeIcon
-                      name="settings"
-                      size={14}
-                      color={token("muted-foreground")}
-                    />
+                    <View style={{ position: "relative" }}>
+                      <NativeIcon
+                        name="settings"
+                        size={14}
+                        color={token("muted-foreground")}
+                      />
+                      <If when={hasActionableUpdate(updateState())}>
+                        <View
+                          style={{
+                            position: "absolute",
+                            top: -2,
+                            right: -3,
+                            width: 5.5,
+                            height: 5.5,
+                            borderRadius: 3,
+                            backgroundColor: token("primary"),
+                          }}
+                        />
+                      </If>
+                    </View>
                   </Button>
                 )}
               </If>
