@@ -59,7 +59,9 @@ export type NativeIconName =
   | "mosaic"
   | "blur"
   | "undo"
-  | "redo";
+  | "redo"
+  | "ocr"
+  | "sparkles";
 
 /**
  * Windows 11 Segoe Fluent Icons codepoints (falls back cleanly to Segoe MDL2 Assets on Windows 10).
@@ -113,6 +115,8 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   blur: "\uE790",
   undo: "\uE7A7",
   redo: "\uE7A6",
+  ocr: "\uE8C1",
+  sparkles: "\uE734",
 };
 
 /**
@@ -168,6 +172,8 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   blur: "drop.halffull",
   undo: "arrow.uturn.backward",
   redo: "arrow.uturn.forward",
+  ocr: "text.viewfinder",
+  sparkles: "sparkles",
 };
 
 /**
@@ -223,6 +229,8 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   blur: '<path d="M12 3s6 6.8 6 11a6 6 0 11-12 0c0-4.2 6-11 6-11z"/>',
   undo: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 00-4-4H4"/>',
   redo: '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 014-4h12"/>',
+  ocr: '<path d="M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2"/><path d="M9 15l3-7 3 7M10.2 12.6h3.6"/>',
+  sparkles: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>',
 };
 
 const resolvedUriCache = new Map<string, string>();

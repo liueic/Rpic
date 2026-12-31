@@ -81,6 +81,23 @@ const SIZE_PRESETS: { id: SizeLevel; label: string; dot: number; stroke: number;
   { id: "lg", label: "粗", dot: 11, stroke: 8, font: 34, redact: 28, stepR: 26 },
 ];
 
+function TooltipPill(props: { text: string }) {
+  return (
+    <View
+      style={{
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 6,
+        backgroundColor: "rgba(24, 24, 28, 0.92)",
+        borderWidth: 0.5,
+        borderColor: "rgba(255, 255, 255, 0.14)",
+      }}
+    >
+      <Text style={{ fontSize: 11, fontWeight: "500", color: "#FFFFFF" }}>{props.text}</Text>
+    </View>
+  );
+}
+
 function drawCanvasOp(cx: CanvasRenderingContext2D, op: AnnotationOp, isDraft = false) {
   cx.save();
   switch (op.kind) {
@@ -276,8 +293,13 @@ function EditorContent(props: {
   const nextStepNumber = signal(1);
 
   const stageSize = signal({ width: 880, height: 560 });
-  const backingUri = signal<string>(item.fileUri);
-  let lastBackingTempPath: string | null = null;
+  // Double-buffered backing image slots so updating Mosaic/Blur never flashes black while decoding
+  const slotA = signal<string>(item.fileUri);
+  const slotB = signal<string>("");
+  const frontSlot = signal<0 | 1>(0);
+  let slotAPath: string | null = null;
+  let slotBPath: string | null = null;
+  let pendingSwapSlot: 0 | 1 | null = null;
   let lastRedactSig = "[]";
   let redactSeq = 0;
 
@@ -290,7 +312,7 @@ function EditorContent(props: {
     value: string;
   } | null>(null);
 
-  const busyAction = signal<"copy" | "save" | "pin" | "upload" | null>(null);
+  const busyAction = signal<"copy" | "save" | "pin" | "upload" | "redact" | null>(null);
   const toast = signal<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -299,9 +321,13 @@ function EditorContent(props: {
 
   cleanup(() => {
     if (toastTimer !== null) clearTimeout(toastTimer);
-    if (lastBackingTempPath) {
-      RpicApi.removePinTempFile(lastBackingTempPath);
-      lastBackingTempPath = null;
+    if (slotAPath) {
+      RpicApi.removePinTempFile(slotAPath);
+      slotAPath = null;
+    }
+    if (slotBPath) {
+      RpicApi.removePinTempFile(slotBPath);
+      slotBPath = null;
     }
   });
 
@@ -330,6 +356,42 @@ function EditorContent(props: {
     };
   }
 
+  function stageBackingImage(nextUri: string, tempPath: string | null) {
+    const currentFront = frontSlot();
+    const backSlot: 0 | 1 = currentFront === 0 ? 1 : 0;
+
+    // Clean any previously abandoned temp file in the back slot before overwriting it
+    if (backSlot === 0) {
+      if (slotAPath && slotAPath !== tempPath) {
+        RpicApi.removePinTempFile(slotAPath);
+      }
+      slotAPath = tempPath;
+      pendingSwapSlot = 0;
+      slotA.set(nextUri);
+    } else {
+      if (slotBPath && slotBPath !== tempPath) {
+        RpicApi.removePinTempFile(slotBPath);
+      }
+      slotBPath = tempPath;
+      pendingSwapSlot = 1;
+      slotB.set(nextUri);
+    }
+  }
+
+  function handleSlotLoaded(slot: 0 | 1) {
+    if (pendingSwapSlot !== slot) return;
+    pendingSwapSlot = null;
+    frontSlot.set(slot);
+    // Old front slot is now hidden behind the freshly decoded image; free its temp file safely
+    if (slot === 0 && slotBPath) {
+      RpicApi.removePinTempFile(slotBPath);
+      slotBPath = null;
+    } else if (slot === 1 && slotAPath) {
+      RpicApi.removePinTempFile(slotAPath);
+      slotAPath = null;
+    }
+  }
+
   async function syncRedactionBacking(nextOps: AnnotationOp[]) {
     const sig = redactionSignature(nextOps);
     if (sig === lastRedactSig) return;
@@ -337,11 +399,7 @@ function EditorContent(props: {
     const seq = ++redactSeq;
 
     if (!hasRedactionOps(nextOps)) {
-      backingUri.set(item.fileUri);
-      if (lastBackingTempPath) {
-        RpicApi.removePinTempFile(lastBackingTempPath);
-        lastBackingTempPath = null;
-      }
+      stageBackingImage(item.fileUri, null);
       return;
     }
 
@@ -351,12 +409,7 @@ function EditorContent(props: {
         RpicApi.removePinTempFile(rendered.path);
         return;
       }
-      const prevTemp = lastBackingTempPath;
-      lastBackingTempPath = rendered.path;
-      backingUri.set(rendered.fileUri);
-      if (prevTemp && prevTemp !== rendered.path) {
-        RpicApi.removePinTempFile(prevTemp);
-      }
+      stageBackingImage(rendered.fileUri, rendered.path);
     } catch (err) {
       showToast(`预览渲染失败：${String(err).replace(/^Error:\s*/i, "")}`, 2400);
     }
@@ -415,6 +468,75 @@ function EditorContent(props: {
     redoStack.set([]);
     nextStepNumber.set(1);
     void syncRedactionBacking([]);
+  }
+
+  async function handleSmartRedact() {
+    if (busyAction()) return;
+    commitTextDraft();
+    busyAction.set("redact");
+    showToast("正在使用 Apple Vision 识别敏感信息与人脸…", 8000);
+    try {
+      const report = await RpicApi.visionDetectSensitive(item.path, {
+        secrets: true,
+        contacts: true,
+        network: true,
+        faces: true,
+        barcodes: true,
+      });
+      if (!report.supported) {
+        showToast("当前系统暂不支持本地智能隐私识别（macOS 原生支持）", 2800);
+        return;
+      }
+      if (report.regions.length === 0) {
+        showToast(`未检测到敏感密钥、联系方式、人脸或二维码 (${report.durationMs}ms)`, 2400);
+        return;
+      }
+
+      // Use mosaic if user currently selected pixelate tool, otherwise clean Gaussian blur
+      const useMosaic = activeTool() === "pixelate";
+      const spec = sizeSpec();
+      const added: AnnotationOp[] = report.regions.map((r) =>
+        useMosaic
+          ? {
+              kind: "pixelate",
+              x: r.x,
+              y: r.y,
+              width: r.width,
+              height: r.height,
+              blockSize: Math.round(spec.redact * dprScale),
+            }
+          : {
+              kind: "blur",
+              x: r.x,
+              y: r.y,
+              width: r.width,
+              height: r.height,
+              radius: Math.round(spec.redact * dprScale),
+            }
+      );
+
+      const next = [...ops(), ...added];
+      ops.set(next);
+      redoStack.set([]);
+      await syncRedactionBacking(next);
+
+      // Build concise Chinese breakdown summary (e.g. "密钥/Token ×2 · 邮箱 ×1")
+      const counts = new Map<string, number>();
+      for (const r of report.regions) {
+        counts.set(r.label, (counts.get(r.label) ?? 0) + 1);
+      }
+      const breakdown = Array.from(counts.entries())
+        .map(([label, n]) => `${label}×${n}`)
+        .join(" · ");
+      showToast(
+        `已自动打码 ${report.regions.length} 处（${breakdown}，${report.durationMs}ms）· ⌘Z 可逐项撤销`,
+        3600
+      );
+    } catch (err) {
+      showToast(`智能打码失败：${String(err).replace(/^Error:\s*/i, "")}`, 2800);
+    } finally {
+      busyAction.set(null);
+    }
   }
 
   function commitTextDraft() {
@@ -794,7 +916,7 @@ function EditorContent(props: {
                   <Button
                     selected={selected()}
                     accessibilityLabel={t().label}
-                    tooltip={<Text style={{ fontSize: 11.5 }}>{t().label}</Text>}
+                    tooltip={<TooltipPill text={t().label} />}
                     onPress={() => {
                       commitTextDraft();
                       activeTool.set(t().id);
@@ -828,6 +950,35 @@ function EditorContent(props: {
               );
             }}
           </Each>
+
+          <If when={isMac}>
+            <Button
+              accessibilityLabel="一键智能隐私打码"
+              tooltip={<TooltipPill text="自动识别密钥、联系方式、人脸与二维码" />}
+              disabled={busyAction() !== null}
+              onPress={() => void handleSmartRedact()}
+              style={{
+                height: 28,
+                marginLeft: 4,
+                paddingHorizontal: 9,
+                borderRadius: 999,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                backgroundColor:
+                  busyAction() === "redact"
+                    ? "rgba(94, 92, 230, 0.22)"
+                    : "rgba(94, 92, 230, 0.12)",
+                cursor: "pointer",
+              }}
+              hoverStyle={{ backgroundColor: "rgba(94, 92, 230, 0.20)" }}
+            >
+              <NativeIcon name="sparkles" size={13} weight="semibold" color="#5E5CE6" />
+              <Text style={{ fontSize: 11.5, fontWeight: "600", color: "#5E5CE6", userSelect: "none" }}>
+                {busyAction() === "redact" ? "识别中…" : "智能打码"}
+              </Text>
+            </Button>
+          </If>
         </View>
 
         {/* Center: Color swatches + stroke/redaction intensity */}
@@ -884,7 +1035,7 @@ function EditorContent(props: {
               return (
                 <Button
                   accessibilityLabel={`粗细 ${s().label}`}
-                  tooltip={<Text style={{ fontSize: 11 }}>{`粗细：${s().label}`}</Text>}
+                  tooltip={<TooltipPill text={`粗细：${s().label}`} />}
                   onPress={() => activeSize.set(s().id)}
                   style={{
                     width: 22,
@@ -919,7 +1070,7 @@ function EditorContent(props: {
         >
           <Button
             accessibilityLabel="撤销"
-            tooltip={<Text style={{ fontSize: 11.5 }}>撤销 (⌘Z)</Text>}
+            tooltip={<TooltipPill text="撤销 (⌘Z)" />}
             disabled={ops().length === 0}
             onPress={handleUndo}
             style={{
@@ -937,7 +1088,7 @@ function EditorContent(props: {
           </Button>
           <Button
             accessibilityLabel="重做"
-            tooltip={<Text style={{ fontSize: 11.5 }}>重做 (⌘⇧Z)</Text>}
+            tooltip={<TooltipPill text="重做 (⌘⇧Z)" />}
             disabled={redoStack().length === 0}
             onPress={handleRedo}
             style={{
@@ -955,7 +1106,7 @@ function EditorContent(props: {
           </Button>
           <Button
             accessibilityLabel="清空标注"
-            tooltip={<Text style={{ fontSize: 11.5 }}>清空全部标注</Text>}
+            tooltip={<TooltipPill text="清空全部标注" />}
             disabled={ops().length === 0}
             onPress={handleClearAll}
             style={{
@@ -976,7 +1127,7 @@ function EditorContent(props: {
 
           <Button
             accessibilityLabel="复制标注图"
-            tooltip={<Text style={{ fontSize: 11.5 }}>复制并关闭 (⌘C)</Text>}
+            tooltip={<TooltipPill text="复制并关闭 (⌘C)" />}
             disabled={busyAction() !== null}
             onPress={() => void handleCopy()}
             style={{
@@ -999,7 +1150,7 @@ function EditorContent(props: {
 
           <Button
             accessibilityLabel="置顶贴图"
-            tooltip={<Text style={{ fontSize: 11.5 }}>转为贴图 (P)</Text>}
+            tooltip={<TooltipPill text="转为贴图 (P)" />}
             disabled={busyAction() !== null}
             onPress={() => void handlePin()}
             style={{
@@ -1018,7 +1169,7 @@ function EditorContent(props: {
 
           <Button
             accessibilityLabel="保存标注图"
-            tooltip={<Text style={{ fontSize: 11.5 }}>另存为 PNG (⌘S)</Text>}
+            tooltip={<TooltipPill text="另存为 PNG (⌘S)" />}
             disabled={busyAction() !== null}
             onPress={() => void handleSave()}
             style={{
@@ -1037,7 +1188,7 @@ function EditorContent(props: {
 
           <Button
             accessibilityLabel="上传图床"
-            tooltip={<Text style={{ fontSize: 11.5 }}>压缩并上传图床 (⌘U)</Text>}
+            tooltip={<TooltipPill text="压缩并上传图床 (⌘U)" />}
             disabled={busyAction() !== null}
             onPress={() => void handleUpload()}
             style={{
@@ -1086,11 +1237,13 @@ function EditorContent(props: {
                 borderRadius: 6,
                 overflow: "hidden",
                 boxShadow: "0 10px 30px rgba(0, 0, 0, 0.18)",
-                backgroundColor: "#000000",
+                backgroundColor: "transparent",
               }}
             >
+              {/* Persistent original image as zero-flash floor */}
               <Image
-                src={backingUri()}
+                src={item.fileUri}
+                fadeDuration={0}
                 style={{
                   position: "absolute",
                   left: 0,
@@ -1098,8 +1251,43 @@ function EditorContent(props: {
                   width: fit.displayW,
                   height: fit.displayH,
                   objectFit: "fill",
+                  zIndex: 0,
                 }}
               />
+              {/* Double-buffered slot A */}
+              <If when={slotA().length > 0}>
+                <Image
+                  src={slotA()}
+                  fadeDuration={0}
+                  onLoad={() => handleSlotLoaded(0)}
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    width: fit.displayW,
+                    height: fit.displayH,
+                    objectFit: "fill",
+                    zIndex: frontSlot() === 0 ? 2 : 1,
+                  }}
+                />
+              </If>
+              {/* Double-buffered slot B */}
+              <If when={slotB().length > 0}>
+                <Image
+                  src={slotB()}
+                  fadeDuration={0}
+                  onLoad={() => handleSlotLoaded(1)}
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    width: fit.displayW,
+                    height: fit.displayH,
+                    objectFit: "fill",
+                    zIndex: frontSlot() === 1 ? 2 : 1,
+                  }}
+                />
+              </If>
               <Canvas
                 draw={drawAnnotations}
                 onPressDown={(e) => handleCanvasDown(e.position.x, e.position.y)}
@@ -1112,6 +1300,7 @@ function EditorContent(props: {
                   top: 0,
                   width: fit.displayW,
                   height: fit.displayH,
+                  zIndex: 3,
                   cursor: activeTool() === "text" ? "text" : "crosshair",
                 }}
               />
@@ -1124,6 +1313,7 @@ function EditorContent(props: {
                       position: "absolute",
                       left: td().viewX,
                       top: td().viewY,
+                      zIndex: 10,
                       minWidth: 168,
                       flexDirection: "row",
                       alignItems: "center",

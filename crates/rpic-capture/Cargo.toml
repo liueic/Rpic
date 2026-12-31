@@ -8,6 +8,7 @@ publish = false
 ab_glyph = "0.2"
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tiny-skia = "0.11"
@@ -37,7 +38,9 @@ objc2-core-graphics = { version = "0.3", features = [
 ] }
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
+    "NSDictionary",
     "NSError",
+    "NSRange",
     "NSString",
 ] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
@@ -48,6 +51,18 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
     "SCScreenshotManager",
     "objc2-core-graphics",
     "objc2-core-foundation",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNDetectFaceRectanglesRequest",
+    "VNDetectBarcodesRequest",
+    "VNTypes",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
 ] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

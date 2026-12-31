@@ -103,7 +103,20 @@ function PreviewActionIcon(props: {
   return (
     <Button
       accessibilityLabel={props.label}
-      tooltip={<Text style={{ fontSize: 11.5 }}>{props.label}</Text>}
+      tooltip={
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: 6,
+            backgroundColor: "rgba(24, 24, 28, 0.92)",
+            borderWidth: 0.5,
+            borderColor: "rgba(255, 255, 255, 0.14)",
+          }}
+        >
+          <Text style={{ fontSize: 11, fontWeight: "500", color: "#FFFFFF" }}>{props.label}</Text>
+        </View>
+      }
       disabled={props.disabled}
       onPress={props.onPress}
       style={{
@@ -138,9 +151,10 @@ function PreviewCardContent(props: {
 }) {
   usePlatformTheme();
 
-  const busy = signal<"copy" | "save" | "upload" | null>(null);
+  const busy = signal<"copy" | "save" | "upload" | "ocr" | null>(null);
   const copiedFlash = signal(false);
   const uploadedFlash = signal(false);
+  const ocrFlash = signal(false);
   const statusPill = signal<string | null>(null);
 
   let pillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -256,12 +270,53 @@ function PreviewCardContent(props: {
     openPreviewCardInEditor(props.card.id);
   }
 
+  async function handleOcr() {
+    if (busy()) return;
+    busy.set("ocr");
+    showPill("正在识别文字 / 二维码…", 8000);
+    try {
+      const res = await RpicApi.visionOcrFile(props.card.path);
+      if (!res.supported) {
+        showPill("当前系统暂不支持离线 OCR", 2200);
+        return;
+      }
+      const qrPayloads = res.barcodes.map((b) => b.payload.trim()).filter(Boolean);
+      const output = res.text.trim() || qrPayloads.join("\n");
+      if (!output) {
+        showPill("未检测到文字或二维码", 2000);
+        return;
+      }
+      await Clipboard.writeText(output);
+      ocrFlash.set(true);
+      const summary = res.text.trim()
+        ? `已复制 ${res.lines.length} 行文字 (${res.durationMs}ms)`
+        : `已复制二维码内容 (${res.durationMs}ms)`;
+      showPill(summary, 2200);
+      if (props.settings().enableNotifications) {
+        try {
+          await Notifications.show({
+            id: `rpic-ocr-${Date.now()}`,
+            title: res.text.trim() ? "OCR 文字已复制" : "二维码内容已复制",
+            body: output.length > 90 ? `${output.slice(0, 90)}…` : output,
+          });
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err) {
+      showPill(`识别失败：${String(err).replace(/^Error:\s*/i, "")}`, 2400);
+    } finally {
+      busy.set(null);
+    }
+  }
+
   function handlePin() {
     promotePreviewCardToPin(props.card.id);
   }
 
   // Focused card shortcuts (Shottr parity)
   cleanup(keymap.bind("e", handleEdit));
+  cleanup(keymap.bind("o", () => void handleOcr()));
   cleanup(keymap.bind("mod+c", () => void handleCopy()));
   cleanup(keymap.bind("mod+s", () => void handleSave()));
   cleanup(keymap.bind("mod+u", () => void handleUpload()));
@@ -291,6 +346,11 @@ function PreviewCardContent(props: {
             {
               label: "另存为 PNG… (⌘S)",
               onSelect: () => void handleSave(),
+            },
+            {
+              label: "文字 / 二维码识别并复制 (O)",
+              disabled: busy() !== null,
+              onSelect: () => void handleOcr(),
             },
             {
               label: "转为原尺寸置顶贴图 (P)",
@@ -489,6 +549,14 @@ function PreviewCardContent(props: {
           accent={busy() === "upload"}
           disabled={busy() !== null}
           onPress={() => void handleUpload()}
+        />
+        <PreviewActionIcon
+          icon={ocrFlash() ? "check" : "ocr"}
+          label="离线 OCR / 二维码识别并复制 (O)"
+          active={ocrFlash()}
+          accent={busy() === "ocr"}
+          disabled={busy() !== null}
+          onPress={() => void handleOcr()}
         />
         <PreviewActionIcon
           icon="pin"

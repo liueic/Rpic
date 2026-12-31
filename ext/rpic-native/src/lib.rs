@@ -1256,6 +1256,60 @@ impl RpicEngine {
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&outcome).map_err(|e| e.to_string())
     }
+
+    // ---- Native Apple Vision OCR & Smart Privacy Redaction (+0 KB model bloat) ----
+
+    /// Runs offline native Apple Vision OCR + QR/barcode recognition on an image file.
+    pub async fn vision_ocr_file(path: String) -> Result<String, String> {
+        blocking(move || {
+            let res = rpic_capture::vision::recognize_text_and_barcodes(Path::new(&path))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("文字识别任务异常: {e}"))?
+    }
+
+    /// Crops a live capture session region to a temp file and runs offline native OCR + QR recognition.
+    pub async fn vision_ocr_session_crop(
+        session_id: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let saved = rpic_capture::crop_session_to_file(&session_id, x, y, width, height, None)
+                .map_err(|e| e.to_string())?;
+            let res = rpic_capture::vision::recognize_text_and_barcodes(Path::new(&saved.path))
+                .map_err(|e| e.to_string());
+            rpic_capture::remove_temp_pin_file(Path::new(&saved.path));
+            let ocr = res?;
+            serde_json::to_string(&ocr).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("选区文字识别失败: {e}"))?
+    }
+
+    /// Detects sensitive PII/secrets (token-level bounding boxes), faces/avatars, and QR/barcodes
+    /// using macOS native Apple Vision + pure-Rust PII/secret rules.
+    pub async fn vision_detect_sensitive(
+        path: String,
+        options_json: String,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let opts: rpic_capture::SmartRedactOptions = if options_json.trim().is_empty() {
+                rpic_capture::SmartRedactOptions::default()
+            } else {
+                serde_json::from_str(&options_json).map_err(|e| format!("脱敏选项解析失败: {e}"))?
+            };
+            let report = rpic_capture::vision::detect_sensitive_regions(Path::new(&path), &opts)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("智能隐私检测失败: {e}"))?
+    }
 }
 
 #[cfg(test)]

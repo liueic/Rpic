@@ -1024,6 +1024,30 @@ export const RpicApi = {
     );
     return JSON.parse(raw) as UploadOutcome;
   },
+
+  async visionOcrFile(path: string): Promise<VisionOcrResult> {
+    const raw = await RpicEngine.visionOcrFile(path);
+    return JSON.parse(raw) as VisionOcrResult;
+  },
+
+  async visionOcrSessionCrop(
+    sessionId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<VisionOcrResult> {
+    const raw = await RpicEngine.visionOcrSessionCrop(sessionId, x, y, width, height);
+    return JSON.parse(raw) as VisionOcrResult;
+  },
+
+  async visionDetectSensitive(
+    path: string,
+    options: SmartRedactOptions = {}
+  ): Promise<SmartRedactReport> {
+    const raw = await RpicEngine.visionDetectSensitive(path, JSON.stringify(options));
+    return JSON.parse(raw) as SmartRedactReport;
+  },
 };
 
 export interface ScreenPermissionStatus {
@@ -1152,6 +1176,66 @@ export type AnnotationOp =
       height: number;
       radius?: number;
     };
+
+export type SensitiveCategory =
+  | "secret"
+  | "email"
+  | "phone"
+  | "idCard"
+  | "bankCard"
+  | "ipAddress"
+  | "face"
+  | "barcode";
+
+export interface SmartRedactOptions {
+  secrets?: boolean;
+  contacts?: boolean;
+  network?: boolean;
+  faces?: boolean;
+  barcodes?: boolean;
+}
+
+export interface SensitiveRegion {
+  category: SensitiveCategory;
+  label: string;
+  preview: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SmartRedactReport {
+  supported: boolean;
+  regions: SensitiveRegion[];
+  durationMs: number;
+}
+
+export interface OcrTextLine {
+  text: string;
+  confidence: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrBarcode {
+  payload: string;
+  symbology: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface VisionOcrResult {
+  supported: boolean;
+  text: string;
+  lines: OcrTextLine[];
+  barcodes: OcrBarcode[];
+  durationMs: number;
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";

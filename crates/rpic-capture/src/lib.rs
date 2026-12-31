@@ -9,6 +9,8 @@
 //! without shuffling megabytes of Base64 across IPC.
 
 pub mod annotate;
+pub mod pii;
+pub mod vision;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -16,6 +18,8 @@ mod macos;
 mod fallback;
 
 pub use annotate::AnnotationOp;
+pub use pii::{SensitiveCategory, SmartRedactOptions};
+pub use vision::{OcrBarcode, OcrTextLine, SensitiveRegion, SmartRedactReport, VisionOcrResult};
 
 use std::collections::HashMap;
 use std::fs;

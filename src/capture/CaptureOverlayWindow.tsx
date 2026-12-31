@@ -299,7 +299,7 @@ function CaptureOverlayContent(props: {
   const loupeEnabled = signal(true);
   const loupeSample = signal<LoupeSample | null>(null);
   const hoverHandle = signal<HandleId | null>(null);
-  const busyAction = signal<"confirm" | "edit" | "upload" | "copy" | "pin" | "save" | null>(null);
+  const busyAction = signal<"confirm" | "edit" | "ocr" | "upload" | "copy" | "pin" | "save" | null>(null);
   const toastMessage = signal<string | null>(null);
 
   let dragStart = { x: 0, y: 0 };
@@ -454,6 +454,36 @@ function CaptureOverlayContent(props: {
       closeCaptureSession();
     } catch (err) {
       showToast(`打开标注编辑器失败：${String(err).replace(/^Error:\s*/i, "")}`, 2600);
+    } finally {
+      busyAction.set(null);
+    }
+  }
+
+  async function handleOcrSelection() {
+    const r = selection();
+    if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    busyAction.set("ocr");
+    showToast("正在离线识别文字 / 二维码…", 8000);
+    try {
+      const res = await RpicApi.visionOcrSessionCrop(s.sessionId, r.x, r.y, r.width, r.height);
+      if (!res.supported) {
+        showToast("当前系统暂不支持离线 OCR", 2200);
+        return;
+      }
+      const qrPayloads = res.barcodes.map((b) => b.payload.trim()).filter(Boolean);
+      const output = res.text.trim() || qrPayloads.join("\n");
+      if (!output) {
+        showToast("选区内未检测到文字或二维码", 2200);
+        return;
+      }
+      await Clipboard.writeText(output);
+      closeCaptureSession();
+      await notify(
+        res.text.trim() ? `已识别并复制 ${res.lines.length} 行文字` : "已识别并复制二维码内容",
+        output.length > 90 ? `${output.slice(0, 90)}…` : output
+      );
+    } catch (err) {
+      showToast(`识别失败：${String(err).replace(/^Error:\s*/i, "")}`, 2600);
     } finally {
       busyAction.set(null);
     }
@@ -643,6 +673,11 @@ function CaptureOverlayContent(props: {
     })
   );
   cleanup(
+    keymap.bind("o", () => {
+      void handleOcrSelection();
+    })
+  );
+  cleanup(
     keymap.bind("enter", () => {
       void handleConfirmToPreviewCard();
     })
@@ -827,7 +862,7 @@ function CaptureOverlayContent(props: {
   const toolbarPlacement = () => {
     const r = selection();
     if (!r || mode() !== "selected") return null;
-    const barW = 512;
+    const barW = 568;
     const barH = 42;
     const gap = 10;
     const x = clamp(r.x + r.width - barW, 12, Math.max(12, s.width - barW - 12));
@@ -1109,6 +1144,28 @@ function CaptureOverlayContent(props: {
               <NativeIcon name="edit" size={12.5} color="#3C4043" />
               <Text style={{ fontSize: 12, fontWeight: "500", color: "#3C4043", userSelect: "none" }}>
                 标注
+              </Text>
+            </Button>
+
+            <Button
+              accessibilityLabel="识别文字或二维码"
+              disabled={busyAction() !== null}
+              onPress={() => void handleOcrSelection()}
+              style={{
+                height: 28,
+                paddingHorizontal: 9,
+                borderRadius: 999,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                backgroundColor: "#F1F3F4",
+                cursor: "pointer",
+              }}
+              hoverStyle={{ backgroundColor: "#E4E7EB" }}
+            >
+              <NativeIcon name="ocr" size={12.5} color="#3C4043" />
+              <Text style={{ fontSize: 12, fontWeight: "500", color: "#3C4043", userSelect: "none" }}>
+                OCR
               </Text>
             </Button>
 
