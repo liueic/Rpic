@@ -20,6 +20,12 @@ import {
 import { AppShell, type NavPage } from "./src/shell/AppShell";
 import { initSidebarPrefs, sidebarHidden, toggleSidebarHidden } from "./src/shell/sidebarState";
 import { MiniDropWindow } from "./src/shell/MiniDropWindow";
+import { CaptureOverlayWindow } from "./src/capture/CaptureOverlayWindow";
+import { CapturePreviewWindowsHost } from "./src/capture/CapturePreviewWindow";
+import { PinWindowsHost } from "./src/capture/PinWindow";
+import { PermissionGuideWindow } from "./src/capture/PermissionGuideWindow";
+import { triggerScreenCapture } from "./src/capture/captureState";
+import { isRecordingShortcut } from "./src/ui/NativeShortcutRecorder";
 import { UploadPage, type UploadBatchSummary, type UploadTaskItem } from "./src/pages/UploadPage";
 import { GalleryPage } from "./src/pages/GalleryPage";
 import { CloudBrowserPage } from "./src/pages/CloudBrowserPage";
@@ -48,6 +54,7 @@ interface AppProps {
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onToggleMiniDrop: () => void;
+  onStartCapture: () => void;
   onOpenSettings: (initialCategory?: SettingsCategory) => void;
   onOpenStorageManager: (profileId?: string, create?: boolean) => void;
 }
@@ -106,6 +113,7 @@ function App(props: AppProps) {
 
   // Global hotkey registration for pasting & uploading screenshots from anywhere
   effect(() => {
+    if (isRecordingShortcut()) return;
     const shortcut = settings().globalShortcut.trim();
     if (!shortcut || shortcut.endsWith("+")) return;
 
@@ -116,6 +124,50 @@ function App(props: AppProps) {
       void GlobalShortcut.register(shortcut, () => {
         if (!active) return;
         invokeGlobalPasteUpload();
+      })
+        .then((ok) => {
+          if (!active && ok) {
+            try {
+              GlobalShortcut.unregister(shortcut);
+            } catch {
+              // ignore cleanup error
+            }
+          } else {
+            registered = ok;
+          }
+        })
+        .catch(() => {
+          // Ignore invalid keystroke or unavailable platform shortcut
+        });
+    } catch {
+      // Ignore synchronous keystroke validation error while user is typing
+    }
+
+    return () => {
+      active = false;
+      if (registered) {
+        try {
+          GlobalShortcut.unregister(shortcut);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    };
+  });
+
+  // Global hotkey registration for native area screenshot capture (Shottr-style)
+  effect(() => {
+    if (isRecordingShortcut()) return;
+    const shortcut = (settings().captureShortcut ?? "alt+shift+a").trim();
+    if (!shortcut || shortcut.endsWith("+")) return;
+
+    let active = true;
+    let registered = false;
+
+    try {
+      void GlobalShortcut.register(shortcut, () => {
+        if (!active) return;
+        props.onStartCapture();
       })
         .then((ok) => {
           if (!active && ok) {
@@ -193,6 +245,13 @@ function App(props: AppProps) {
       menu: [
         ...updateMenuEntry,
         {
+          label: "区域截图",
+          symbol: platform.os === "macos" ? "viewfinder" : undefined,
+          onSelect: () => {
+            props.onStartCapture();
+          },
+        },
+        {
           label: "打开主窗口",
           symbol: platform.os === "macos" ? "macwindow" : undefined,
           onSelect: () => {
@@ -254,6 +313,7 @@ function App(props: AppProps) {
               onUploadComplete={props.onUploadComplete}
               onNavigateStorage={() => props.onOpenStorageManager()}
               onNavigateSettings={() => props.onOpenSettings("compress")}
+              onStartCapture={props.onStartCapture}
               registerPasteHandler={(fn) => {
                 triggerPasteUpload = fn;
               }}
@@ -465,6 +525,10 @@ function Root() {
     });
   }
 
+  function handleStartCapture() {
+    void triggerScreenCapture({ enableNotifications: settings().enableNotifications });
+  }
+
   effect(() => {
     Application.setQuitMode(settings().closeToTray ? "explicit" : "platform");
   });
@@ -533,6 +597,11 @@ function Root() {
       {
         label: "文件",
         submenu: [
+          {
+            label: "区域截图",
+            onSelect: handleStartCapture,
+          },
+          { type: "separator" as const },
           {
             label: "打开主窗口",
             shortcut: "mod+0",
@@ -632,6 +701,7 @@ function Root() {
             onUpdateSettings={handleUpdateSettings}
             onUploadComplete={handleUploadComplete}
             onToggleMiniDrop={handleToggleMiniDrop}
+            onStartCapture={handleStartCapture}
             onOpenSettings={openSettingsWindow}
             onOpenStorageManager={openStorageManager}
           />
@@ -712,6 +782,25 @@ function Root() {
         onUploaded={handleUploadComplete}
         onClose={handleCloseMiniDrop}
       />
+      <CaptureOverlayWindow
+        activeProfileId={activeProfileId}
+        activeProfileName={activeProfileName}
+        settings={settings}
+        onUploaded={handleUploadComplete}
+      />
+      <CapturePreviewWindowsHost
+        activeProfileId={activeProfileId}
+        activeProfileName={activeProfileName}
+        settings={settings}
+        onUploaded={handleUploadComplete}
+      />
+      <PinWindowsHost
+        activeProfileId={activeProfileId}
+        activeProfileName={activeProfileName}
+        settings={settings}
+        onUploaded={handleUploadComplete}
+      />
+      <PermissionGuideWindow enableNotifications={() => settings().enableNotifications} />
     </>
   );
 }

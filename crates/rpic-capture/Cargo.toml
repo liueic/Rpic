@@ -1,0 +1,52 @@
+[package]
+name = "rpic-capture"
+version = "0.1.4"
+edition = "2024"
+publish = false
+
+[dependencies]
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", features = [
+    "CFCGTypes",
+    "CFArray",
+    "CFBase",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGColorSpace",
+    "CGContext",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGGeometry",
+    "CGImage",
+    "CGWindow",
+    "CGWindowLevel",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSError",
+    "NSString",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "SCShareableContent",
+    "SCStream",
+    "SCScreenshotManager",
+    "objc2-core-graphics",
+    "objc2-core-foundation",
+] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+xcap = "0.11"

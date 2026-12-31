@@ -98,6 +98,8 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     #[serde(default = "default_global_shortcut")]
     pub global_shortcut: String,
+    #[serde(default = "default_capture_shortcut")]
+    pub capture_shortcut: String,
     #[serde(default = "default_true")]
     pub enable_notifications: bool,
     #[serde(default)]
@@ -122,6 +124,9 @@ fn default_typora_port() -> u16 {
 fn default_global_shortcut() -> String {
     "ctrl+alt+u".to_owned()
 }
+fn default_capture_shortcut() -> String {
+    "alt+shift+a".to_owned()
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -135,6 +140,7 @@ impl Default for AppSettings {
             typora_server_port: default_typora_port(),
             close_to_tray: true,
             global_shortcut: default_global_shortcut(),
+            capture_shortcut: default_capture_shortcut(),
             enable_notifications: true,
             deduplicate_by_sha256: false,
             launch_at_login: false,

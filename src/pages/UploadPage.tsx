@@ -131,6 +131,7 @@ export interface UploadPageProps {
   onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onNavigateStorage: () => void;
   onNavigateSettings: () => void;
+  onStartCapture?: () => void;
   registerPasteHandler: (fn: () => Promise<void>) => void;
 }
 
@@ -790,6 +791,15 @@ export function UploadPage(props: UploadPageProps) {
       subtitle={activeProfile() ? `上传到 ${activeProfile()!.name}` : undefined}
       trailing={
         <NativeToolbarGroup>
+          <If when={props.onStartCapture}>
+            {(startCap) => (
+              <NativeToolbarButton
+                icon="capture"
+                accessibilityLabel="区域截图"
+                onPress={startCap()}
+              />
+            )}
+          </If>
           <NativeToolbarButton
             icon="paste"
             accessibilityLabel="粘贴截图上传"

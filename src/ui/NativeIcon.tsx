@@ -45,7 +45,11 @@ export type NativeIconName =
   | "key"
   | "globe"
   | "save"
-  | "plug";
+  | "plug"
+  | "capture"
+  | "pin"
+  | "eyedropper"
+  | "shield";
 
 /**
  * Windows 11 Segoe Fluent Icons codepoints (falls back cleanly to Segoe MDL2 Assets on Windows 10).
@@ -85,6 +89,10 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   globe: "\uE774",
   save: "\uE74E",
   plug: "\uE839",
+  capture: "\uE7A8",
+  pin: "\uE718",
+  eyedropper: "\uEF3C",
+  shield: "\uEA18",
 };
 
 /**
@@ -126,6 +134,10 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   globe: "globe",
   save: "square.and.arrow.down",
   plug: "bolt",
+  capture: "viewfinder",
+  pin: "pin",
+  eyedropper: "eyedropper",
+  shield: "lock.shield",
 };
 
 /**
@@ -167,6 +179,10 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   globe: '<circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/>',
   save: '<path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
   plug: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  capture: '<path d="M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2"/><circle cx="12" cy="12" r="3"/>',
+  pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/>',
+  eyedropper: '<path d="M19 5l-3-3-3 3 3 3 3-3z"/><path d="M13 5L4 14v4h4l9-9"/><line x1="3" y1="21" x2="7" y2="17"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
 };
 
 const resolvedUriCache = new Map<string, string>();

@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
+import { Clipboard, openUrl, platform, Scroll, signal, Text, token, View } from "nsh";
 import { Button } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
 import {
@@ -43,6 +43,7 @@ import {
   NativeToggleRow,
 } from "../ui/NativeControls";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
+import { NativeShortcutRecorder } from "../ui/NativeShortcutRecorder";
 
 export interface SettingsPageProps {
   settings: () => AppSettings;
@@ -153,6 +154,7 @@ export function SettingsPage(props: SettingsPageProps) {
   const backupIncludeSecrets = signal(false);
   const backupBusy = signal(false);
   const syncBusy = signal(false);
+  const screenPerm = signal(RpicApi.checkScreenPermission());
   const feedback = signal<{ kind: "info" | "success" | "error"; message: string } | null>(null);
 
   function patchCompress(patch: Partial<CompressOptions>) {
@@ -417,18 +419,101 @@ export function SettingsPage(props: SettingsPageProps) {
                 </NativeGroup>
 
                 <NativeSectionTitle title="快捷键" />
-                <NativeGroup>
-                  <View style={{ padding: 12, backgroundColor: token("card") }}>
-                    <NativeTextBox
-                      label="全局快捷键："
-                      hint="在任意应用中按下此快捷键立即上传剪贴板截图（如 ctrl+alt+u 或 cmd+shift+u）"
-                      labelWidth={104}
-                      value={props.settings().globalShortcut}
-                      placeholder="ctrl+alt+u"
-                      onChange={(globalShortcut) => patchApp({ globalShortcut })}
+                <If when={platform.os === "macos"}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      marginBottom: 8,
+                      paddingHorizontal: 14,
+                      paddingVertical: 10,
+                      borderRadius: 10,
+                      borderCurve: "continuous",
+                      backgroundColor: token("card"),
+                      borderWidth: 0.5,
+                      borderColor: token("border"),
+                    }}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ fontSize: 12.5, fontWeight: "500", color: token("foreground") }}>
+                        想改用 ⌘⇧4 替代系统自带截图？
+                      </Text>
+                      <Text style={{ fontSize: 11.5, color: token("muted-foreground"), lineHeight: 16 }}>
+                        先在系统「键盘快捷键 → 截屏」取消勾选默认热键，再点击下方胶囊直接按下组合键录制。
+                      </Text>
+                    </View>
+                    <NativeButton
+                      variant="standard"
+                      label="打开系统快捷键"
+                      onPress={() => {
+                        void openUrl("x-apple.systempreferences:com.apple.Keyboard-Settings.extension");
+                      }}
                     />
                   </View>
+                </If>
+                <NativeGroup>
+                  <NativeGroupRow
+                    title="区域截图"
+                    description="冻结屏幕、吸附窗口、放大镜取色、置顶贴图或一键上传"
+                    trailing={
+                      <NativeShortcutRecorder
+                        value={props.settings().captureShortcut ?? "alt+shift+a"}
+                        placeholder="录制快捷键"
+                        accessibilityLabel="区域截图快捷键"
+                        onChange={(captureShortcut) => patchApp({ captureShortcut })}
+                      />
+                    }
+                  />
+                  <NativeGroupRow
+                    title="粘贴并上传剪贴板"
+                    description="在任意应用中直接压缩并上传剪贴板中的图片"
+                    trailing={
+                      <NativeShortcutRecorder
+                        value={props.settings().globalShortcut}
+                        placeholder="录制快捷键"
+                        accessibilityLabel="粘贴上传快捷键"
+                        onChange={(globalShortcut) => patchApp({ globalShortcut })}
+                      />
+                    }
+                  />
                 </NativeGroup>
+
+                <If when={platform.os === "macos"}>
+                  <NativeSectionTitle title="截图权限" />
+                  <NativeGroup>
+                    <NativeGroupRow
+                      title="屏幕录制权限"
+                      description={
+                        screenPerm().granted
+                          ? "已授权，可直接冻结屏幕并精准取色"
+                          : "未授权（或自签名更新后被系统重置），需在系统设置中开启 Rpic"
+                      }
+                      trailing={
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <NativeButton
+                            variant="standard"
+                            label="刷新状态"
+                            onPress={() => screenPerm.set(RpicApi.checkScreenPermission())}
+                          />
+                          <If when={!screenPerm().granted}>
+                            <NativeButton
+                              variant="accent"
+                              label="前往授权"
+                              onPress={() => {
+                                const st = RpicApi.checkScreenPermission();
+                                if (st.canRequest) RpicApi.requestScreenPermission();
+                                if (st.settingsUrl) void openUrl(st.settingsUrl);
+                                screenPerm.set(RpicApi.checkScreenPermission());
+                              }}
+                            />
+                          </If>
+                        </View>
+                      }
+                    />
+                  </NativeGroup>
+                </If>
               </View>
             </If>
 

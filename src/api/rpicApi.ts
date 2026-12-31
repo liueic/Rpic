@@ -287,6 +287,7 @@ export interface AppSettings {
   typoraServerPort: number;
   closeToTray: boolean;
   globalShortcut: string;
+  captureShortcut?: string;
   enableNotifications: boolean;
   deduplicateBySha256: boolean;
   launchAtLogin?: boolean;
@@ -583,6 +584,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   typoraServerPort: 36677,
   closeToTray: true,
   globalShortcut: "ctrl+alt+u",
+  captureShortcut: "alt+shift+a",
   enableNotifications: true,
   deduplicateBySha256: false,
   launchAtLogin: false,
@@ -884,7 +886,157 @@ export const RpicApi = {
       return "";
     }
   },
+
+  checkScreenPermission(): ScreenPermissionStatus {
+    try {
+      return JSON.parse(RpicEngine.checkScreenPermission()) as ScreenPermissionStatus;
+    } catch {
+      return { granted: true, canRequest: false, settingsUrl: "", platform: "unknown" };
+    }
+  },
+
+  requestScreenPermission(): boolean {
+    try {
+      return Boolean(RpicEngine.requestScreenPermission());
+    } catch {
+      return false;
+    }
+  },
+
+  async startCaptureSession(): Promise<CapturedDisplay> {
+    const raw = await RpicEngine.startCaptureSession();
+    return JSON.parse(raw) as CapturedDisplay;
+  },
+
+  sampleCaptureLoupe(sessionId: string, x: number, y: number, radius = 7): LoupeSample | null {
+    try {
+      const raw = RpicEngine.sampleCaptureLoupe(sessionId, x, y, radius);
+      return JSON.parse(raw) as LoupeSample;
+    } catch {
+      return null;
+    }
+  },
+
+  async cropCaptureToFile(
+    sessionId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    destPath = ""
+  ): Promise<CroppedFileResult> {
+    const raw = await RpicEngine.cropCaptureToFile(sessionId, x, y, width, height, destPath);
+    return JSON.parse(raw) as CroppedFileResult;
+  },
+
+  async cropCaptureToClipboard(
+    sessionId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<{ pixelWidth: number; pixelHeight: number }> {
+    const raw = await RpicEngine.cropCaptureToClipboard(sessionId, x, y, width, height);
+    return JSON.parse(raw) as { pixelWidth: number; pixelHeight: number };
+  },
+
+  async copyImageFileToClipboard(path: string): Promise<void> {
+    await RpicEngine.copyImageFileToClipboard(path);
+  },
+
+  async cropCaptureAndUpload(
+    sessionId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    profileId: string,
+    linkFormat: LinkFormat
+  ): Promise<UploadOutcome> {
+    const raw = await RpicEngine.cropCaptureAndUpload(
+      sessionId,
+      x,
+      y,
+      width,
+      height,
+      profileId,
+      linkFormat
+    );
+    return JSON.parse(raw) as UploadOutcome;
+  },
+
+  discardCaptureSession(sessionId: string): boolean {
+    try {
+      return RpicEngine.discardCaptureSession(sessionId);
+    } catch {
+      return false;
+    }
+  },
+
+  async savePinFileAs(srcPath: string, destPath: string): Promise<number> {
+    return await RpicEngine.savePinFileAs(srcPath, destPath);
+  },
+
+  removePinTempFile(path: string): boolean {
+    try {
+      return RpicEngine.removePinTempFile(path);
+    } catch {
+      return false;
+    }
+  },
 };
+
+export interface ScreenPermissionStatus {
+  granted: boolean;
+  canRequest: boolean;
+  settingsUrl: string;
+  platform: string;
+}
+
+export interface WindowRect {
+  id: number;
+  title: string;
+  appName: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CapturedDisplay {
+  sessionId: string;
+  displayId: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  previewUri: string;
+  windows: WindowRect[];
+}
+
+export interface LoupeSample {
+  pixelX: number;
+  pixelY: number;
+  r: number;
+  g: number;
+  b: number;
+  hex: string;
+  gridSize: number;
+  rgb: number[];
+}
+
+export interface CroppedFileResult {
+  path: string;
+  fileUri: string;
+  pixelWidth: number;
+  pixelHeight: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  byteSize: number;
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";

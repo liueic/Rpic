@@ -997,6 +997,156 @@ impl RpicEngine {
     pub fn sf_symbol_uri(name: String, point_size: u32, weight: String) -> String {
         sf_symbol::sf_symbol_uri(&name, point_size, &weight)
     }
+
+    // ---- Native Screen Capture (Phase 1) ----
+
+    /// Checks OS screen recording permission status without triggering a system prompt.
+    pub fn check_screen_permission() -> String {
+        let status = rpic_capture::check_screen_permission();
+        serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Requests OS screen recording permission (may display the macOS system dialog once).
+    pub fn request_screen_permission() -> bool {
+        rpic_capture::request_screen_permission()
+    }
+
+    /// Captures the display currently containing the cursor into an in-memory session and
+    /// writes a fast temporary preview PNG for instant frozen-overlay rendering.
+    pub async fn start_capture_session() -> Result<String, String> {
+        blocking(|| {
+            let captured = rpic_capture::start_capture_session().map_err(|e| e.to_string())?;
+            serde_json::to_string(&captured).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("截屏任务异常: {e}"))?
+    }
+
+    /// Samples the center pixel and `(2*radius + 1)^2` RGB patch around display-local logical `(x, y)`.
+    pub fn sample_capture_loupe(
+        session_id: String,
+        x: f64,
+        y: f64,
+        radius: u32,
+    ) -> Result<String, String> {
+        let sample =
+            rpic_capture::sample_loupe(&session_id, x, y, radius).map_err(|e| e.to_string())?;
+        serde_json::to_string(&sample).map_err(|e| e.to_string())
+    }
+
+    /// Crops the captured session to a PNG file at `dest_path` (or a managed temp pin file when empty).
+    pub async fn crop_capture_to_file(
+        session_id: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        dest_path: String,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let dest = if dest_path.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(&dest_path))
+            };
+            let saved = rpic_capture::crop_session_to_file(&session_id, x, y, width, height, dest)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&saved).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("裁剪保存失败: {e}"))?
+    }
+
+    /// Crops the captured session and writes the RGBA bitmap directly to the system clipboard.
+    pub async fn crop_capture_to_clipboard(
+        session_id: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let (w, h) =
+                rpic_capture::crop_session_to_clipboard(&session_id, x, y, width, height)
+                    .map_err(|e| e.to_string())?;
+            Ok(format!("{{\"pixelWidth\":{w},\"pixelHeight\":{h}}}"))
+        })
+        .await
+        .map_err(|e| format!("复制截图失败: {e}"))?
+    }
+
+    /// Copies a PNG file from disk (e.g. a pinned screenshot) to the system clipboard.
+    pub async fn copy_image_file_to_clipboard(path: String) -> Result<(), String> {
+        blocking(move || {
+            rpic_capture::copy_image_file_to_clipboard(Path::new(&path))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("复制图片失败: {e}"))?
+    }
+
+    /// Crops the captured session and feeds the Display-P3-preserved PNG bytes directly into
+    /// Rpic's compression + upload + Gallery pipeline.
+    pub async fn crop_capture_and_upload(
+        session_id: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        profile_id: String,
+        link_format: String,
+    ) -> Result<String, String> {
+        let (png_bytes, pw, ph) = blocking(move || {
+            let (bytes, pw, ph, _, _) =
+                rpic_capture::crop_session_to_png_bytes(&session_id, x, y, width, height)
+                    .map_err(|e| e.to_string())?;
+            Ok::<(Vec<u8>, u32, u32), String>((bytes, pw, ph))
+        })
+        .await
+        .map_err(|e| format!("裁剪截图失败: {e}"))??;
+
+        let core = shared_core()?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        let fmt = if link_format.trim().is_empty() {
+            None
+        } else {
+            Some(link_format.as_str())
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let original_name = format!("screenshot-{now_ms}-{pw}x{ph}.png");
+        let outcome = core
+            .upload_bytes(png_bytes, &original_name, pid, fmt)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&outcome).map_err(|e| e.to_string())
+    }
+
+    /// Discards an active capture session and deletes its temporary preview PNG.
+    pub fn discard_capture_session(session_id: String) -> bool {
+        rpic_capture::discard_capture_session(&session_id)
+    }
+
+    /// Saves a temporary pin PNG file to a user-chosen path on disk.
+    pub async fn save_pin_file_as(src_path: String, dest_path: String) -> Result<u64, String> {
+        blocking(move || {
+            rpic_capture::save_pin_file_as(Path::new(&src_path), Path::new(&dest_path))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("保存贴图失败: {e}"))?
+    }
+
+    /// Removes a temporary pin PNG file created inside Rpic's capture temp directory.
+    pub fn remove_pin_temp_file(path: String) -> bool {
+        rpic_capture::remove_temp_pin_file(Path::new(&path))
+    }
 }
 
 #[cfg(test)]

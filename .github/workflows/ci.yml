@@ -51,8 +51,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            libclang-dev \
             libdbus-1-dev \
-            libsecret-1-dev
+            libsecret-1-dev \
+            libxcb1-dev \
+            libxrandr-dev \
+            libpipewire-0.3-dev \
+            libwayland-dev \
+            libgbm-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -104,8 +110,14 @@ jobs:
             libglib2.0-dev \
             libgraphene-1.0-dev \
             pkg-config \
+            libclang-dev \
             libdbus-1-dev \
-            libsecret-1-dev
+            libsecret-1-dev \
+            libxcb1-dev \
+            libxrandr-dev \
+            libpipewire-0.3-dev \
+            libwayland-dev \
+            libgbm-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

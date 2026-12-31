@@ -4,6 +4,7 @@ members = [
     "rpic-compress",
     "rpic-storage",
     "rpic-gallery",
+    "rpic-capture",
     "rpic-core",
     "rpic-cli",
 ]
