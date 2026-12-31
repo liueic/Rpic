@@ -187,10 +187,12 @@ workflows:
             if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
               gh release upload "$TAG" dist/publish/* --repo "$REPO" --clobber
             else
-              # Handle rare simultaneous create race with GitHub Actions Windows job
+              # Create as a draft release so `/releases/latest` never serves a partial release
+              # missing Windows binaries or `latest.json`; `sign-release` publishes atomically.
               gh release create "$TAG" dist/publish/* \
                 --repo "$REPO" \
                 --title "Rpic ${TAG}" \
+                --draft \
                 --generate-notes \
                 || gh release upload "$TAG" dist/publish/* --repo "$REPO" --clobber
             fi

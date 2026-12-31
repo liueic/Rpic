@@ -343,10 +343,12 @@ jobs:
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/win-publish/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            # Handle rare simultaneous create race with Codemagic macOS job
+            # Create as a draft release so `/releases/latest` never serves a partial release
+            # missing macOS binaries or `latest.json`; `sign-release` publishes atomically.
             gh release create "$TAG" dist/win-publish/* \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Rpic ${TAG}" \
+              --draft \
               --generate-notes \
               || gh release upload "$TAG" dist/win-publish/* --repo "${GITHUB_REPOSITORY}" --clobber
           fi
@@ -478,7 +480,7 @@ jobs:
           echo "=== Signed metadata to upload ==="
           ls -lh dist/sign-out
 
-      - name: Upload signed manifest and SHA256SUMS.txt to Release
+      - name: Upload signed manifest and publish Release atomically
         if: steps.check.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -487,3 +489,4 @@ jobs:
           set -euo pipefail
           TAG="${{ steps.target.outputs.tag }}"
           gh release upload "$TAG" dist/sign-out/* --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release edit "$TAG" --repo "${GITHUB_REPOSITORY}" --draft=false --latest
