@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::Local;
 use md5::Md5;
 use rpic_compress::{
-    compress_image, compress_image_with_thumbnail, sniff_format, CompressOptions, CompressedOutput,
+    compress_image, compress_image_with_thumbnail, is_video_ext, sniff_format, CompressOptions,
+    CompressedOutput,
 };
 use rpic_gallery::{AppSettings, GalleryError, GalleryItem, GalleryQuery, GalleryStore};
 use rpic_storage::{
@@ -285,7 +286,7 @@ impl RpicCore {
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let (_, orig_format_label, _) = sniff_format(&raw_bytes, ext_hint);
+        let (orig_ext, orig_format_label, orig_mime) = sniff_format(&raw_bytes, ext_hint);
 
         let sha256 = sha256_hex(&raw_bytes);
         let stem = Path::new(original_name)
@@ -350,18 +351,40 @@ impl RpicCore {
             }
         }
 
-        let ext_hint_owned = ext_hint.to_owned();
-        let compress_opts = settings.compress.clone();
+        // Zero-copy fast path for video passthrough: avoid cloning tens/hundreds of MB in `compress_image_with_thumbnail`
+        let (compressed, thumbnail_bytes) = if is_video_ext(orig_ext) {
+            let original_size = raw_bytes.len();
+            (
+                CompressedOutput {
+                    bytes: raw_bytes,
+                    extension: orig_ext,
+                    format_label: orig_format_label,
+                    mime_type: orig_mime,
+                    width: 0,
+                    height: 0,
+                    original_size,
+                    compressed_size: original_size,
+                    was_skipped: true,
+                    is_hdr_input: false,
+                    hdr_preserved: false,
+                    hdr_label: None,
+                },
+                None,
+            )
+        } else {
+            let ext_hint_owned = ext_hint.to_owned();
+            let compress_opts = settings.compress.clone();
 
-        // Offload CPU-heavy image decode/resize/encode (+ single-pass 320px thumbnail) to Tokio blocking pool
-        let (compressed, thumbnail_bytes) = tokio::task::spawn_blocking(move || {
-            compress_image_with_thumbnail(&raw_bytes, &ext_hint_owned, &compress_opts, 320)
-        })
-        .await
-        .map_err(|e| CoreError::Io {
-            path: original_name.to_owned(),
-            message: format!("后台压缩线程异常: {e}"),
-        })??;
+            // Offload CPU-heavy image decode/resize/encode (+ single-pass 320px thumbnail) to Tokio blocking pool
+            tokio::task::spawn_blocking(move || {
+                compress_image_with_thumbnail(&raw_bytes, &ext_hint_owned, &compress_opts, 320)
+            })
+            .await
+            .map_err(|e| CoreError::Io {
+                path: original_name.to_owned(),
+                message: format!("后台压缩线程异常: {e}"),
+            })??
+        };
 
         let saved_percent = if compressed.original_size > 0 {
             ((compressed.original_size as f64 - compressed.compressed_size as f64)
