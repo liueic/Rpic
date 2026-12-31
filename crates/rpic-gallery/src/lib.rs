@@ -100,6 +100,16 @@ pub struct AppSettings {
     pub global_shortcut: String,
     #[serde(default = "default_capture_shortcut")]
     pub capture_shortcut: String,
+    #[serde(default = "default_ocr_shortcut")]
+    pub ocr_shortcut: String,
+    #[serde(default)]
+    pub fullscreen_shortcut: String,
+    #[serde(default)]
+    pub repeat_shortcut: String,
+    #[serde(default)]
+    pub clipboard_edit_shortcut: String,
+    #[serde(default)]
+    pub auto_confirm_capture: bool,
     #[serde(default = "default_true")]
     pub enable_notifications: bool,
     #[serde(default)]
@@ -127,6 +137,16 @@ fn default_global_shortcut() -> String {
 fn default_capture_shortcut() -> String {
     "alt+shift+a".to_owned()
 }
+fn default_ocr_shortcut() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "ctrl+alt+cmd+o".to_owned()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "ctrl+alt+o".to_owned()
+    }
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -141,6 +161,11 @@ impl Default for AppSettings {
             close_to_tray: true,
             global_shortcut: default_global_shortcut(),
             capture_shortcut: default_capture_shortcut(),
+            ocr_shortcut: default_ocr_shortcut(),
+            fullscreen_shortcut: String::new(),
+            repeat_shortcut: String::new(),
+            clipboard_edit_shortcut: String::new(),
+            auto_confirm_capture: false,
             enable_notifications: true,
             deduplicate_by_sha256: false,
             launch_at_login: false,

@@ -13,7 +13,7 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button } from "nsh/base";
-import { FileDialog, Window } from "nsh/desktop";
+import { FileDialog, GlobalShortcut, Window } from "nsh/desktop";
 import {
   RpicApi,
   type AppSettings,
@@ -25,11 +25,14 @@ import type { UploadBatchSummary } from "../pages/UploadPage";
 import { NativeIcon } from "../ui/NativeIcon";
 import {
   activeCapture,
+  activeCaptureIntent,
   addPinItem,
   addPreviewCard,
   closeCaptureSession,
   openEditorWithItem,
   previewCards,
+  rememberCaptureRect,
+  type CaptureIntent,
 } from "./captureState";
 import { computePreviewCardLayout } from "./CapturePreviewWindow";
 
@@ -286,12 +289,15 @@ function drawLoupe(
 
 function CaptureOverlayContent(props: {
   session: CapturedDisplay;
+  intent: CaptureIntent;
   activeProfileId: () => string;
   activeProfileName: () => string;
   settings: () => AppSettings;
   onUploaded: (summary?: UploadBatchSummary) => Promise<void>;
 }) {
   const s = props.session;
+  const isOcrMode = props.intent === "ocr";
+  const accentColor = isOcrMode ? "#5E5CE6" : "#0A84FF";
   const mode = signal<InteractionMode>("hover");
   const selection = signal<Rect | null>(null);
   const hoveredWin = signal<WindowRect | null>(null);
@@ -313,6 +319,40 @@ function CaptureOverlayContent(props: {
     if (toastTimer !== null) {
       clearTimeout(toastTimer);
       toastTimer = null;
+    }
+  });
+
+  // Guarantee Escape cancels the non-activating overlay immediately across any macOS Space
+  // without needing NSApp activation (which would jump back to Rpic's main window Space).
+  let escRegistered = false;
+  let escDisposed = false;
+  try {
+    void GlobalShortcut.register("escape", () => {
+      if (!escDisposed) closeCaptureSession();
+    })
+      .then((ok) => {
+        if (escDisposed && ok) {
+          try {
+            GlobalShortcut.unregister("escape");
+          } catch {
+            // ignore
+          }
+        } else {
+          escRegistered = ok;
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // ignore in headless test
+  }
+  cleanup(() => {
+    escDisposed = true;
+    if (escRegistered) {
+      try {
+        GlobalShortcut.unregister("escape");
+      } catch {
+        // ignore
+      }
     }
   });
 
@@ -365,6 +405,7 @@ function CaptureOverlayContent(props: {
   async function handleCopyImage() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     busyAction.set("copy");
     try {
       const { pixelWidth, pixelHeight } = await RpicApi.cropCaptureToClipboard(
@@ -386,6 +427,7 @@ function CaptureOverlayContent(props: {
   async function handleConfirmToPreviewCard() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     busyAction.set("confirm");
     try {
       const saved = await RpicApi.cropCaptureToFile(
@@ -430,6 +472,7 @@ function CaptureOverlayContent(props: {
   async function handleEditSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     busyAction.set("edit");
     try {
       const saved = await RpicApi.cropCaptureToFile(
@@ -462,6 +505,7 @@ function CaptureOverlayContent(props: {
   async function handleOcrSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     busyAction.set("ocr");
     showToast("正在离线识别文字 / 二维码…", 8000);
     try {
@@ -492,6 +536,7 @@ function CaptureOverlayContent(props: {
   async function handlePinSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     busyAction.set("pin");
     try {
       const saved = await RpicApi.cropCaptureToFile(
@@ -525,6 +570,7 @@ function CaptureOverlayContent(props: {
   async function handleSaveImage() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     busyAction.set("save");
     try {
       const now = new Date();
@@ -562,6 +608,7 @@ function CaptureOverlayContent(props: {
   async function handleUploadSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    rememberCaptureRect(r);
     const profileId = props.activeProfileId();
     if (!profileId) {
       showToast("尚未配置图床，请先在主窗口添加图床配置", 2800);
@@ -801,7 +848,7 @@ function CaptureOverlayContent(props: {
     }
   }
 
-  function handlePointerUp(x: number, y: number) {
+  function handlePointerUp(x: number, y: number, altHeld: boolean) {
     const curMode = mode();
 
     if (curMode === "creating") {
@@ -811,6 +858,11 @@ function CaptureOverlayContent(props: {
         if (win) {
           selection.set({ x: win.x, y: win.y, width: win.width, height: win.height });
           mode.set("selected");
+          if (isOcrMode) {
+            void handleOcrSelection();
+          } else if (props.settings().autoConfirmCapture && !altHeld) {
+            void handleConfirmToPreviewCard();
+          }
           return;
         }
         selection.set(null);
@@ -821,6 +873,11 @@ function CaptureOverlayContent(props: {
       const r = selection();
       if (r && r.width >= MIN_SELECTION_SIZE && r.height >= MIN_SELECTION_SIZE) {
         mode.set("selected");
+        if (isOcrMode) {
+          void handleOcrSelection();
+        } else if (props.settings().autoConfirmCapture && !altHeld) {
+          void handleConfirmToPreviewCard();
+        }
       } else {
         selection.set(null);
         mode.set("hover");
@@ -912,16 +969,17 @@ function CaptureOverlayContent(props: {
     // 3. Hovered window highlight ring
     if (curMode === "hover" && hov) {
       cx.save();
-      cx.strokeStyle = "#0A84FF";
+      cx.strokeStyle = accentColor;
       cx.lineWidth = 2.5;
       cx.strokeRect(hov.x + 1, hov.y + 1, Math.max(0, hov.width - 2), Math.max(0, hov.height - 2));
       cx.restore();
 
       const pw = Math.round(hov.width * s.scaleFactor);
       const ph = Math.round(hov.height * s.scaleFactor);
+      const snapHint = isOcrMode ? "单击识别文字" : "单击吸附";
       const label = hov.appName
-        ? `${hov.appName} · ${pw} × ${ph} px · 单击吸附`
-        : `${pw} × ${ph} px · 单击吸附`;
+        ? `${hov.appName} · ${pw} × ${ph} px · ${snapHint}`
+        : `${pw} × ${ph} px · ${snapHint}`;
       drawPillLabel(cx, label, hov.x, hov.y - 31, size.width, size.height);
     }
 
@@ -933,7 +991,7 @@ function CaptureOverlayContent(props: {
       cx.lineWidth = 2;
       cx.strokeRect(sel.x, sel.y, sel.width, sel.height);
       // Primary crisp accent inner stroke
-      cx.strokeStyle = "#0A84FF";
+      cx.strokeStyle = accentColor;
       cx.lineWidth = 1.25;
       cx.strokeRect(sel.x + 0.5, sel.y + 0.5, Math.max(0, sel.width - 1), Math.max(0, sel.height - 1));
 
@@ -943,7 +1001,7 @@ function CaptureOverlayContent(props: {
           cx.arc(h.x, h.y, HANDLE_RADIUS, 0, Math.PI * 2);
           cx.fillStyle = "#FFFFFF";
           cx.fill();
-          cx.strokeStyle = "#0A84FF";
+          cx.strokeStyle = accentColor;
           cx.lineWidth = 1.5;
           cx.stroke();
         }
@@ -1008,7 +1066,7 @@ function CaptureOverlayContent(props: {
         }}
         onPressDown={(e) => handlePointerDown(e.position.x, e.position.y)}
         onMouseMove={(e) => handlePointerMove(e.position.x, e.position.y, e.modifiers.shift)}
-        onMouseUp={(e) => handlePointerUp(e.position.x, e.position.y)}
+        onMouseUp={(e) => handlePointerUp(e.position.x, e.position.y, e.modifiers.alt)}
         onContextMenu={handleContextMenu}
         style={{
           position: "absolute",
@@ -1046,7 +1104,11 @@ function CaptureOverlayContent(props: {
             }}
           >
             <Text style={{ fontSize: 12, color: "#FFFFFF", userSelect: "none" }}>
-              拖拽框选 · 单击吸附窗口 · Tab 取色 · L 放大镜 · Esc 取消
+              {isOcrMode
+                ? "OCR 模式：拖拽框选或单击窗口，松手即离线识别并复制文字 / 二维码 · Esc 取消"
+                : props.settings().autoConfirmCapture
+                  ? "拖拽框选松手即悬浮预览 · 按住 Option/Alt 可停留微调 · Tab 取色 · Esc 取消"
+                  : "拖拽框选 · 单击吸附窗口 · Tab 取色 · L 放大镜 · Esc 取消"}
             </Text>
           </View>
         </View>
@@ -1284,6 +1346,7 @@ export function CaptureOverlayWindow(props: CaptureOverlayWindowProps) {
     <If when={activeCapture()}>
       {(sessionAccessor) => {
         const s = sessionAccessor();
+        const intent = activeCaptureIntent();
         return (
           <Window
             id="rpic-capture-overlay"
@@ -1298,7 +1361,7 @@ export function CaptureOverlayWindow(props: CaptureOverlayWindowProps) {
             resizable={false}
             movable={false}
             focusable
-            activate
+            activate={false}
             pointerEvents="auto"
             workspaces="all"
             defaultPosition={{ x: s.x, y: s.y }}
@@ -1306,8 +1369,13 @@ export function CaptureOverlayWindow(props: CaptureOverlayWindowProps) {
             closeOnEscape
             ref={(w) => {
               queueMicrotask(() => {
+                // Keep exact display bounds and show on the CURRENT macOS Space WITHOUT
+                // calling `w.focus()` / NSApp activation (which would jump back to Desktop 1).
+                w.setBounds({
+                  origin: { x: s.x, y: s.y },
+                  size: { width: s.width, height: s.height },
+                });
                 w.show();
-                w.focus();
               });
             }}
             onOpenChange={(e) => {
@@ -1317,6 +1385,7 @@ export function CaptureOverlayWindow(props: CaptureOverlayWindowProps) {
             {() => (
               <CaptureOverlayContent
                 session={s}
+                intent={intent}
                 activeProfileId={props.activeProfileId}
                 activeProfileName={props.activeProfileName}
                 settings={props.settings}

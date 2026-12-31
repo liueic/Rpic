@@ -1133,6 +1133,43 @@ impl RpicEngine {
         rpic_capture::discard_capture_session(&session_id)
     }
 
+    /// Directly captures the active display (full screen) to a managed PNG file.
+    pub async fn capture_fullscreen_to_file() -> Result<String, String> {
+        blocking(|| {
+            let res = rpic_capture::capture_fullscreen_to_file().map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("全屏截图失败: {e}"))?
+    }
+
+    /// Directly captures a specific logical region on the active display (repeat last selection).
+    pub async fn capture_region_to_file(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let res = rpic_capture::capture_region_to_file(x, y, width, height)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("重复选区截图失败: {e}"))?
+    }
+
+    /// Reads an image from the system clipboard into a managed PNG file for annotation editing.
+    pub async fn save_clipboard_image_to_temp_file() -> Result<String, String> {
+        blocking(|| {
+            let res =
+                rpic_capture::save_clipboard_image_to_temp_file().map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("读取剪贴板图片失败: {e}"))?
+    }
+
     /// Saves a temporary pin PNG file to a user-chosen path on disk.
     pub async fn save_pin_file_as(src_path: String, dest_path: String) -> Result<u64, String> {
         blocking(move || {

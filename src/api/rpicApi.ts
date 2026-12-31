@@ -288,6 +288,11 @@ export interface AppSettings {
   closeToTray: boolean;
   globalShortcut: string;
   captureShortcut?: string;
+  ocrShortcut?: string;
+  fullscreenShortcut?: string;
+  repeatShortcut?: string;
+  clipboardEditShortcut?: string;
+  autoConfirmCapture?: boolean;
   enableNotifications: boolean;
   deduplicateBySha256: boolean;
   launchAtLogin?: boolean;
@@ -585,6 +590,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   closeToTray: true,
   globalShortcut: "ctrl+alt+u",
   captureShortcut: "alt+shift+a",
+  ocrShortcut: "ctrl+alt+cmd+o",
+  fullscreenShortcut: "",
+  repeatShortcut: "",
+  clipboardEditShortcut: "",
+  autoConfirmCapture: false,
   enableNotifications: true,
   deduplicateBySha256: false,
   launchAtLogin: false,
@@ -973,6 +983,26 @@ export const RpicApi = {
     }
   },
 
+  async captureFullscreenToFile(): Promise<DirectCaptureFileResult> {
+    const raw = await RpicEngine.captureFullscreenToFile();
+    return JSON.parse(raw) as DirectCaptureFileResult;
+  },
+
+  async captureRegionToFile(
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<DirectCaptureFileResult> {
+    const raw = await RpicEngine.captureRegionToFile(x, y, width, height);
+    return JSON.parse(raw) as DirectCaptureFileResult;
+  },
+
+  async saveClipboardImageToTempFile(): Promise<CroppedFileResult> {
+    const raw = await RpicEngine.saveClipboardImageToTempFile();
+    return JSON.parse(raw) as CroppedFileResult;
+  },
+
   async savePinFileAs(srcPath: string, destPath: string): Promise<number> {
     return await RpicEngine.savePinFileAs(srcPath, destPath);
   },
@@ -1100,6 +1130,15 @@ export interface CroppedFileResult {
   logicalWidth: number;
   logicalHeight: number;
   byteSize: number;
+}
+
+export interface DirectCaptureFileResult {
+  file: CroppedFileResult;
+  displayX: number;
+  displayY: number;
+  displayWidth: number;
+  displayHeight: number;
+  scaleFactor: number;
 }
 
 export type AnnotationOp =

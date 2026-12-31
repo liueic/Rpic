@@ -293,6 +293,8 @@ export function PinWindowsHost(props: PinWindowsHostProps) {
             resizable
             aspectRatio={w / h}
             taskbar={false}
+            workspaces="all"
+            activate={false}
             closeOnEscape
             defaultPosition={{ x: pin.originX, y: pin.originY }}
             defaultSize={{ width: w, height: h }}

@@ -416,6 +416,12 @@ export function SettingsPage(props: SettingsPageProps) {
                     checked={props.settings().enableNotifications}
                     onChange={(enableNotifications) => patchApp({ enableNotifications })}
                   />
+                  <NativeToggleRow
+                    title="框选松手后直接弹出悬浮预览卡"
+                    description="省去按回车确认一步（松手前按住 Option/Alt 仍可临时停留微调选区）"
+                    checked={props.settings().autoConfirmCapture ?? false}
+                    onChange={(autoConfirmCapture) => patchApp({ autoConfirmCapture })}
+                  />
                 </NativeGroup>
 
                 <NativeSectionTitle title="快捷键" />
@@ -456,13 +462,64 @@ export function SettingsPage(props: SettingsPageProps) {
                 <NativeGroup>
                   <NativeGroupRow
                     title="区域截图"
-                    description="冻结屏幕、吸附窗口、放大镜取色、置顶贴图或一键上传"
+                    description="冻结屏幕、吸附窗口、放大镜取色、悬浮预览与一键上传"
                     trailing={
                       <NativeShortcutRecorder
                         value={props.settings().captureShortcut ?? "alt+shift+a"}
                         placeholder="录制快捷键"
                         accessibilityLabel="区域截图快捷键"
                         onChange={(captureShortcut) => patchApp({ captureShortcut })}
+                      />
+                    }
+                  />
+                  <NativeGroupRow
+                    title="极速文字 / 二维码识别 (OCR)"
+                    description="框选松手即通过 Apple Vision 离线提取文字或二维码并复制"
+                    trailing={
+                      <NativeShortcutRecorder
+                        value={
+                          props.settings().ocrShortcut ??
+                          (platform.os === "macos" ? "ctrl+alt+cmd+o" : "ctrl+alt+o")
+                        }
+                        placeholder="录制快捷键"
+                        accessibilityLabel="全局 OCR 快捷键"
+                        onChange={(ocrShortcut) => patchApp({ ocrShortcut })}
+                      />
+                    }
+                  />
+                  <NativeGroupRow
+                    title="全屏截图"
+                    description="一键截取当前显示器整屏并弹出右侧悬浮预览卡"
+                    trailing={
+                      <NativeShortcutRecorder
+                        value={props.settings().fullscreenShortcut ?? ""}
+                        placeholder="录制快捷键"
+                        accessibilityLabel="全屏截图快捷键"
+                        onChange={(fullscreenShortcut) => patchApp({ fullscreenShortcut })}
+                      />
+                    }
+                  />
+                  <NativeGroupRow
+                    title="重复上次选区"
+                    description="以相同坐标立即再次截取上一次框选的区域"
+                    trailing={
+                      <NativeShortcutRecorder
+                        value={props.settings().repeatShortcut ?? ""}
+                        placeholder="录制快捷键"
+                        accessibilityLabel="重复上次选区快捷键"
+                        onChange={(repeatShortcut) => patchApp({ repeatShortcut })}
+                      />
+                    }
+                  />
+                  <NativeGroupRow
+                    title="标注剪贴板图片"
+                    description="直接将剪贴板中的图片送入标注与智能打码编辑器"
+                    trailing={
+                      <NativeShortcutRecorder
+                        value={props.settings().clipboardEditShortcut ?? ""}
+                        placeholder="录制快捷键"
+                        accessibilityLabel="标注剪贴板图片快捷键"
+                        onChange={(clipboardEditShortcut) => patchApp({ clipboardEditShortcut })}
                       />
                     }
                   />

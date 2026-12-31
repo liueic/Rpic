@@ -588,7 +588,7 @@ export function CapturePreviewWindowsHost(props: CapturePreviewWindowsHostProps)
             taskbar={false}
             workspaces="all"
             focusable
-            activate
+            activate={false}
             closeOnEscape
             defaultPosition={{ x: card.cardX, y: card.cardY }}
             defaultSize={{ width: layout.cardWidth, height: layout.cardHeight }}

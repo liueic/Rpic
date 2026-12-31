@@ -25,7 +25,12 @@ import { CapturePreviewWindowsHost } from "./src/capture/CapturePreviewWindow";
 import { AnnotationEditorWindow } from "./src/capture/AnnotationEditorWindow";
 import { PinWindowsHost } from "./src/capture/PinWindow";
 import { PermissionGuideWindow } from "./src/capture/PermissionGuideWindow";
-import { triggerScreenCapture } from "./src/capture/captureState";
+import {
+  triggerClipboardEdit,
+  triggerFullscreenCapture,
+  triggerRepeatCapture,
+  triggerScreenCapture,
+} from "./src/capture/captureState";
 import { isRecordingShortcut } from "./src/ui/NativeShortcutRecorder";
 import { UploadPage, type UploadBatchSummary, type UploadTaskItem } from "./src/pages/UploadPage";
 import { GalleryPage } from "./src/pages/GalleryPage";
@@ -56,6 +61,10 @@ interface AppProps {
   onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onToggleMiniDrop: () => void;
   onStartCapture: () => void;
+  onStartOcrCapture: () => void;
+  onStartFullscreenCapture: () => void;
+  onStartRepeatCapture: () => void;
+  onStartClipboardEdit: () => void;
   onOpenSettings: (initialCategory?: SettingsCategory) => void;
   onOpenStorageManager: (profileId?: string, create?: boolean) => void;
 }
@@ -112,93 +121,62 @@ function App(props: AppProps) {
     }
   });
 
-  // Global hotkey registration for pasting & uploading screenshots from anywhere
-  effect(() => {
-    if (isRecordingShortcut()) return;
-    const shortcut = settings().globalShortcut.trim();
-    if (!shortcut || shortcut.endsWith("+")) return;
+  // Helper to bind a reactive global hotkey that automatically pauses while recording
+  function useGlobalHotkey(getShortcut: () => string, onTrigger: () => void) {
+    effect(() => {
+      if (isRecordingShortcut()) return;
+      const shortcut = getShortcut().trim();
+      if (!shortcut || shortcut.endsWith("+")) return;
 
-    let active = true;
-    let registered = false;
+      let active = true;
+      let registered = false;
 
-    try {
-      void GlobalShortcut.register(shortcut, () => {
-        if (!active) return;
-        invokeGlobalPasteUpload();
-      })
-        .then((ok) => {
-          if (!active && ok) {
-            try {
-              GlobalShortcut.unregister(shortcut);
-            } catch {
-              // ignore cleanup error
-            }
-          } else {
-            registered = ok;
-          }
+      try {
+        void GlobalShortcut.register(shortcut, () => {
+          if (!active) return;
+          onTrigger();
         })
-        .catch(() => {
-          // Ignore invalid keystroke or unavailable platform shortcut
-        });
-    } catch {
-      // Ignore synchronous keystroke validation error while user is typing
-    }
-
-    return () => {
-      active = false;
-      if (registered) {
-        try {
-          GlobalShortcut.unregister(shortcut);
-        } catch {
-          // ignore cleanup error
-        }
-      }
-    };
-  });
-
-  // Global hotkey registration for native area screenshot capture (Shottr-style)
-  effect(() => {
-    if (isRecordingShortcut()) return;
-    const shortcut = (settings().captureShortcut ?? "alt+shift+a").trim();
-    if (!shortcut || shortcut.endsWith("+")) return;
-
-    let active = true;
-    let registered = false;
-
-    try {
-      void GlobalShortcut.register(shortcut, () => {
-        if (!active) return;
-        props.onStartCapture();
-      })
-        .then((ok) => {
-          if (!active && ok) {
-            try {
-              GlobalShortcut.unregister(shortcut);
-            } catch {
-              // ignore cleanup error
+          .then((ok) => {
+            if (!active && ok) {
+              try {
+                GlobalShortcut.unregister(shortcut);
+              } catch {
+                // ignore cleanup error
+              }
+            } else {
+              registered = ok;
             }
-          } else {
-            registered = ok;
-          }
-        })
-        .catch(() => {
-          // Ignore invalid keystroke or unavailable platform shortcut
-        });
-    } catch {
-      // Ignore synchronous keystroke validation error while user is typing
-    }
-
-    return () => {
-      active = false;
-      if (registered) {
-        try {
-          GlobalShortcut.unregister(shortcut);
-        } catch {
-          // ignore cleanup error
-        }
+          })
+          .catch(() => {
+            // Ignore invalid keystroke or unavailable platform shortcut
+          });
+      } catch {
+        // Ignore synchronous keystroke validation error
       }
-    };
-  });
+
+      return () => {
+        active = false;
+        if (registered) {
+          try {
+            GlobalShortcut.unregister(shortcut);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      };
+    });
+  }
+
+  // Shottr-aligned global hotkey suite
+  useGlobalHotkey(() => settings().globalShortcut, invokeGlobalPasteUpload);
+  useGlobalHotkey(() => settings().captureShortcut ?? "alt+shift+a", props.onStartCapture);
+  useGlobalHotkey(
+    () => settings().ocrShortcut ?? (platform.os === "macos" ? "ctrl+alt+cmd+o" : "ctrl+alt+o"),
+    props.onStartOcrCapture
+  );
+  useGlobalHotkey(() => settings().fullscreenShortcut ?? "", props.onStartFullscreenCapture);
+  useGlobalHotkey(() => settings().repeatShortcut ?? "", props.onStartRepeatCapture);
+  useGlobalHotkey(() => settings().clipboardEditShortcut ?? "", props.onStartClipboardEdit);
 
   // Native desktop System Tray integration
   effect(() => {
@@ -252,6 +230,35 @@ function App(props: AppProps) {
             props.onStartCapture();
           },
         },
+        {
+          label: "极速文字 / 二维码识别 (OCR)",
+          symbol: platform.os === "macos" ? "text.viewfinder" : undefined,
+          onSelect: () => {
+            props.onStartOcrCapture();
+          },
+        },
+        {
+          label: "全屏截图",
+          symbol: platform.os === "macos" ? "rectangle.inset.filled" : undefined,
+          onSelect: () => {
+            props.onStartFullscreenCapture();
+          },
+        },
+        {
+          label: "重复上次选区",
+          symbol: platform.os === "macos" ? "arrow.clockwise" : undefined,
+          onSelect: () => {
+            props.onStartRepeatCapture();
+          },
+        },
+        {
+          label: "标注剪贴板图片",
+          symbol: platform.os === "macos" ? "pencil.and.outline" : undefined,
+          onSelect: () => {
+            props.onStartClipboardEdit();
+          },
+        },
+        { type: "separator" },
         {
           label: "打开主窗口",
           symbol: platform.os === "macos" ? "macwindow" : undefined,
@@ -527,7 +534,29 @@ function Root() {
   }
 
   function handleStartCapture() {
-    void triggerScreenCapture({ enableNotifications: settings().enableNotifications });
+    void triggerScreenCapture({
+      enableNotifications: settings().enableNotifications,
+      intent: "standard",
+    });
+  }
+
+  function handleStartOcrCapture() {
+    void triggerScreenCapture({
+      enableNotifications: settings().enableNotifications,
+      intent: "ocr",
+    });
+  }
+
+  function handleStartFullscreenCapture() {
+    void triggerFullscreenCapture({ enableNotifications: settings().enableNotifications });
+  }
+
+  function handleStartRepeatCapture() {
+    void triggerRepeatCapture({ enableNotifications: settings().enableNotifications });
+  }
+
+  function handleStartClipboardEdit() {
+    void triggerClipboardEdit({ enableNotifications: settings().enableNotifications });
   }
 
   effect(() => {
@@ -601,6 +630,22 @@ function Root() {
           {
             label: "区域截图",
             onSelect: handleStartCapture,
+          },
+          {
+            label: "极速 OCR / 二维码识别",
+            onSelect: handleStartOcrCapture,
+          },
+          {
+            label: "全屏截图",
+            onSelect: handleStartFullscreenCapture,
+          },
+          {
+            label: "重复上次选区",
+            onSelect: handleStartRepeatCapture,
+          },
+          {
+            label: "标注剪贴板图片",
+            onSelect: handleStartClipboardEdit,
           },
           { type: "separator" as const },
           {
@@ -703,6 +748,10 @@ function Root() {
             onUploadComplete={handleUploadComplete}
             onToggleMiniDrop={handleToggleMiniDrop}
             onStartCapture={handleStartCapture}
+            onStartOcrCapture={handleStartOcrCapture}
+            onStartFullscreenCapture={handleStartFullscreenCapture}
+            onStartRepeatCapture={handleStartRepeatCapture}
+            onStartClipboardEdit={handleStartClipboardEdit}
             onOpenSettings={openSettingsWindow}
             onOpenStorageManager={openStorageManager}
           />

@@ -127,6 +127,17 @@ pub struct CroppedFileResult {
     pub byte_size: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectCaptureFileResult {
+    pub file: CroppedFileResult,
+    pub display_x: f64,
+    pub display_y: f64,
+    pub display_width: f64,
+    pub display_height: f64,
+    pub scale_factor: f64,
+}
+
 pub(crate) struct RawDisplayCapture {
     pub display_id: u32,
     pub x: f64,
@@ -415,6 +426,118 @@ pub fn copy_image_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
         .map_err(|e| CaptureError::Encode(format!("读取图片失败: {e}")))?
         .to_rgba8();
     copy_rgba_to_clipboard(&img)
+}
+
+/// Directly captures the active display (full screen) to a managed PNG file without creating
+/// an intermediate frozen-overlay preview file.
+pub fn capture_fullscreen_to_file() -> Result<DirectCaptureFileResult, CaptureError> {
+    #[cfg(target_os = "macos")]
+    let raw = macos::capture_active_display()?;
+    #[cfg(not(target_os = "macos"))]
+    let raw = fallback::capture_active_display()?;
+
+    let pw = raw.image.width();
+    let ph = raw.image.height();
+    let png = encode_rgba_png(&raw.image, raw.icc_profile.as_deref(), false)?;
+    let dir = capture_temp_dir()?;
+    let out_path = dir.join(format!("full-{}.png", Uuid::new_v4()));
+    let byte_size = png.len();
+    fs::write(&out_path, png)?;
+
+    Ok(DirectCaptureFileResult {
+        file: CroppedFileResult {
+            file_uri: path_to_file_uri(&out_path),
+            path: out_path.to_string_lossy().into_owned(),
+            pixel_width: pw,
+            pixel_height: ph,
+            logical_width: raw.width,
+            logical_height: raw.height,
+            byte_size,
+        },
+        display_x: raw.x,
+        display_y: raw.y,
+        display_width: raw.width,
+        display_height: raw.height,
+        scale_factor: raw.scale_factor,
+    })
+}
+
+/// Directly captures the active display and crops display-local logical `(x, y, w, h)` to a
+/// managed PNG file (powers Shottr-style "Repeat last area screenshot").
+pub fn capture_region_to_file(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<DirectCaptureFileResult, CaptureError> {
+    #[cfg(target_os = "macos")]
+    let raw = macos::capture_active_display()?;
+    #[cfg(not(target_os = "macos"))]
+    let raw = fallback::capture_active_display()?;
+
+    let scale = if raw.scale_factor.is_finite() && raw.scale_factor > 0.0 {
+        raw.scale_factor
+    } else {
+        1.0
+    };
+    let (px, py, pw, ph) =
+        logical_rect_to_physical_crop(x, y, width, height, scale, raw.image.width(), raw.image.height())
+            .ok_or(CaptureError::InvalidSelection)?;
+    let cropped = image::imageops::crop_imm(&raw.image, px, py, pw, ph).to_image();
+    let png = encode_rgba_png(&cropped, raw.icc_profile.as_deref(), false)?;
+    let dir = capture_temp_dir()?;
+    let out_path = dir.join(format!("repeat-{}.png", Uuid::new_v4()));
+    let byte_size = png.len();
+    fs::write(&out_path, png)?;
+
+    Ok(DirectCaptureFileResult {
+        file: CroppedFileResult {
+            file_uri: path_to_file_uri(&out_path),
+            path: out_path.to_string_lossy().into_owned(),
+            pixel_width: pw,
+            pixel_height: ph,
+            logical_width: (pw as f64 / scale).max(1.0),
+            logical_height: (ph as f64 / scale).max(1.0),
+            byte_size,
+        },
+        display_x: raw.x,
+        display_y: raw.y,
+        display_width: raw.width,
+        display_height: raw.height,
+        scale_factor: scale,
+    })
+}
+
+/// Reads an image from the OS clipboard and saves it as a managed PNG file ready for the
+/// annotation & smart-redaction editor.
+pub fn save_clipboard_image_to_temp_file() -> Result<CroppedFileResult, CaptureError> {
+    let mut cb =
+        arboard::Clipboard::new().map_err(|e| CaptureError::Clipboard(e.to_string()))?;
+    let img_data = cb
+        .get_image()
+        .map_err(|_| CaptureError::Clipboard("剪贴板中没有检测到图片".to_owned()))?;
+    let pw = img_data.width as u32;
+    let ph = img_data.height as u32;
+    if pw == 0 || ph == 0 {
+        return Err(CaptureError::Clipboard("剪贴板图片为空".to_owned()));
+    }
+    let rgba = RgbaImage::from_raw(pw, ph, img_data.bytes.into_owned())
+        .ok_or_else(|| CaptureError::Encode("剪贴板图像缓冲区尺寸不匹配".to_owned()))?;
+    let png = encode_rgba_png(&rgba, None, false)?;
+    let dir = capture_temp_dir()?;
+    let out_path = dir.join(format!("clip-{}.png", Uuid::new_v4()));
+    let byte_size = png.len();
+    fs::write(&out_path, png)?;
+
+    Ok(CroppedFileResult {
+        file_uri: path_to_file_uri(&out_path),
+        path: out_path.to_string_lossy().into_owned(),
+        pixel_width: pw,
+        pixel_height: ph,
+        logical_width: (pw as f64 / 2.0).max(200.0).min(pw as f64),
+        logical_height: (ph as f64 / 2.0).max(140.0).min(ph as f64),
+        byte_size,
+    })
 }
 
 /// Copies a temporary pin PNG file to a user-chosen destination path.
