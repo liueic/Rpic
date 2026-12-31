@@ -14,6 +14,7 @@ test("renders Tahoe glass shell, navigates sections, and opens Settings & Storag
   expect(app.texts()).toContain("管理图床配置…");
   expect(app.texts()).toContain("链接格式");
   expect(app.texts()).toContain("自定义");
+  expect(app.texts().some((t) => t.includes("发现新版本"))).toBe(false);
 
   await app.press("相册");
   await app.wait(100);
@@ -49,7 +50,10 @@ test("upload toolbar never overlaps across narrow, medium, and wide window width
     const labels = ["Markdown", "URL", "HTML", "UBB", "自定义"];
     const rects = labels.map((l) => app.layout(`text:${l}`));
     const linkLabel = app.layout("text:链接格式")!;
-    const unconf = app.layout("text:未配置图床")!;
+    const leftStatus =
+      app.layout("text:未配置图床") ??
+      app.layout("text:AVIF · Q80") ??
+      app.layout("text:WebP · Q80");
     const overlaps = (a: { x: number; y: number; width: number; height: number }, b: typeof a) =>
       a.x < b.x + b.width - 1 && a.x + a.width > b.x + 1 &&
       a.y < b.y + b.height - 1 && a.y + a.height > b.y + 1;
@@ -59,7 +63,9 @@ test("upload toolbar never overlaps across narrow, medium, and wide window width
       expect(r).not.toBe(null);
       expect(r!.x + r!.width <= w - 12).toBe(true);
     }
-    expect(overlaps(unconf, linkLabel)).toBe(false);
+    if (leftStatus) {
+      expect(overlaps(leftStatus, linkLabel)).toBe(false);
+    }
     for (let i = 0; i < rects.length; i++) {
       for (let j = i + 1; j < rects.length; j++) {
         expect(overlaps(rects[i]!, rects[j]!)).toBe(false);

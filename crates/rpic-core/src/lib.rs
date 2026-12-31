@@ -177,6 +177,10 @@ impl RpicCore {
         Ok(self.store.list_profiles()?)
     }
 
+    pub fn list_profiles_metadata(&self) -> Result<Vec<(StorageProfile, bool)>, CoreError> {
+        Ok(self.store.list_profiles_metadata()?)
+    }
+
     pub fn save_profile(&self, profile: StorageProfile) -> Result<StorageProfile, CoreError> {
         let mut p = profile;
         if p.id.trim().is_empty() {

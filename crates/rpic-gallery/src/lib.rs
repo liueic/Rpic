@@ -192,6 +192,7 @@ impl GalleryStore {
             use_keyring,
         };
         store.ensure_migrated()?;
+        store.harden_unix_permissions();
         Ok(store)
     }
 
@@ -636,6 +637,48 @@ impl GalleryStore {
 
     // ---- Storage Profiles (S3 / HTTP / future providers) ----
 
+    /// Lists storage profiles with their `has_secret` indicator purely from SQLite + in-memory
+    /// cache, **never** invoking the OS Keychain. Safe to call at app startup without triggering
+    /// macOS Keychain password prompts on ad-hoc signed builds.
+    pub fn list_profiles_metadata(&self) -> Result<Vec<(StorageProfile, bool)>, GalleryError> {
+        let conn = self.connect()?;
+        let sql = format!(
+            "SELECT {PROFILE_SELECT_COLS} FROM profiles ORDER BY is_default DESC, updated_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_profile)?;
+
+        let cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = Vec::new();
+        for r in rows {
+            let (profile, fallback) = r?;
+            let key = (self.db_path.clone(), profile.id.clone());
+            let has_secret = if !fallback.is_empty() {
+                true
+            } else if let Some(cached) = cache.get(&key) {
+                !cached.is_empty()
+            } else if self.use_keyring {
+                // Legacy rows saved to OS Keychain cleared `secret_fallback`; infer presence
+                // without hitting Keychain at startup.
+                match profile.provider {
+                    ProviderKind::S3 | ProviderKind::Github | ProviderKind::See => true,
+                    ProviderKind::Webdav => profile
+                        .webdav
+                        .as_ref()
+                        .is_some_and(|c| !c.username.is_empty() || c.use_bearer_token),
+                    ProviderKind::Http => profile
+                        .http
+                        .as_ref()
+                        .is_some_and(|c| !c.auth_header_name.trim().is_empty()),
+                }
+            } else {
+                false
+            };
+            list.push((profile, has_secret));
+        }
+        Ok(list)
+    }
+
     pub fn list_profiles(&self) -> Result<Vec<StorageProfile>, GalleryError> {
         let conn = self.connect()?;
         let sql = format!(
@@ -896,9 +939,39 @@ impl GalleryStore {
         Ok(())
     }
 
+    fn harden_unix_permissions(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700));
+            if self.db_path.exists() {
+                let _ = fs::set_permissions(&self.db_path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    fn persist_migrated_fallback(&self, profile_id: &str, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        if let Ok(conn) = self.connect() {
+            let _ = conn.execute(
+                "UPDATE profiles SET secret_fallback = ?1 WHERE id = ?2 AND secret_fallback = ''",
+                params![secret, profile_id],
+            );
+            self.harden_unix_permissions();
+        }
+    }
+
     fn write_secret(&self, profile_id: &str, secret: &str) -> String {
         let _guard = keyring_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let fallback = if self.use_keyring && !secret.is_empty() {
+        // On macOS, open-source ad-hoc signed builds (`codesign --sign -`) and separate `rpic-cli`
+        // binaries have distinct CDHashes on every update, which causes legacy macOS Login Keychain
+        // to pop up a blocking modal password prompt for every profile on every update. Store
+        // directly in owner-only (`0600`) SQLite on macOS, while keeping native OS Keychain on
+        // Windows and Linux.
+        let use_os_keyring_for_write = self.use_keyring && !cfg!(target_os = "macos");
+        let fallback = if use_os_keyring_for_write && !secret.is_empty() {
             if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile_id) {
                 if entry.set_password(secret).is_ok() {
                     String::new() // Stored safely in OS Keychain
@@ -929,6 +1002,14 @@ impl GalleryStore {
             }
         }
 
+        // Fast path: if SQLite already holds the secret (e.g. macOS 0600 store or fallback),
+        // return immediately without touching OS Keychain.
+        if !fallback.is_empty() {
+            let mut cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, fallback.to_owned());
+            return fallback.to_owned();
+        }
+
         let _guard = keyring_lock().lock().unwrap_or_else(|e| e.into_inner());
         {
             let cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -938,13 +1019,21 @@ impl GalleryStore {
         }
 
         let resolved = if self.use_keyring {
-            keyring::Entry::new(KEYRING_SERVICE, profile_id)
+            let from_kr = keyring::Entry::new(KEYRING_SERVICE, profile_id)
                 .ok()
                 .and_then(|entry| entry.get_password().ok())
-                .filter(|pw| !pw.is_empty())
-                .unwrap_or_else(|| fallback.to_owned())
+                .filter(|pw| !pw.is_empty());
+            if let Some(pw) = from_kr {
+                // One-time seamless migration on macOS: persist legacy Keychain secret into 0600
+                // SQLite so future app updates & `rpic-cli` never trigger Keychain prompts again.
+                #[cfg(target_os = "macos")]
+                self.persist_migrated_fallback(profile_id, &pw);
+                pw
+            } else {
+                String::new()
+            }
         } else {
-            fallback.to_owned()
+            String::new()
         };
 
         let mut cache = secret_cache().lock().unwrap_or_else(|e| e.into_inner());

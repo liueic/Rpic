@@ -325,7 +325,7 @@ export function AppShell(props: AppShellProps) {
           </Scroll>
 
           {/* Subtle in-app update pill above sidebar footer when a new version is available */}
-          <If when={() => hasActionableUpdate(updateState()) && updateState().update !== null}>
+          <If when={hasActionableUpdate(updateState()) && updateState().update !== null}>
             {() => {
               const upd = () => updateState();
               const ver = () => upd().update?.version ?? "";

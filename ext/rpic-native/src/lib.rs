@@ -277,11 +277,10 @@ struct ProfileSummary {
     http: Option<HttpConfigSummary>,
 }
 
-impl From<StorageProfile> for ProfileSummary {
-    fn from(p: StorageProfile) -> Self {
+impl ProfileSummary {
+    fn from_metadata(p: StorageProfile, has_secret: bool) -> Self {
         let capabilities = p.capabilities();
         let subtitle = p.subtitle();
-        let has_secret = !p.secret().is_empty();
         Self {
             id: p.id,
             name: p.name,
@@ -298,6 +297,13 @@ impl From<StorageProfile> for ProfileSummary {
             see: p.see.map(SeeConfigSummary::from),
             http: p.http.map(HttpConfigSummary::from),
         }
+    }
+}
+
+impl From<StorageProfile> for ProfileSummary {
+    fn from(p: StorageProfile) -> Self {
+        let has_secret = !p.secret().is_empty();
+        Self::from_metadata(p, has_secret)
     }
 }
 
@@ -382,15 +388,15 @@ impl RpicEngine {
 
     // ---- S3 Storage Profiles ----
 
-    /// Lists all configured S3 profiles (secrets masked with `hasSecret`).
+    /// Lists all configured storage profiles (secrets masked with `hasSecret`, zero Keychain IPC).
     pub async fn list_profiles() -> Result<String, String> {
         blocking(|| {
             let core = shared_core()?;
             let summaries: Vec<ProfileSummary> = core
-                .list_profiles()
+                .list_profiles_metadata()
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(ProfileSummary::from)
+                .map(|(p, has_secret)| ProfileSummary::from_metadata(p, has_secret))
                 .collect();
             serde_json::to_string(&summaries).map_err(|e| e.to_string())
         })
