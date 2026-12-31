@@ -6,6 +6,7 @@ import type { UploadBatchSummary } from "../pages/UploadPage";
 import { getPlatformPalette, usePlatformTheme } from "../theme/platformTheme";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
 import {
+  openPreviewCardInEditor,
   previewCards,
   promotePreviewCardToPin,
   removePreviewCard,
@@ -251,11 +252,16 @@ function PreviewCardContent(props: {
     }
   }
 
+  function handleEdit() {
+    openPreviewCardInEditor(props.card.id);
+  }
+
   function handlePin() {
     promotePreviewCardToPin(props.card.id);
   }
 
   // Focused card shortcuts (Shottr parity)
+  cleanup(keymap.bind("e", handleEdit));
   cleanup(keymap.bind("mod+c", () => void handleCopy()));
   cleanup(keymap.bind("mod+s", () => void handleSave()));
   cleanup(keymap.bind("mod+u", () => void handleUpload()));
@@ -269,6 +275,10 @@ function PreviewCardContent(props: {
       onContextMenu={(e) => {
         void Menu.popup(
           [
+            {
+              label: "标注与打码编辑 (E)",
+              onSelect: handleEdit,
+            },
             {
               label: busy() === "upload" ? "上传中…" : "上传图床并复制链接",
               disabled: busy() !== null,
@@ -454,8 +464,14 @@ function PreviewCardContent(props: {
         }}
       >
         <PreviewActionIcon
+          icon="edit"
+          label="标注与打码编辑 (E)"
+          disabled={busy() !== null}
+          onPress={handleEdit}
+        />
+        <PreviewActionIcon
           icon={copiedFlash() ? "check" : "copy"}
-          label="复制图片 (⌘C)"
+          label="复制并关闭 (⌘C)"
           active={copiedFlash()}
           disabled={busy() !== null}
           onPress={() => void handleCopy()}

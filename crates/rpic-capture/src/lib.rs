@@ -8,19 +8,24 @@
 //! preview file so the UI overlay can render the frozen Retina screenshot instantaneously
 //! without shuffling megabytes of Base64 across IPC.
 
+pub mod annotate;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(target_os = "macos"))]
 mod fallback;
 
+pub use annotate::AnnotationOp;
+
 use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, ImageEncoder, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngDecoder, PngEncoder};
+use image::{ColorType, ImageDecoder, ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -416,6 +421,87 @@ pub fn save_pin_file_as(src_path: &Path, dest_path: &Path) -> Result<u64, Captur
         }
     }
     Ok(fs::copy(src_path, dest_path)?)
+}
+
+fn load_rgba_and_icc(src_path: &Path) -> Result<(RgbaImage, Option<Vec<u8>>), CaptureError> {
+    let bytes = fs::read(src_path)?;
+    let icc = PngDecoder::new(Cursor::new(&bytes))
+        .ok()
+        .and_then(|mut dec| dec.icc_profile().ok().flatten());
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| CaptureError::Encode(format!("解码截图失败: {e}")))?
+        .to_rgba8();
+    Ok((img, icc))
+}
+
+/// Renders annotations onto `src_path` and returns Display-P3-preserving PNG bytes + pixel size.
+pub fn render_annotated_png_bytes(
+    src_path: &Path,
+    ops: &[AnnotationOp],
+    redactions_only: bool,
+) -> Result<(Vec<u8>, u32, u32), CaptureError> {
+    let (mut rgba, icc) = load_rgba_and_icc(src_path)?;
+    if redactions_only {
+        annotate::apply_redactions_only(&mut rgba, ops);
+    } else {
+        annotate::apply_annotations(&mut rgba, ops);
+    }
+    let w = rgba.width();
+    let h = rgba.height();
+    let png = encode_rgba_png(&rgba, icc.as_deref(), redactions_only)?;
+    Ok((png, w, h))
+}
+
+/// Renders annotations onto `src_path` and writes the output PNG to `dest_path`
+/// (or a managed temp file in `rpic-capture` when `dest_path` is `None`).
+pub fn render_annotated_to_file(
+    src_path: &Path,
+    ops: &[AnnotationOp],
+    dest_path: Option<&Path>,
+    redactions_only: bool,
+) -> Result<CroppedFileResult, CaptureError> {
+    let (png, pixel_width, pixel_height) =
+        render_annotated_png_bytes(src_path, ops, redactions_only)?;
+
+    let out_path = match dest_path {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => {
+            let dir = capture_temp_dir()?;
+            let prefix = if redactions_only { "redact-preview" } else { "annotated" };
+            dir.join(format!("{prefix}-{}.png", Uuid::new_v4()))
+        }
+    };
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let byte_size = png.len();
+    fs::write(&out_path, png)?;
+
+    Ok(CroppedFileResult {
+        file_uri: path_to_file_uri(&out_path),
+        path: out_path.to_string_lossy().into_owned(),
+        pixel_width,
+        pixel_height,
+        logical_width: pixel_width as f64,
+        logical_height: pixel_height as f64,
+        byte_size,
+    })
+}
+
+/// Renders annotations onto `src_path` and copies the annotated RGBA bitmap to the system clipboard.
+pub fn render_annotated_to_clipboard(
+    src_path: &Path,
+    ops: &[AnnotationOp],
+) -> Result<(u32, u32), CaptureError> {
+    let (mut rgba, _icc) = load_rgba_and_icc(src_path)?;
+    annotate::apply_annotations(&mut rgba, ops);
+    let w = rgba.width();
+    let h = rgba.height();
+    copy_rgba_to_clipboard(&rgba)?;
+    Ok((w, h))
 }
 
 /// Safely removes a temporary pin PNG file only if it resides inside Rpic's temp capture dir.

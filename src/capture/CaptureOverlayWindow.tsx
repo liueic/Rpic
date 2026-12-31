@@ -28,6 +28,7 @@ import {
   addPinItem,
   addPreviewCard,
   closeCaptureSession,
+  openEditorWithItem,
   previewCards,
 } from "./captureState";
 import { computePreviewCardLayout } from "./CapturePreviewWindow";
@@ -298,7 +299,7 @@ function CaptureOverlayContent(props: {
   const loupeEnabled = signal(true);
   const loupeSample = signal<LoupeSample | null>(null);
   const hoverHandle = signal<HandleId | null>(null);
-  const busyAction = signal<"confirm" | "upload" | "copy" | "pin" | "save" | null>(null);
+  const busyAction = signal<"confirm" | "edit" | "upload" | "copy" | "pin" | "save" | null>(null);
   const toastMessage = signal<string | null>(null);
 
   let dragStart = { x: 0, y: 0 };
@@ -421,6 +422,38 @@ function CaptureOverlayContent(props: {
       closeCaptureSession();
     } catch (err) {
       showToast(`生成预览卡失败：${String(err).replace(/^Error:\s*/i, "")}`, 2600);
+    } finally {
+      busyAction.set(null);
+    }
+  }
+
+  async function handleEditSelection() {
+    const r = selection();
+    if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
+    busyAction.set("edit");
+    try {
+      const saved = await RpicApi.cropCaptureToFile(
+        s.sessionId,
+        r.x,
+        r.y,
+        r.width,
+        r.height,
+        ""
+      );
+      openEditorWithItem({
+        id: `ed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        path: saved.path,
+        fileUri: saved.fileUri,
+        pixelWidth: saved.pixelWidth,
+        pixelHeight: saved.pixelHeight,
+        logicalWidth: r.width,
+        logicalHeight: r.height,
+        originX: Math.round(s.x + r.x),
+        originY: Math.round(s.y + r.y),
+      });
+      closeCaptureSession();
+    } catch (err) {
+      showToast(`打开标注编辑器失败：${String(err).replace(/^Error:\s*/i, "")}`, 2600);
     } finally {
       busyAction.set(null);
     }
@@ -602,6 +635,11 @@ function CaptureOverlayContent(props: {
   cleanup(
     keymap.bind("p", () => {
       void handlePinSelection();
+    })
+  );
+  cleanup(
+    keymap.bind("e", () => {
+      void handleEditSelection();
     })
   );
   cleanup(
@@ -789,7 +827,7 @@ function CaptureOverlayContent(props: {
   const toolbarPlacement = () => {
     const r = selection();
     if (!r || mode() !== "selected") return null;
-    const barW = 446;
+    const barW = 512;
     const barH = 42;
     const gap = 10;
     const x = clamp(r.x + r.width - barW, 12, Math.max(12, s.width - barW - 12));
@@ -1049,6 +1087,28 @@ function CaptureOverlayContent(props: {
               <NativeIcon name="check" size={12.5} color="#FFFFFF" />
               <Text style={{ fontSize: 12, fontWeight: "600", color: "#FFFFFF", userSelect: "none" }}>
                 {busyAction() === "confirm" ? "生成中…" : "确认"}
+              </Text>
+            </Button>
+
+            <Button
+              accessibilityLabel="标注编辑"
+              disabled={busyAction() !== null}
+              onPress={() => void handleEditSelection()}
+              style={{
+                height: 28,
+                paddingHorizontal: 9,
+                borderRadius: 999,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                backgroundColor: "#F1F3F4",
+                cursor: "pointer",
+              }}
+              hoverStyle={{ backgroundColor: "#E4E7EB" }}
+            >
+              <NativeIcon name="edit" size={12.5} color="#3C4043" />
+              <Text style={{ fontSize: 12, fontWeight: "500", color: "#3C4043", userSelect: "none" }}>
+                标注
               </Text>
             </Button>
 

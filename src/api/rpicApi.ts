@@ -984,6 +984,46 @@ export const RpicApi = {
       return false;
     }
   },
+
+  async renderAnnotatedPreview(
+    srcPath: string,
+    ops: AnnotationOp[]
+  ): Promise<CroppedFileResult> {
+    const raw = await RpicEngine.renderAnnotatedPreview(srcPath, JSON.stringify(ops));
+    return JSON.parse(raw) as CroppedFileResult;
+  },
+
+  async exportAnnotatedToFile(
+    srcPath: string,
+    ops: AnnotationOp[],
+    destPath = ""
+  ): Promise<CroppedFileResult> {
+    const raw = await RpicEngine.exportAnnotatedToFile(srcPath, JSON.stringify(ops), destPath);
+    return JSON.parse(raw) as CroppedFileResult;
+  },
+
+  async exportAnnotatedToClipboard(
+    srcPath: string,
+    ops: AnnotationOp[]
+  ): Promise<{ pixelWidth: number; pixelHeight: number }> {
+    const raw = await RpicEngine.exportAnnotatedToClipboard(srcPath, JSON.stringify(ops));
+    return JSON.parse(raw) as { pixelWidth: number; pixelHeight: number };
+  },
+
+  async exportAnnotatedAndUpload(
+    srcPath: string,
+    ops: AnnotationOp[],
+    profileId: string,
+    linkFormat: LinkFormat
+  ): Promise<UploadOutcome> {
+    const raw = await RpicEngine.exportAnnotatedAndUpload(
+      srcPath,
+      JSON.stringify(ops),
+      profileId,
+      linkFormat
+    );
+    return JSON.parse(raw) as UploadOutcome;
+  },
 };
 
 export interface ScreenPermissionStatus {
@@ -1037,6 +1077,81 @@ export interface CroppedFileResult {
   logicalHeight: number;
   byteSize: number;
 }
+
+export type AnnotationOp =
+  | {
+      kind: "arrow";
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      color: string;
+      strokeWidth: number;
+    }
+  | {
+      kind: "rect";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color: string;
+      strokeWidth: number;
+      radius?: number;
+    }
+  | {
+      kind: "ellipse";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color: string;
+      strokeWidth: number;
+    }
+  | {
+      kind: "pen";
+      points: [number, number][];
+      color: string;
+      strokeWidth: number;
+    }
+  | {
+      kind: "highlighter";
+      points: [number, number][];
+      color: string;
+      strokeWidth: number;
+      opacity?: number;
+    }
+  | {
+      kind: "text";
+      x: number;
+      y: number;
+      text: string;
+      color: string;
+      fontSize: number;
+    }
+  | {
+      kind: "step";
+      x: number;
+      y: number;
+      number: number;
+      color: string;
+      radius?: number;
+    }
+  | {
+      kind: "pixelate";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      blockSize?: number;
+    }
+  | {
+      kind: "blur";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      radius?: number;
+    };
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";

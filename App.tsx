@@ -22,6 +22,7 @@ import { initSidebarPrefs, sidebarHidden, toggleSidebarHidden } from "./src/shel
 import { MiniDropWindow } from "./src/shell/MiniDropWindow";
 import { CaptureOverlayWindow } from "./src/capture/CaptureOverlayWindow";
 import { CapturePreviewWindowsHost } from "./src/capture/CapturePreviewWindow";
+import { AnnotationEditorWindow } from "./src/capture/AnnotationEditorWindow";
 import { PinWindowsHost } from "./src/capture/PinWindow";
 import { PermissionGuideWindow } from "./src/capture/PermissionGuideWindow";
 import { triggerScreenCapture } from "./src/capture/captureState";
@@ -789,6 +790,12 @@ function Root() {
         onUploaded={handleUploadComplete}
       />
       <CapturePreviewWindowsHost
+        activeProfileId={activeProfileId}
+        activeProfileName={activeProfileName}
+        settings={settings}
+        onUploaded={handleUploadComplete}
+      />
+      <AnnotationEditorWindow
         activeProfileId={activeProfileId}
         activeProfileName={activeProfileName}
         settings={settings}

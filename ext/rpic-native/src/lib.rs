@@ -1147,6 +1147,115 @@ impl RpicEngine {
     pub fn remove_pin_temp_file(path: String) -> bool {
         rpic_capture::remove_temp_pin_file(Path::new(&path))
     }
+
+    // ---- Annotation & Privacy Redaction Export (Phase 2) ----
+
+    /// Renders only privacy redactions (Mosaic / Blur) onto `src_path` into a fast temporary
+    /// preview PNG so the annotation editor displays real pixelation/blur live.
+    pub async fn render_annotated_preview(
+        src_path: String,
+        ops_json: String,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let ops: Vec<rpic_capture::AnnotationOp> =
+                serde_json::from_str(&ops_json).map_err(|e| format!("标注参数解析失败: {e}"))?;
+            let saved = rpic_capture::render_annotated_to_file(
+                Path::new(&src_path),
+                &ops,
+                None,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_string(&saved).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("渲染打码预览失败: {e}"))?
+    }
+
+    /// Renders all annotations + privacy redactions onto `src_path` and saves to `dest_path`
+    /// (or a managed temp pin file when `dest_path` is empty).
+    pub async fn export_annotated_to_file(
+        src_path: String,
+        ops_json: String,
+        dest_path: String,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let ops: Vec<rpic_capture::AnnotationOp> =
+                serde_json::from_str(&ops_json).map_err(|e| format!("标注参数解析失败: {e}"))?;
+            let dest = if dest_path.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(&dest_path))
+            };
+            let saved = rpic_capture::render_annotated_to_file(
+                Path::new(&src_path),
+                &ops,
+                dest,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_string(&saved).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("导出标注图片失败: {e}"))?
+    }
+
+    /// Renders all annotations + privacy redactions and copies the result to the system clipboard.
+    pub async fn export_annotated_to_clipboard(
+        src_path: String,
+        ops_json: String,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let ops: Vec<rpic_capture::AnnotationOp> =
+                serde_json::from_str(&ops_json).map_err(|e| format!("标注参数解析失败: {e}"))?;
+            let (w, h) =
+                rpic_capture::render_annotated_to_clipboard(Path::new(&src_path), &ops)
+                    .map_err(|e| e.to_string())?;
+            Ok(format!("{{\"pixelWidth\":{w},\"pixelHeight\":{h}}}"))
+        })
+        .await
+        .map_err(|e| format!("复制标注图片失败: {e}"))?
+    }
+
+    /// Renders all annotations + privacy redactions and uploads straight through Rpic's
+    /// compression + storage + Gallery pipeline.
+    pub async fn export_annotated_and_upload(
+        src_path: String,
+        ops_json: String,
+        profile_id: String,
+        link_format: String,
+    ) -> Result<String, String> {
+        let (png_bytes, pw, ph) = blocking(move || {
+            let ops: Vec<rpic_capture::AnnotationOp> =
+                serde_json::from_str(&ops_json).map_err(|e| format!("标注参数解析失败: {e}"))?;
+            rpic_capture::render_annotated_png_bytes(Path::new(&src_path), &ops, false)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("合成标注图片失败: {e}"))??;
+
+        let core = shared_core()?;
+        let pid = if profile_id.trim().is_empty() {
+            None
+        } else {
+            Some(profile_id.as_str())
+        };
+        let fmt = if link_format.trim().is_empty() {
+            None
+        } else {
+            Some(link_format.as_str())
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let original_name = format!("annotated-{now_secs}-{pw}x{ph}.png");
+        let outcome = core
+            .upload_bytes(png_bytes, &original_name, pid, fmt)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&outcome).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

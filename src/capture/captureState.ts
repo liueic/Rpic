@@ -35,11 +35,24 @@ export interface PreviewCardItem {
   createdAt: number;
 }
 
+export interface EditorItem {
+  id: string;
+  path: string;
+  fileUri: string;
+  pixelWidth: number;
+  pixelHeight: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  originX: number;
+  originY: number;
+}
+
 export const activeCapture = signal<CapturedDisplay | null>(null);
 export const captureStarting = signal(false);
 export const permissionGuide = signal<ScreenPermissionStatus | null>(null);
 export const previewCards = signal<PreviewCardItem[]>([]);
 export const pinnedItems = signal<PinItem[]>([]);
+export const activeEditor = signal<EditorItem | null>(null);
 
 export function closeCaptureSession() {
   const cur = activeCapture();
@@ -82,6 +95,46 @@ export function promotePreviewCardToPin(id: string) {
     originY: card.selectionOriginY,
     createdAt: Date.now(),
   });
+}
+
+export function openPreviewCardInEditor(id: string) {
+  const card = previewCards().find((c) => c.id === id);
+  if (!card) return;
+  // Close any previous editor temp file cleanly
+  const prev = activeEditor();
+  if (prev && prev.path !== card.path) {
+    RpicApi.removePinTempFile(prev.path);
+  }
+  removePreviewCard(id, true);
+  activeEditor.set({
+    id: `ed-${card.id}`,
+    path: card.path,
+    fileUri: card.fileUri,
+    pixelWidth: card.pixelWidth,
+    pixelHeight: card.pixelHeight,
+    logicalWidth: card.logicalWidth,
+    logicalHeight: card.logicalHeight,
+    originX: card.selectionOriginX,
+    originY: card.selectionOriginY,
+  });
+}
+
+export function openEditorWithItem(item: EditorItem) {
+  const prev = activeEditor();
+  if (prev && prev.path !== item.path) {
+    RpicApi.removePinTempFile(prev.path);
+  }
+  activeEditor.set(item);
+}
+
+export function closeActiveEditor(keepFile = false) {
+  const cur = activeEditor();
+  if (cur) {
+    activeEditor.set(null);
+    if (!keepFile && cur.path) {
+      RpicApi.removePinTempFile(cur.path);
+    }
+  }
 }
 
 export function addPinItem(pin: PinItem) {

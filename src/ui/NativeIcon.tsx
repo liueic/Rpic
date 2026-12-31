@@ -49,7 +49,17 @@ export type NativeIconName =
   | "capture"
   | "pin"
   | "eyedropper"
-  | "shield";
+  | "shield"
+  | "arrow"
+  | "rect"
+  | "ellipse"
+  | "highlighter"
+  | "text"
+  | "step"
+  | "mosaic"
+  | "blur"
+  | "undo"
+  | "redo";
 
 /**
  * Windows 11 Segoe Fluent Icons codepoints (falls back cleanly to Segoe MDL2 Assets on Windows 10).
@@ -93,6 +103,16 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   pin: "\uE718",
   eyedropper: "\uEF3C",
   shield: "\uEA18",
+  arrow: "\uE72A",
+  rect: "\uE739",
+  ellipse: "\uEA3A",
+  highlighter: "\uE7E6",
+  text: "\uE8D2",
+  step: "\uF146",
+  mosaic: "\uF0E2",
+  blur: "\uE790",
+  undo: "\uE7A7",
+  redo: "\uE7A6",
 };
 
 /**
@@ -138,6 +158,16 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   pin: "pin",
   eyedropper: "eyedropper",
   shield: "lock.shield",
+  arrow: "arrow.up.right",
+  rect: "rectangle",
+  ellipse: "circle",
+  highlighter: "highlighter",
+  text: "textformat",
+  step: "1.circle",
+  mosaic: "square.grid.3x3",
+  blur: "drop.halffull",
+  undo: "arrow.uturn.backward",
+  redo: "arrow.uturn.forward",
 };
 
 /**
@@ -183,6 +213,16 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/>',
   eyedropper: '<path d="M19 5l-3-3-3 3 3 3 3-3z"/><path d="M13 5L4 14v4h4l9-9"/><line x1="3" y1="21" x2="7" y2="17"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  arrow: '<line x1="5" y1="19" x2="19" y2="5"/><polyline points="10 5 19 5 19 14"/>',
+  rect: '<rect x="4" y="5" width="16" height="14" rx="2.5"/>',
+  ellipse: '<ellipse cx="12" cy="12" rx="8.5" ry="6.5"/>',
+  highlighter: '<path d="M15 4l5 5-9 9H6v-5l9-9z"/><line x1="4" y1="20" x2="20" y2="20"/>',
+  text: '<polyline points="4 7 4 4 20 4 20 7"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="8" y1="20" x2="16" y2="20"/>',
+  step: '<circle cx="12" cy="12" r="9"/><path d="M11 9l1.5-1.5V16"/>',
+  mosaic: '<rect x="4" y="4" width="6" height="6"/><rect x="14" y="4" width="6" height="6"/><rect x="4" y="14" width="6" height="6"/><rect x="14" y="14" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/>',
+  blur: '<path d="M12 3s6 6.8 6 11a6 6 0 11-12 0c0-4.2 6-11 6-11z"/>',
+  undo: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 00-4-4H4"/>',
+  redo: '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 014-4h12"/>',
 };
 
 const resolvedUriCache = new Map<string, string>();
