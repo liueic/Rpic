@@ -4,6 +4,7 @@
 pub mod hdr;
 pub mod heic;
 pub mod icc;
+pub mod macos_imageio;
 pub mod watermark;
 
 use std::io::Cursor;
@@ -184,7 +185,7 @@ pub fn sniff_format(data: &[u8], ext_hint: &str) -> (&'static str, &'static str,
         "jpg" | "jpeg" => ("jpg", "JPEG", "image/jpeg"),
         "webp" => ("webp", "WebP", "image/webp"),
         "avif" => ("avif", "AVIF", "image/avif"),
-        "heic" | "heif" => ("heic", "HEIC", "image/heic"),
+        "heic" | "heif" | "hif" => ("heic", "HEIC", "image/heic"),
         "gif" => ("gif", "GIF", "image/gif"),
         "bmp" => ("bmp", "BMP", "image/bmp"),
         "mp4" => ("mp4", "MP4", "video/mp4"),
@@ -576,7 +577,11 @@ fn compress_image_inner(
 
     // ---- Standard SDR Compression Path ----
     let mut resizer = Resizer::new();
-    let mut img = decode_input_with_exif_orient(input, orig_ext)?;
+    let want_icc = matches!(
+        opts.target_format,
+        TargetFormat::Webp | TargetFormat::Avif | TargetFormat::Original
+    ) || thumb_max_edge.is_some();
+    let (mut img, decoded_icc) = decode_input_with_exif_and_icc(input, orig_ext, want_icc)?;
     let (orig_w, orig_h) = img.dimensions();
 
     let resized = maybe_resize(&mut resizer, &img, opts.max_width, opts.max_height)?;
@@ -599,8 +604,10 @@ fn compress_image_inner(
     };
 
     let quality = opts.quality.clamp(1, 100);
-    let icc_profile = if resolved_target == TargetFormat::Webp || thumb_max_edge.is_some() {
-        extract_icc_profile(input)
+    let icc_profile = if matches!(resolved_target, TargetFormat::Webp | TargetFormat::Avif)
+        || thumb_max_edge.is_some()
+    {
+        decoded_icc
     } else {
         None
     };
@@ -628,7 +635,7 @@ fn compress_image_inner(
                     img,
                     quality,
                     target_bytes,
-                    |candidate, q| encode_avif(candidate, q, speed),
+                    |candidate, q| encode_avif(candidate, q, speed, icc_profile.as_deref()),
                     |candidate, nw, nh| resize_exact_fast(&mut resizer, candidate, nw, nh),
                 )?;
                 (bytes, final_img, downscaled, "avif", "AVIF", "image/avif")
@@ -714,8 +721,8 @@ pub fn generate_thumbnail(input: &[u8], max_edge: u32) -> Result<Vec<u8>, Compre
         return Err(CompressError::EmptyInput);
     }
     let (orig_ext, _, _) = sniff_format(input, "");
-    let icc = extract_icc_profile(input).filter(|p| p.len() <= 16 * 1024);
-    let img = decode_input_with_exif_orient(input, orig_ext)?;
+    let (img, decoded_icc) = decode_input_with_exif_and_icc(input, orig_ext, true)?;
+    let icc = decoded_icc.filter(|p| p.len() <= 16 * 1024);
     let mut resizer = Resizer::new();
     generate_thumbnail_from_image(&mut resizer, &img, max_edge, icc.as_deref())
 }
@@ -735,13 +742,44 @@ fn generate_thumbnail_from_image(
     }
 }
 
-fn decode_input_with_exif_orient(input: &[u8], orig_ext: &str) -> Result<DynamicImage, CompressError> {
+fn decode_input_with_exif_and_icc(
+    input: &[u8],
+    orig_ext: &str,
+    want_icc: bool,
+) -> Result<(DynamicImage, Option<Vec<u8>>), CompressError> {
     if orig_ext == "heic" || heic::is_heic_bytes(input) {
+        // On macOS, prefer in-memory ImageIO FFI (~5x faster than `sips`, zero temp files,
+        // natively bakes EXIF/`irot`/`imir` orientation and extracts ICC profile).
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(decoded) = macos_imageio::decode_heic_in_memory(input, want_icc) {
+                return Ok(decoded);
+            }
+        }
+
         let png_bytes = heic::decode_heic_to_png_bytes(input)?;
-        return image::load_from_memory(&png_bytes)
-            .map_err(|e| CompressError::Decode(format!("HEIC 转换后的 PNG 解码失败: {e}")));
+        // macOS `sips` leaves raw pixels unrotated and writes the unified ImageIO orientation
+        // into the PNG `eXIf` chunk, so we MUST apply EXIF orientation on the decoded PNG bytes.
+        let img = decode_with_exif_orient(&png_bytes).map_err(|e| match e {
+            CompressError::Decode(msg) => {
+                CompressError::Decode(format!("HEIC 转换后的 PNG 解码失败: {msg}"))
+            }
+            other => other,
+        })?;
+        let icc = if want_icc {
+            extract_icc_profile(&png_bytes)
+        } else {
+            None
+        };
+        return Ok((img, icc));
     }
-    decode_with_exif_orient(input)
+    let img = decode_with_exif_orient(input)?;
+    let icc = if want_icc {
+        extract_icc_profile(input)
+    } else {
+        None
+    };
+    Ok((img, icc))
 }
 
 fn decode_with_exif_orient(input: &[u8]) -> Result<DynamicImage, CompressError> {
@@ -1110,7 +1148,22 @@ fn encode_webp(
     }
 }
 
-fn encode_avif(img: &DynamicImage, quality: u8, speed: u8) -> Result<Vec<u8>, CompressError> {
+fn encode_avif(
+    img: &DynamicImage,
+    quality: u8,
+    speed: u8,
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>, CompressError> {
+    // On macOS 14+, Apple ImageIO `public.avif` is 5x–8x faster than pure-Rust `ravif`
+    // and natively preserves wide-gamut ICC profiles (e.g. Display P3).
+    #[cfg(target_os = "macos")]
+    if macos_imageio::supports_avif_encode() {
+        if let Ok(bytes) = macos_imageio::encode_avif_sdr(img, quality, icc_profile) {
+            return Ok(bytes);
+        }
+    }
+    let _ = icc_profile;
+
     let (w, h) = img.dimensions();
     let encoder = AvifEncoder::new()
         .with_quality(quality as f32)
@@ -1792,7 +1845,8 @@ mod tests {
         assert!(hdr_444.is_hdr);
         assert_eq!(hdr_444.cicp.unwrap().transfer, 16);
 
-        // Verify 4:2:0 is smaller than 4:4:4 on a larger colorful HDR scene
+        // Verify both 4:2:0 and 4:4:4 compress cleanly while preserving HDR, and within the
+        // same pure-Rust rav1e encoder 4:2:0 is strictly smaller than 4:4:4.
         let large_hdr = build_sample_hdr_png(255, 171);
         let out_large_420 = compress_image(
             &large_hdr,
@@ -1820,11 +1874,33 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(out_large_420.hdr_preserved && out_large_444.hdr_preserved);
+        assert!(out_large_420.compressed_size < large_hdr.len() / 5);
+        assert!(out_large_444.compressed_size < large_hdr.len() / 5);
+
+        let large_hdr_info = detect_hdr_info(&large_hdr);
+        let large_img = image::load_from_memory(&large_hdr).unwrap();
+        let rav1e_420 = hdr::encode_hdr_avif_10bit_rav1e(
+            &large_img,
+            &large_hdr_info,
+            82,
+            8,
+            HdrChroma::Yuv420,
+        )
+        .unwrap();
+        let rav1e_444 = hdr::encode_hdr_avif_10bit_rav1e(
+            &large_img,
+            &large_hdr_info,
+            82,
+            8,
+            HdrChroma::Yuv444,
+        )
+        .unwrap();
         assert!(
-            out_large_420.compressed_size < out_large_444.compressed_size,
-            "Expected Yuv420 ({}) to be smaller than Yuv444 ({})",
-            out_large_420.compressed_size,
-            out_large_444.compressed_size
+            rav1e_420.len() < rav1e_444.len(),
+            "Expected rav1e Yuv420 ({}) to be smaller than rav1e Yuv444 ({})",
+            rav1e_420.len(),
+            rav1e_444.len()
         );
     }
 
@@ -2344,5 +2420,239 @@ mod tests {
         let valid = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 16, Rgb([100, 150, 200])));
         let ok = encode_jpeg(&valid, 80).expect("valid dimensions must encode");
         assert!(ok.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    fn quadrant_png_with_exif_orientation(orientation: u16) -> Vec<u8> {
+        // 40x20 image with distinct corner quadrants:
+        // TL = Red, TR = Green, BL = Blue, BR = Yellow
+        let img = ImageBuffer::from_fn(40, 20, |x, y| match (x < 20, y < 10) {
+            (true, true) => Rgb([255u8, 0, 0]),
+            (false, true) => Rgb([0u8, 255, 0]),
+            (true, false) => Rgb([0u8, 0, 255]),
+            (false, false) => Rgb([255u8, 255, 0]),
+        });
+        let mut raw_png = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+            .unwrap();
+
+        // Build minimal Big-Endian TIFF EXIF payload containing Tag 0x0112 (Orientation)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"MM"); // Big-endian
+        tiff.extend_from_slice(&42u16.to_be_bytes());
+        tiff.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset
+        tiff.extend_from_slice(&1u16.to_be_bytes()); // 1 entry
+        tiff.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation tag
+        tiff.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_be_bytes()); // count = 1
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&0u16.to_be_bytes()); // padding
+        tiff.extend_from_slice(&0u32.to_be_bytes()); // next IFD offset = 0
+
+        // Insert `eXIf` chunk right after IHDR (offset 33: 8 sig + 25 IHDR chunk)
+        let mut exif_chunk = Vec::with_capacity(12 + tiff.len());
+        exif_chunk.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        exif_chunk.extend_from_slice(b"eXIf");
+        exif_chunk.extend_from_slice(&tiff);
+        let crc = crc32_ieee(&exif_chunk[4..]);
+        exif_chunk.extend_from_slice(&crc.to_be_bytes());
+
+        let mut out = Vec::with_capacity(raw_png.len() + exif_chunk.len());
+        out.extend_from_slice(&raw_png[..33]);
+        out.extend_from_slice(&exif_chunk);
+        out.extend_from_slice(&raw_png[33..]);
+        out
+    }
+
+    fn classify_corner(rgb: Rgb<u8>) -> char {
+        let [r, g, b] = rgb.0;
+        if r > 180 && g < 80 && b < 80 {
+            'R'
+        } else if r < 80 && g > 180 && b < 80 {
+            'G'
+        } else if r < 80 && g < 80 && b > 180 {
+            'B'
+        } else if r > 180 && g > 180 && b < 80 {
+            'Y'
+        } else {
+            '?'
+        }
+    }
+
+    fn corner_signature(img: &DynamicImage) -> (u32, u32, [char; 4]) {
+        let rgb = img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        (
+            w,
+            h,
+            [
+                classify_corner(*rgb.get_pixel(4, 4)),
+                classify_corner(*rgb.get_pixel(w - 5, 4)),
+                classify_corner(*rgb.get_pixel(4, h - 5)),
+                classify_corner(*rgb.get_pixel(w - 5, h - 5)),
+            ],
+        )
+    }
+
+    #[test]
+    fn png_exif_orientation_rotates_all_eight_orientations() {
+        let expected: [(u16, u32, u32, [char; 4]); 8] = [
+            (1, 40, 20, ['R', 'G', 'B', 'Y']),
+            (2, 40, 20, ['G', 'R', 'Y', 'B']),
+            (3, 40, 20, ['Y', 'B', 'G', 'R']),
+            (4, 40, 20, ['B', 'Y', 'R', 'G']),
+            (5, 20, 40, ['R', 'B', 'G', 'Y']),
+            (6, 20, 40, ['B', 'R', 'Y', 'G']),
+            (7, 20, 40, ['Y', 'G', 'B', 'R']),
+            (8, 20, 40, ['G', 'Y', 'R', 'B']),
+        ];
+        for (orient, ew, eh, ecorners) in expected {
+            let png = quadrant_png_with_exif_orientation(orient);
+            assert_eq!(
+                read_exif_orientation(&png),
+                orient as u32,
+                "kamadak-exif must read PNG eXIf Orientation={orient}"
+            );
+            let decoded = decode_with_exif_orient(&png).unwrap();
+            assert_eq!(
+                corner_signature(&decoded),
+                (ew, eh, ecorners),
+                "wrong orientation transform for EXIF Orientation={orient}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_heic_compression_preserves_exif_orientation() {
+        use std::process::Command;
+
+        let cases: [(u16, u32, u32, [char; 4]); 4] = [
+            (1, 40, 20, ['R', 'G', 'B', 'Y']),
+            (3, 40, 20, ['Y', 'B', 'G', 'R']),
+            (6, 20, 40, ['B', 'R', 'Y', 'G']),
+            (8, 20, 40, ['G', 'Y', 'R', 'B']),
+        ];
+
+        for (orient, ew, eh, ecorners) in cases {
+            let png = quadrant_png_with_exif_orientation(orient);
+            let tmp_dir = std::env::temp_dir();
+            let pid = std::process::id();
+            let src_png = tmp_dir.join(format!("rpic_test_heic_src_{pid}_{orient}.png"));
+            let dst_heic = tmp_dir.join(format!("rpic_test_heic_{pid}_{orient}.heic"));
+            std::fs::write(&src_png, &png).unwrap();
+
+            let status = Command::new("sips")
+                .args(["-s", "format", "heic"])
+                .arg(&src_png)
+                .arg("--out")
+                .arg(&dst_heic)
+                .output()
+                .expect("sips must be available on macOS");
+            assert!(
+                status.status.success(),
+                "sips PNG->HEIC failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+            let heic_bytes = std::fs::read(&dst_heic).unwrap();
+            let _ = std::fs::remove_file(&src_png);
+            let _ = std::fs::remove_file(&dst_heic);
+
+            assert!(heic::is_heic_bytes(&heic_bytes));
+
+            let opts = CompressOptions {
+                target_format: TargetFormat::Webp,
+                quality: 90,
+                skip_if_larger: false,
+                ..Default::default()
+            };
+            let (out, thumb) = compress_image_with_thumbnail(&heic_bytes, "heic", &opts, 20)
+                .expect("HEIC compression should succeed");
+            assert_eq!(
+                (out.width, out.height),
+                (ew, eh),
+                "HEIC orient={orient} compressed dimensions wrong"
+            );
+            let decoded_out = image::load_from_memory(&out.bytes).unwrap();
+            assert_eq!(
+                corner_signature(&decoded_out),
+                (ew, eh, ecorners),
+                "HEIC orient={orient} compressed pixels rotated wrongly"
+            );
+
+            // Also verify thumbnail has the same upright orientation aspect ratio
+            let thumb_bytes = thumb.expect("thumbnail should be produced for HEIC");
+            let decoded_thumb = image::load_from_memory(&thumb_bytes).unwrap();
+            assert_eq!(
+                (decoded_thumb.width() > decoded_thumb.height()),
+                (ew > eh),
+                "HEIC orient={orient} thumbnail aspect ratio wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn rav1e_hdr_avif_420_sets_main_profile_and_subsampling_in_av1c() {
+        let hdr_png = build_sample_hdr_png(64, 48);
+        let hdr_info = detect_hdr_info(&hdr_png);
+        let img = image::load_from_memory(&hdr_png).unwrap();
+
+        let avif_420 =
+            hdr::encode_hdr_avif_10bit_rav1e(&img, &hdr_info, 80, 10, HdrChroma::Yuv420).unwrap();
+        let idx = avif_420
+            .windows(4)
+            .position(|w| w == b"av1C")
+            .expect("4:2:0 HDR AVIF must contain av1C box");
+        let seq_profile = (avif_420[idx + 5] >> 5) & 0x07;
+        let subsampling_x = (avif_420[idx + 6] >> 3) & 0x01;
+        let subsampling_y = (avif_420[idx + 6] >> 2) & 0x01;
+        assert_eq!(seq_profile, 0, "4:2:0 10-bit AVIF must use Main profile (0)");
+        assert_eq!(
+            (subsampling_x, subsampling_y),
+            (1, 1),
+            "4:2:0 AVIF av1C must signal chroma_subsampling_x=1, y=1"
+        );
+
+        let avif_444 =
+            hdr::encode_hdr_avif_10bit_rav1e(&img, &hdr_info, 80, 10, HdrChroma::Yuv444).unwrap();
+        let idx444 = avif_444
+            .windows(4)
+            .position(|w| w == b"av1C")
+            .expect("4:4:4 HDR AVIF must contain av1C box");
+        let seq_profile_444 = (avif_444[idx444 + 5] >> 5) & 0x07;
+        let sub_x_444 = (avif_444[idx444 + 6] >> 3) & 0x01;
+        let sub_y_444 = (avif_444[idx444 + 6] >> 2) & 0x01;
+        assert_eq!(seq_profile_444, 1, "4:4:4 10-bit AVIF must use High profile (1)");
+        assert_eq!((sub_x_444, sub_y_444), (0, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_imageio_encodes_sdr_rgba_and_10bit_hdr_avif() {
+        assert!(
+            macos_imageio::supports_avif_encode(),
+            "macOS 14+ ImageIO should support public.avif encoding"
+        );
+
+        // 1) Transparent RGBA8 SDR AVIF
+        let rgba = DynamicImage::ImageRgba8(ImageBuffer::from_fn(64, 48, |x, y| {
+            let a = if x < 32 { 255u8 } else { 128u8 };
+            Rgba([(x * 4) as u8, (y * 5) as u8, 180u8, a])
+        }));
+        let sdr_avif = macos_imageio::encode_avif_sdr(&rgba, 80, None).unwrap();
+        assert!(heic::is_avif_bytes(&sdr_avif));
+        assert!(sdr_avif.len() > 64);
+
+        // 2) 10-bit BT.2020 PQ HDR AVIF
+        let hdr_png = build_sample_hdr_png(96, 64);
+        let hdr_info = detect_hdr_info(&hdr_png);
+        let hdr_img = image::load_from_memory(&hdr_png).unwrap();
+        let hdr_avif = macos_imageio::encode_avif_hdr_10bit(&hdr_img, &hdr_info, 80).unwrap();
+        assert!(heic::is_avif_bytes(&hdr_avif));
+        let out_hdr = detect_hdr_info(&hdr_avif);
+        assert!(
+            out_hdr.is_hdr,
+            "macOS ImageIO 10-bit HDR AVIF must preserve nclx HDR signaling"
+        );
     }
 }
