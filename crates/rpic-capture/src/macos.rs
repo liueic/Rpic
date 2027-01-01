@@ -25,7 +25,10 @@ use objc2_core_graphics::{
     CGImage, CGImageAlphaInfo, CGMainDisplayID, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
 };
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSURL,
+};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
     SCWindow,
@@ -64,6 +67,29 @@ pub fn request_screen_permission() -> bool {
         return true;
     }
     CGRequestScreenCaptureAccess()
+}
+
+/// Clears stale macOS TCC ScreenCapture records for the app bundle via Apple's
+/// `/usr/bin/tccutil reset ScreenCapture <bundle_id>` so users upgrading an ad-hoc
+/// signed build can cleanly re-grant permission in System Settings.
+pub fn reset_screen_permission_cache() -> Result<(), CaptureError> {
+    let bundle_id = NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dev.rpic.app".to_owned());
+    let status = std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", "ScreenCapture", &bundle_id])
+        .status()
+        .map_err(|e| CaptureError::Backend(format!("执行 tccutil 失败: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CaptureError::Backend(format!(
+            "重置旧版录屏权限缓存失败 (exit {:?})",
+            status.code()
+        )))
+    }
 }
 
 /// Captures the display under the pointer (or primary), or a specific online display when

@@ -22,7 +22,26 @@ function PermissionGuideContent(props: {
     if (props.status.settingsUrl) {
       void openUrl(props.status.settingsUrl);
     }
-    recheckMessage.set("已在系统设置中打开「录屏与系统录音」，勾选 Rpic 后点击下方重新检测。");
+    recheckMessage.set(
+      "已打开「录屏与系统录音」：首次使用直接开启 Rpic；若是升级新版后无效，请先选中 Rpic 点左下角「−」删除，再点「+」重新添加并重启 Rpic。"
+    );
+  }
+
+  function handleResetStaleCache() {
+    const res = RpicApi.resetScreenPermissionCache();
+    if (!res.ok) {
+      recheckMessage.set(
+        `自动重置失败（${res.error ?? "未知错误"}），请手动在系统设置中选中 Rpic 点左下角「−」删除后再用「+」添加。`
+      );
+      return;
+    }
+    RpicApi.requestScreenPermission();
+    if (props.status.settingsUrl) {
+      void openUrl(props.status.settingsUrl);
+    }
+    recheckMessage.set(
+      "已清除旧版签名记录并打开系统设置：请在「录屏与系统录音」中勾选或点「+」添加 Rpic，随后重启应用即可生效。"
+    );
   }
 
   function handleRecheck() {
@@ -35,7 +54,7 @@ function PermissionGuideContent(props: {
       return;
     }
     recheckMessage.set(
-      "系统尚未报告已授权：若刚刚更新过 Rpic，请先取消勾选再重新开启 Rpic，必要时重启应用。"
+      "系统仍未授权：若刚更新过 Rpic，请点「清除旧版记录」（或在系统设置中选中 Rpic 点左下角「−」删掉后用「+」重加），再重启 Rpic。"
     );
   }
 
@@ -70,7 +89,7 @@ function PermissionGuideContent(props: {
               需要「屏幕录制」权限
             </Text>
             <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
-              用于冻结屏幕、吸附窗口与精准取色（完全本地处理，不上传隐私）
+              用于冻结屏幕、吸附窗口、像素标尺与本地 OCR（完全离线，不上传隐私）
             </Text>
           </View>
         </View>
@@ -93,10 +112,10 @@ function PermissionGuideContent(props: {
                 backgroundColor: "#F1F3F4",
               }}
             >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#3C4043" }}>步骤 1</Text>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: "#3C4043" }}>首次授权</Text>
             </View>
             <Text style={{ flex: 1, fontSize: 13, lineHeight: 19, color: token("foreground") }}>
-              点击下方按钮直达「系统设置 → 隐私与安全性 → 录屏与系统录音」，找到并开启 Rpic。
+              点击「打开系统设置」前往「隐私与安全性 → 录屏与系统录音」，开启 Rpic 开关后重启应用。
             </Text>
           </View>
 
@@ -109,10 +128,10 @@ function PermissionGuideContent(props: {
                 backgroundColor: "#F1F3F4",
               }}
             >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: "#3C4043" }}>步骤 2</Text>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: "#3C4043" }}>更新失效</Text>
             </View>
             <Text style={{ flex: 1, fontSize: 13, lineHeight: 19, color: token("foreground") }}>
-              若刚升级过 Rpic 版本但开关已勾选，请先关闭再重新开启开关（自签名更新后 macOS 会重置授权签名）。
+              升级版本后若开关已勾选仍无法截图，仅拨动开关不会刷新签名哈希。请先点「清除旧版记录」（或选中 Rpic 点左下角「−」彻底移除），再点「+」重新添加 Rpic 并重启。
             </Text>
           </View>
         </View>
@@ -139,40 +158,50 @@ function PermissionGuideContent(props: {
         style={{
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "flex-end",
+          justifyContent: "space-between",
           gap: 8,
           paddingTop: 12,
           borderTopWidth: 0.5,
           borderTopColor: token("border"),
         }}
       >
-        <Button
-          accessibilityLabel="暂不授权"
-          onPress={dismissPermissionGuide}
-          style={{
-            height: 32,
-            paddingHorizontal: 14,
-            borderRadius: 999,
-            alignItems: "center",
-            justifyContent: "center",
-            cursor: "pointer",
-          }}
-          hoverStyle={{ backgroundColor: "rgba(0, 0, 0, 0.05)" }}
-        >
-          <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>稍后再说</Text>
-        </Button>
+        <If when={props.status.platform === "macos"} else={<View />}>
+          <NativeButton
+            variant="standard"
+            label="清除旧版记录"
+            onPress={handleResetStaleCache}
+          />
+        </If>
 
-        <NativeButton
-          variant="standard"
-          label="重新检测"
-          onPress={handleRecheck}
-        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Button
+            accessibilityLabel="暂不授权"
+            onPress={dismissPermissionGuide}
+            style={{
+              height: 32,
+              paddingHorizontal: 12,
+              borderRadius: 999,
+              alignItems: "center",
+              justifyContent: "center",
+              cursor: "pointer",
+            }}
+            hoverStyle={{ backgroundColor: "rgba(0, 0, 0, 0.05)" }}
+          >
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>稍后再说</Text>
+          </Button>
 
-        <NativeButton
-          variant="accent"
-          label="打开系统设置"
-          onPress={handleOpenSystemSettings}
-        />
+          <NativeButton
+            variant="standard"
+            label="重新检测"
+            onPress={handleRecheck}
+          />
+
+          <NativeButton
+            variant="accent"
+            label="打开系统设置"
+            onPress={handleOpenSystemSettings}
+          />
+        </View>
       </View>
     </View>
   );
@@ -186,8 +215,8 @@ export function PermissionGuideWindow(props: { enableNotifications: () => boolea
           id="rpic-capture-permission"
           title="屏幕录制权限引导"
           kind="dialog"
-          defaultSize={{ width: 480, height: 320 }}
-          minSize={{ width: 440, height: 290 }}
+          defaultSize={{ width: 520, height: 356 }}
+          minSize={{ width: 480, height: 330 }}
           defaultPosition="center"
           resizable={false}
           closeOnPress

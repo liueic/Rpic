@@ -440,6 +440,7 @@ function CaptureOverlayContent(props: {
   const selection = signal<Rect | null>(null);
   const hoveredWin = signal<WindowRect | null>(null);
   const cursor = signal<{ x: number; y: number } | null>(null);
+  const frameReady = signal(false);
   const loupeEnabled = signal(true);
   const loupeSample = signal<LoupeSample | null>(null);
   const rulerActive = signal(false);
@@ -459,8 +460,13 @@ function CaptureOverlayContent(props: {
   let lastRulerKey = "";
   let preRulerLoupeEnabled = true;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  // Safety fallback in case an already-cached image or headless runner skips onLoad
+  const frameReadyFallbackTimer = setTimeout(() => {
+    frameReady.set(true);
+  }, 240);
 
   cleanup(() => {
+    clearTimeout(frameReadyFallbackTimer);
     if (toastTimer !== null) {
       clearTimeout(toastTimer);
       toastTimer = null;
@@ -1209,6 +1215,7 @@ function CaptureOverlayContent(props: {
 
   function drawOverlay(cx: CanvasRenderingContext2D, size: CanvasSize) {
     cx.clearRect(0, 0, size.width, size.height);
+    if (!frameReady()) return;
 
     const curMode = mode();
     const sel = selection();
@@ -1347,12 +1354,14 @@ function CaptureOverlayContent(props: {
         width: s.width,
         height: s.height,
         overflow: "hidden",
-        backgroundColor: "#000000",
+        backgroundColor: "transparent",
       }}
     >
-      {/* Frozen native Retina frame */}
+      {/* Frozen native Retina frame — fadeDuration={0} + transparent root prevents any black flash while decoding */}
       <Image
         src={s.previewUri}
+        fadeDuration={0}
+        onLoad={() => frameReady.set(true)}
         style={{
           position: "absolute",
           left: 0,
@@ -1387,7 +1396,7 @@ function CaptureOverlayContent(props: {
       />
 
       {/* Bottom micro hint pill while hovering before selection */}
-      <If when={mode() === "hover"}>
+      <If when={frameReady() && mode() === "hover"}>
         <View
           style={{
             position: "absolute",

@@ -1011,6 +1011,12 @@ impl RpicEngine {
         rpic_capture::request_screen_permission()
     }
 
+    /// Resets stale macOS TCC ScreenCapture entries for this app bundle so upgraded
+    /// ad-hoc signed builds can cleanly re-grant permission in System Settings.
+    pub fn reset_screen_permission_cache() -> Result<(), String> {
+        rpic_capture::reset_screen_permission_cache().map_err(|e| e.to_string())
+    }
+
     /// Captures the display currently containing the cursor into an in-memory session and
     /// writes a fast temporary preview PNG for instant frozen-overlay rendering.
     pub async fn start_capture_session() -> Result<String, String> {

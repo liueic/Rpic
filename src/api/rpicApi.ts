@@ -919,6 +919,21 @@ export const RpicApi = {
     }
   },
 
+  resetScreenPermissionCache(): { ok: boolean; error?: string } {
+    try {
+      const fn = (
+        RpicEngine as unknown as {
+          resetScreenPermissionCache?: () => void;
+        }
+      ).resetScreenPermissionCache;
+      if (typeof fn !== "function") return { ok: false, error: "当前版本暂不支持自动重置" };
+      fn();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err).replace(/^Error:\s*/i, "") };
+    }
+  },
+
   async startCaptureSession(): Promise<CapturedDisplay> {
     const raw = await RpicEngine.startCaptureSession();
     return JSON.parse(raw) as CapturedDisplay;

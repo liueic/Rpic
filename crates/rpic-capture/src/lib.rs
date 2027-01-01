@@ -230,6 +230,18 @@ pub fn request_screen_permission() -> bool {
     }
 }
 
+/// Resets stale OS screen recording TCC records so ad-hoc signed updates can re-authorize cleanly.
+pub fn reset_screen_permission_cache() -> Result<(), CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::reset_screen_permission_cache()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::reset_screen_permission_cache()
+    }
+}
+
 /// Captures the display currently containing the mouse pointer (or primary display),
 /// stores the full-resolution Retina frame in memory, writes a fast preview PNG,
 /// and returns display metadata + visible windows in front-to-back z-order.
@@ -844,7 +856,7 @@ pub fn encode_rgba_png(
         CompressionType::Default
     };
     let filter = if fast {
-        FilterType::Sub
+        FilterType::NoFilter
     } else {
         FilterType::Adaptive
     };

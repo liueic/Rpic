@@ -23,6 +23,10 @@ pub fn request_screen_permission() -> bool {
     true
 }
 
+pub fn reset_screen_permission_cache() -> Result<(), CaptureError> {
+    Ok(())
+}
+
 pub fn capture_display(preferred_display_id: u32) -> Result<RawDisplayCapture, CaptureError> {
     let monitors = Monitor::all().map_err(|e| CaptureError::Backend(e.to_string()))?;
     if monitors.is_empty() {
