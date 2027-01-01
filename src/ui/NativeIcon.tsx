@@ -65,7 +65,9 @@ export type NativeIconName =
   | "ocr"
   | "sparkles"
   | "eraser"
-  | "solidMask";
+  | "solidMask"
+  | "select"
+  | "crop";
 
 /**
  * Windows 11 Segoe Fluent Icons codepoints (falls back cleanly to Segoe MDL2 Assets on Windows 10).
@@ -125,6 +127,8 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   sparkles: "\uE734",
   eraser: "\uE75C",
   solidMask: "\uE73B",
+  select: "\uE8B0",
+  crop: "\uE7A8",
 };
 
 /**
@@ -186,6 +190,8 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   sparkles: "sparkles",
   eraser: "eraser",
   solidMask: "rectangle.fill",
+  select: "cursorarrow",
+  crop: "crop",
 };
 
 /**
@@ -247,6 +253,8 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   sparkles: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>',
   eraser: '<path d="M20 20H7L3 16a2 2 0 010-2.83L13.17 3a2 2 0 012.83 0l5 5a2 2 0 010 2.83L12 20"/>',
   solidMask: '<rect x="3" y="5" width="18" height="14" rx="2.5" fill="#000"/>',
+  select: '<path d="M5 3l12 9-5.2 1.2L9 19 5 3z"/>',
+  crop: '<path d="M6 2v14a2 2 0 002 2h14"/><path d="M18 22V8a2 2 0 00-2-2H2"/>',
 };
 
 const resolvedUriCache = new Map<string, string>();

@@ -10,6 +10,7 @@
 
 pub mod annotate;
 pub mod pii;
+pub mod ruler;
 pub mod vision;
 
 #[cfg(target_os = "macos")]
@@ -19,6 +20,7 @@ mod fallback;
 
 pub use annotate::AnnotationOp;
 pub use pii::{SensitiveCategory, SmartRedactOptions};
+pub use ruler::{RulerMeasurement, DEFAULT_RULER_THRESHOLD};
 pub use vision::{OcrBarcode, OcrTextLine, SensitiveRegion, SmartRedactReport, VisionOcrResult};
 
 use std::collections::HashMap;
@@ -26,7 +28,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use image::codecs::png::{CompressionType, FilterType, PngDecoder, PngEncoder};
 use image::{ColorType, ImageDecoder, ImageEncoder, RgbaImage};
@@ -347,6 +349,32 @@ pub fn sample_loupe(
     ))
 }
 
+/// Runs a 4-way edge-gradient raycast from display-local logical `(logical_x, logical_y)`
+/// on the frozen capture session image, snapping to surrounding UI borders/elements.
+pub fn measure_ruler(
+    session_id: &str,
+    logical_x: f64,
+    logical_y: f64,
+    threshold: u8,
+) -> Result<RulerMeasurement, CaptureError> {
+    let guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
+    let sess = guard
+        .get(session_id)
+        .ok_or_else(|| CaptureError::SessionNotFound(session_id.to_owned()))?;
+    let effective_thresh = if threshold == 0 {
+        DEFAULT_RULER_THRESHOLD
+    } else {
+        threshold
+    };
+    Ok(ruler::measure_ruler_from_image(
+        &sess.image,
+        logical_x,
+        logical_y,
+        sess.scale_factor,
+        effective_thresh,
+    ))
+}
+
 /// Crops the session's captured image using display-local logical coordinates and returns
 /// PNG-encoded bytes (preserving the display's ICC profile, e.g. Display P3).
 pub fn crop_session_to_png_bytes(
@@ -662,6 +690,104 @@ pub fn remove_temp_pin_file(path: &Path) -> bool {
         fs::remove_file(canon_path).is_ok()
     } else {
         false
+    }
+}
+
+const MANAGED_TEMP_PREFIXES: &[&str] = &[
+    "session-",
+    "pin-",
+    "full-",
+    "repeat-",
+    "clip-",
+    "redact-preview-",
+    "annotated-",
+    "crop-",
+];
+
+/// Removes stale Rpic-managed capture temp files in `$TMPDIR/rpic-capture/` older than
+/// `max_age_secs` (typically 24 hours on app startup) so orphaned PNGs after crashes never pile up.
+pub fn cleanup_stale_temp_files(max_age_secs: u64) -> usize {
+    let dir = std::env::temp_dir().join("rpic-capture");
+    cleanup_stale_temp_files_in_dir(&dir, Duration::from_secs(max_age_secs))
+}
+
+fn cleanup_stale_temp_files_in_dir(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !MANAGED_TEMP_PREFIXES.iter().any(|p| name_str.starts_with(p)) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let elapsed = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if elapsed >= max_age && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Crops an image file on disk using pixel coordinates `(x, y, width, height)` and writes a
+/// new Display-P3-preserving PNG to `$TMPDIR/rpic-capture/crop-<uuid>.png` (powers in-editor
+/// secondary crop with non-destructive `⌘Z` undo).
+pub fn crop_image_file(
+    src_path: &Path,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<CroppedFileResult, CaptureError> {
+    let (rgba, icc) = load_rgba_and_icc(src_path)?;
+    let (px, py, pw, ph) =
+        logical_rect_to_physical_crop(x, y, width, height, 1.0, rgba.width(), rgba.height())
+            .ok_or(CaptureError::InvalidSelection)?;
+    if pw < 4 || ph < 4 {
+        return Err(CaptureError::InvalidSelection);
+    }
+    let cropped = image::imageops::crop_imm(&rgba, px, py, pw, ph).to_image();
+    let png = encode_rgba_png(&cropped, icc.as_deref(), false)?;
+    let dir = capture_temp_dir()?;
+    let out_path = dir.join(format!("crop-{}.png", Uuid::new_v4()));
+    let byte_size = png.len();
+    fs::write(&out_path, png)?;
+
+    Ok(CroppedFileResult {
+        file_uri: path_to_file_uri(&out_path),
+        path: out_path.to_string_lossy().into_owned(),
+        pixel_width: pw,
+        pixel_height: ph,
+        logical_width: pw as f64,
+        logical_height: ph as f64,
+        byte_size,
+    })
+}
+
+/// Initiates an OS-native file drag-out session (macOS `NSDraggingSession` with `file://` URL)
+/// so users can drag floating preview screenshots directly into WeChat, Feishu, Slack, or Finder.
+pub fn start_native_file_drag(path: &Path) -> Result<bool, CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::start_native_file_drag(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::start_native_file_drag(path)
     }
 }
 
@@ -989,5 +1115,57 @@ mod tests {
         assert_eq!(result.display_id, u32::MAX);
         assert_eq!(result.display_x, -100.0);
         assert_eq!(result.scale_factor, 2.0);
+    }
+
+    #[test]
+    fn crop_image_file_crops_exact_pixels_and_preserves_icc() {
+        let mut img = RgbaImage::from_pixel(120, 80, Rgba([10, 20, 30, 255]));
+        for y in 20..50 {
+            for x in 30..70 {
+                img.put_pixel(x, y, Rgba([220, 40, 80, 255]));
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("rpic-crop-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.png");
+        let fake_icc = vec![0u8, 0, 0, 32, b't', b'e', b's', b't'];
+        let png = encode_rgba_png(&img, Some(&fake_icc), false).unwrap();
+        fs::write(&src, png).unwrap();
+
+        let cropped = crop_image_file(&src, 30.0, 20.0, 40.0, 30.0).expect("crop_image_file");
+        assert_eq!((cropped.pixel_width, cropped.pixel_height), (40, 30));
+        let (out_rgba, out_icc) = load_rgba_and_icc(Path::new(&cropped.path)).unwrap();
+        assert_eq!(out_rgba.get_pixel(0, 0).0, [220, 40, 80, 255]);
+        assert_eq!(out_icc.as_deref(), Some(fake_icc.as_slice()));
+
+        // Tiny invalid crop is rejected
+        assert!(crop_image_file(&src, 10.0, 10.0, 2.0, 2.0).is_err());
+
+        let _ = remove_temp_pin_file(Path::new(&cropped.path));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_temp_files_only_removes_expired_managed_prefixes() {
+        let dir = std::env::temp_dir().join(format!("rpic-sweep-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let managed = dir.join("pin-old.png");
+        let crop_file = dir.join("crop-old.png");
+        let foreign = dir.join("user-note.txt");
+        fs::write(&managed, b"x").unwrap();
+        fs::write(&crop_file, b"y").unwrap();
+        fs::write(&foreign, b"keep").unwrap();
+
+        // With 1-hour threshold, freshly created files are untouched
+        assert_eq!(cleanup_stale_temp_files_in_dir(&dir, Duration::from_secs(3600)), 0);
+        assert!(managed.exists() && crop_file.exists() && foreign.exists());
+
+        // With 0-sec threshold, only managed prefixes are removed; foreign files survive
+        assert_eq!(cleanup_stale_temp_files_in_dir(&dir, Duration::ZERO), 2);
+        assert!(!managed.exists());
+        assert!(!crop_file.exists());
+        assert!(foreign.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

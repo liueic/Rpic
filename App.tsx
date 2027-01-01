@@ -462,6 +462,8 @@ function Root() {
   }
 
   async function loadInitialState() {
+    // Sweep orphaned >24h capture temp PNGs on startup in background
+    void RpicApi.cleanupCaptureTempFiles(86400);
     await Promise.all([
       refreshProfiles(),
       refreshGalleryCount(),

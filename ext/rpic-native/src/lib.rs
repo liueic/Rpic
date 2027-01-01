@@ -1034,6 +1034,18 @@ impl RpicEngine {
         serde_json::to_string(&sample).map_err(|e| e.to_string())
     }
 
+    /// Casts 4 orthogonal edge-gradient rays on the frozen capture frame to measure UI spacing & element sizes.
+    pub fn measure_capture_ruler(
+        session_id: String,
+        x: f64,
+        y: f64,
+        threshold: u32,
+    ) -> Result<String, String> {
+        let m = rpic_capture::measure_ruler(&session_id, x, y, threshold.min(255) as u8)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&m).map_err(|e| e.to_string())
+    }
+
     /// Crops the captured session to a PNG file at `dest_path` (or a managed temp pin file when empty).
     pub async fn crop_capture_to_file(
         session_id: String,
@@ -1203,6 +1215,35 @@ impl RpicEngine {
     /// Removes a temporary pin PNG file created inside Rpic's capture temp directory.
     pub fn remove_pin_temp_file(path: String) -> bool {
         rpic_capture::remove_temp_pin_file(Path::new(&path))
+    }
+
+    /// Sweeps stale Rpic-managed temp PNGs older than `max_age_secs` on startup.
+    pub async fn cleanup_capture_temp_files(max_age_secs: u64) -> Result<u32, String> {
+        blocking(move || rpic_capture::cleanup_stale_temp_files(max_age_secs) as u32)
+            .await
+            .map_err(|e| format!("清理临时文件失败: {e}"))
+    }
+
+    /// Crops an existing PNG file on disk (Display-P3-preserving) for in-editor secondary crop.
+    pub async fn crop_image_file(
+        src_path: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let cropped = rpic_capture::crop_image_file(Path::new(&src_path), x, y, width, height)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string(&cropped).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("二次裁剪失败: {e}"))?
+    }
+
+    /// Initiates a native OS file drag-out session (macOS `NSDraggingSession`) for `path`.
+    pub fn start_file_drag(path: String) -> Result<bool, String> {
+        rpic_capture::start_native_file_drag(Path::new(&path)).map_err(|e| e.to_string())
     }
 
     // ---- Annotation & Privacy Redaction Export (Phase 2) ----

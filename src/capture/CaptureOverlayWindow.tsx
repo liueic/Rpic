@@ -19,6 +19,7 @@ import {
   type AppSettings,
   type CapturedDisplay,
   type LoupeSample,
+  type RulerMeasurement,
   type WindowRect,
 } from "../api/rpicApi";
 import type { UploadBatchSummary } from "../pages/UploadPage";
@@ -57,6 +58,143 @@ const HANDLE_RADIUS = 5;
 const HANDLE_HIT_RADIUS = 10;
 const MIN_SELECTION_SIZE = 6;
 const LOUPE_RADIUS = 7; // 15x15 grid
+const RULER_THRESHOLDS = [6, 12, 16, 26, 44] as const;
+
+type RulerUnitMode = "logical" | "physical";
+
+function formatRulerNumber(val: number): string {
+  const rounded = Math.round(val * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function drawRulerBadge(
+  cx: CanvasRenderingContext2D,
+  text: string,
+  centerX: number,
+  centerY: number,
+  bgColor: string,
+  canvasW: number,
+  canvasH: number
+) {
+  cx.save();
+  cx.font = "600 11px -apple-system, BlinkMacSystemFont, 'SF Mono', Menlo, monospace";
+  const tw = Math.ceil(cx.measureText(text).width);
+  const padX = 6;
+  const h = 20;
+  const w = tw + padX * 2;
+  const x = clamp(centerX - w / 2, 6, Math.max(6, canvasW - w - 6));
+  const y = clamp(centerY - h / 2, 6, Math.max(6, canvasH - h - 6));
+
+  cx.beginPath();
+  cx.roundRect(x, y, w, h, 6);
+  cx.fillStyle = bgColor;
+  cx.fill();
+  cx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+  cx.lineWidth = 0.75;
+  cx.stroke();
+
+  cx.fillStyle = "#FFFFFF";
+  cx.textBaseline = "middle";
+  cx.textAlign = "center";
+  cx.fillText(text, x + w / 2, y + h / 2 + 0.5);
+  cx.restore();
+}
+
+function drawRulerOverlay(
+  cx: CanvasRenderingContext2D,
+  m: RulerMeasurement,
+  unitMode: RulerUnitMode,
+  accent: string,
+  tintRgba: string,
+  borderRgba: string,
+  canvasW: number,
+  canvasH: number
+) {
+  const wSpan = Math.max(0, m.right - m.left);
+  const hSpan = Math.max(0, m.bottom - m.top);
+  const tickHalf = 5.5;
+
+  cx.save();
+
+  // 1. Subtle enclosed bounding region highlight
+  if (wSpan >= 2 && hSpan >= 2) {
+    cx.fillStyle = tintRgba;
+    cx.fillRect(m.left, m.top, wSpan, hSpan);
+    cx.setLineDash([4, 3]);
+    cx.strokeStyle = borderRgba;
+    cx.lineWidth = 1;
+    cx.strokeRect(m.left + 0.5, m.top + 0.5, Math.max(0, wSpan - 1), Math.max(0, hSpan - 1));
+    cx.setLineDash([]);
+  }
+
+  // 2. White contrast halo behind the 4-way rays so redlines stay readable on any UI color
+  cx.strokeStyle = "rgba(255, 255, 255, 0.72)";
+  cx.lineWidth = 3;
+  cx.beginPath();
+  cx.moveTo(m.left, m.cursorY);
+  cx.lineTo(m.right, m.cursorY);
+  cx.moveTo(m.cursorX, m.top);
+  cx.lineTo(m.cursorX, m.bottom);
+  cx.stroke();
+
+  // 3. Crisp primary redlines & perpendicular T-cap end ticks
+  cx.strokeStyle = accent;
+  cx.lineWidth = 1.5;
+  cx.beginPath();
+  // Horizontal ray
+  cx.moveTo(m.left, m.cursorY);
+  cx.lineTo(m.right, m.cursorY);
+  if (m.hitLeft) {
+    cx.moveTo(m.left + 0.5, m.cursorY - tickHalf);
+    cx.lineTo(m.left + 0.5, m.cursorY + tickHalf);
+  }
+  if (m.hitRight) {
+    cx.moveTo(m.right - 0.5, m.cursorY - tickHalf);
+    cx.lineTo(m.right - 0.5, m.cursorY + tickHalf);
+  }
+  // Vertical ray
+  cx.moveTo(m.cursorX, m.top);
+  cx.lineTo(m.cursorX, m.bottom);
+  if (m.hitTop) {
+    cx.moveTo(m.cursorX - tickHalf, m.top + 0.5);
+    cx.lineTo(m.cursorX + tickHalf, m.top + 0.5);
+  }
+  if (m.hitBottom) {
+    cx.moveTo(m.cursorX - tickHalf, m.bottom - 0.5);
+    cx.lineTo(m.cursorX + tickHalf, m.bottom - 0.5);
+  }
+  cx.stroke();
+
+  // 4. Center reticle dot
+  cx.beginPath();
+  cx.arc(m.cursorX, m.cursorY, 3, 0, Math.PI * 2);
+  cx.fillStyle = "#FFFFFF";
+  cx.fill();
+  cx.strokeStyle = accent;
+  cx.lineWidth = 1.5;
+  cx.stroke();
+
+  // 5. Width & Height dimension pills placed cleanly without colliding
+  const wLabel =
+    unitMode === "physical" ? `${m.pixelWidth}px` : `${formatRulerNumber(m.width)}`;
+  const hLabel =
+    unitMode === "physical" ? `${m.pixelHeight}px` : `${formatRulerNumber(m.height)}`;
+
+  const hMidX = (m.left + m.right) / 2;
+  const hBadgeY = m.cursorY > 34 ? m.cursorY - 16 : m.cursorY + 16;
+  drawRulerBadge(cx, wLabel, hMidX, hBadgeY, accent, canvasW, canvasH);
+
+  let vMidY = (m.top + m.bottom) / 2;
+  let vBadgeX = m.cursorX + 24;
+  if (vBadgeX + 28 > canvasW) vBadgeX = m.cursorX - 24;
+  // Avoid overlapping the horizontal width pill when cursor is near the center
+  if (Math.abs(vMidY - hBadgeY) < 22 && Math.abs(vBadgeX - hMidX) < 42) {
+    vMidY = m.cursorY + 18;
+  }
+  drawRulerBadge(cx, hLabel, vBadgeX, vMidY, accent, canvasW, canvasH);
+
+  cx.restore();
+}
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -304,6 +442,11 @@ function CaptureOverlayContent(props: {
   const cursor = signal<{ x: number; y: number } | null>(null);
   const loupeEnabled = signal(true);
   const loupeSample = signal<LoupeSample | null>(null);
+  const rulerActive = signal(false);
+  const rulerUnit = signal<RulerUnitMode>("logical");
+  const rulerThresholdIdx = signal(2); // index into RULER_THRESHOLDS -> default 16
+  const rulerLive = signal<RulerMeasurement | null>(null);
+  const pinnedRulers = signal<RulerMeasurement[]>([]);
   const hoverHandle = signal<HandleId | null>(null);
   const busyAction = signal<"confirm" | "edit" | "ocr" | "upload" | "copy" | "pin" | "save" | null>(null);
   const toastMessage = signal<string | null>(null);
@@ -313,6 +456,8 @@ function CaptureOverlayContent(props: {
   let dragOriginRect: Rect | null = null;
   let activeHandle: HandleId | null = null;
   let lastSampleKey = "";
+  let lastRulerKey = "";
+  let preRulerLoupeEnabled = true;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   cleanup(() => {
@@ -342,6 +487,91 @@ function CaptureOverlayContent(props: {
     if (sampled) {
       loupeSample.set(sampled);
     }
+  }
+
+  function currentRulerThreshold(): number {
+    return RULER_THRESHOLDS[rulerThresholdIdx()] ?? 16;
+  }
+
+  function updateRuler(x: number, y: number, force = false) {
+    if (!rulerActive()) return;
+    const thresh = currentRulerThreshold();
+    const px = Math.round(x * s.scaleFactor);
+    const py = Math.round(y * s.scaleFactor);
+    const key = `${px},${py},${thresh}`;
+    if (!force && key === lastRulerKey) return;
+    lastRulerKey = key;
+    const measured = RpicApi.measureCaptureRuler(s.sessionId, x, y, thresh);
+    if (measured) {
+      rulerLive.set(measured);
+    }
+  }
+
+  function toggleRulerMode() {
+    if (busyAction()) return;
+    const next = !rulerActive();
+    rulerActive.set(next);
+    if (next) {
+      preRulerLoupeEnabled = loupeEnabled();
+      loupeEnabled.set(false);
+      selection.set(null);
+      hoveredWin.set(null);
+      mode.set("hover");
+      lastRulerKey = "";
+      const cur = cursor();
+      if (cur) {
+        updateRuler(cur.x, cur.y, true);
+      }
+      showToast("已开启像素标尺 · 悬停自动吸附边缘，单击固定标尺", 1800);
+    } else {
+      loupeEnabled.set(preRulerLoupeEnabled);
+      rulerLive.set(null);
+      pinnedRulers.set([]);
+      lastRulerKey = "";
+      showToast("已退出像素标尺", 1200);
+    }
+  }
+
+  function adjustRulerSensitivity(delta: number) {
+    if (!rulerActive()) return;
+    const nextIdx = clamp(rulerThresholdIdx() + delta, 0, RULER_THRESHOLDS.length - 1);
+    if (nextIdx === rulerThresholdIdx()) return;
+    rulerThresholdIdx.set(nextIdx);
+    const labels = ["极高", "较高", "标准", "宽松", "仅强边"];
+    showToast(`边缘灵敏度：${labels[nextIdx]} (Δ≥${RULER_THRESHOLDS[nextIdx]})`, 1200);
+    const cur = cursor();
+    if (cur) {
+      updateRuler(cur.x, cur.y, true);
+    }
+  }
+
+  async function handleCopyRulerDimension() {
+    const m = rulerLive() ?? pinnedRulers()[pinnedRulers().length - 1];
+    if (!m) return;
+    const text =
+      rulerUnit() === "physical"
+        ? `${m.pixelWidth} × ${m.pixelHeight}px`
+        : `${formatRulerNumber(m.width)} × ${formatRulerNumber(m.height)}`;
+    try {
+      await Clipboard.writeText(text);
+      showToast(`已复制尺寸 ${text}`);
+    } catch {
+      showToast("复制尺寸失败");
+    }
+  }
+
+  function convertRulerToSelection() {
+    const m = rulerLive();
+    if (!m) return;
+    const w = m.right - m.left;
+    const h = m.bottom - m.top;
+    if (w < MIN_SELECTION_SIZE || h < MIN_SELECTION_SIZE) return;
+    rulerActive.set(false);
+    loupeEnabled.set(preRulerLoupeEnabled);
+    rulerLive.set(null);
+    pinnedRulers.set([]);
+    selection.set({ x: m.left, y: m.top, width: w, height: h });
+    mode.set("selected");
   }
 
   async function notify(title: string, body: string) {
@@ -676,27 +906,80 @@ function CaptureOverlayContent(props: {
     })
   );
   cleanup(
+    keymap.bind("r", () => {
+      toggleRulerMode();
+    })
+  );
+  cleanup(
+    keymap.bind("u", () => {
+      if (!rulerActive()) return;
+      const next: RulerUnitMode = rulerUnit() === "logical" ? "physical" : "logical";
+      rulerUnit.set(next);
+      showToast(
+        next === "logical"
+          ? "标尺单位：逻辑像素 (1x / CSS px)"
+          : `标尺单位：物理像素 (${s.scaleFactor.toFixed(0)}x Retina px)`,
+        1400
+      );
+    })
+  );
+  cleanup(
+    keymap.bind("c", () => {
+      if (rulerActive()) {
+        void handleCopyRulerDimension();
+      }
+    })
+  );
+  cleanup(
+    keymap.bind("[", () => {
+      adjustRulerSensitivity(-1);
+    })
+  );
+  cleanup(
+    keymap.bind("]", () => {
+      adjustRulerSensitivity(1);
+    })
+  );
+  cleanup(
+    keymap.bind("backspace", () => {
+      if (rulerActive() && pinnedRulers().length > 0) {
+        pinnedRulers.update((prev) => prev.slice(0, -1));
+      }
+    })
+  );
+  cleanup(
     keymap.bind("p", () => {
+      if (rulerActive()) return;
       void handlePinSelection();
     })
   );
   cleanup(
     keymap.bind("e", () => {
+      if (rulerActive()) return;
       void handleEditSelection();
     })
   );
   cleanup(
     keymap.bind("o", () => {
+      if (rulerActive()) return;
       void handleOcrSelection();
     })
   );
   cleanup(
     keymap.bind("enter", () => {
+      if (rulerActive()) {
+        convertRulerToSelection();
+        return;
+      }
       void handleConfirmToPreviewCard();
     })
   );
   cleanup(
     keymap.bind("space", () => {
+      if (rulerActive()) {
+        convertRulerToSelection();
+        return;
+      }
       void handleConfirmToPreviewCard();
     })
   );
@@ -733,6 +1016,15 @@ function CaptureOverlayContent(props: {
     cursor.set({ x, y });
     updateLoupe(x, y);
 
+    if (rulerActive()) {
+      updateRuler(x, y, true);
+      const live = rulerLive();
+      if (live) {
+        pinnedRulers.update((prev) => [...prev.slice(-11), live]);
+      }
+      return;
+    }
+
     const r = selection();
     if (mode() === "selected" && r) {
       const h = hitTestHandle(r, x, y);
@@ -759,6 +1051,13 @@ function CaptureOverlayContent(props: {
 
   function handlePointerMove(x: number, y: number, shiftHeld: boolean) {
     cursor.set({ x, y });
+
+    if (rulerActive()) {
+      updateRuler(x, y);
+      updateLoupe(x, y);
+      return;
+    }
+
     const curMode = mode();
 
     if (curMode === "hover") {
@@ -815,6 +1114,7 @@ function CaptureOverlayContent(props: {
   }
 
   function handlePointerUp(x: number, y: number, altHeld: boolean) {
+    if (rulerActive()) return;
     const curMode = mode();
 
     if (curMode === "creating") {
@@ -859,6 +1159,14 @@ function CaptureOverlayContent(props: {
   }
 
   function handleContextMenu() {
+    if (rulerActive()) {
+      if (pinnedRulers().length > 0) {
+        pinnedRulers.update((prev) => prev.slice(0, -1));
+      } else {
+        toggleRulerMode();
+      }
+      return;
+    }
     if (mode() === "selected") {
       selection.set(null);
       mode.set("hover");
@@ -907,6 +1215,40 @@ function CaptureOverlayContent(props: {
     const hov = curMode === "hover" ? hoveredWin() : null;
     const cur = cursor();
     const sample = loupeSample();
+
+    // Pixel Ruler mode: zero dim mask so 1px borders and soft shadows stay crystal clear
+    if (rulerActive()) {
+      const unit = rulerUnit();
+      for (const pinned of pinnedRulers()) {
+        drawRulerOverlay(
+          cx,
+          pinned,
+          unit,
+          "#0A84FF",
+          "rgba(10, 132, 255, 0.06)",
+          "rgba(10, 132, 255, 0.42)",
+          size.width,
+          size.height
+        );
+      }
+      const live = rulerLive();
+      if (live) {
+        drawRulerOverlay(
+          cx,
+          live,
+          unit,
+          "#FF375F",
+          "rgba(255, 55, 95, 0.06)",
+          "rgba(255, 55, 95, 0.42)",
+          size.width,
+          size.height
+        );
+      }
+      if (loupeEnabled() && cur && sample) {
+        drawLoupe(cx, sample, cur.x, cur.y, size.width, size.height);
+      }
+      return;
+    }
 
     const activeRect: Rect | null =
       sel && sel.width >= 1 && sel.height >= 1
@@ -1070,11 +1412,27 @@ function CaptureOverlayContent(props: {
             }}
           >
             <Text style={{ fontSize: 12, color: "#FFFFFF", userSelect: "none" }}>
-              {isOcrMode
-                ? "OCR 模式：拖拽框选或单击窗口，松手即离线识别并复制文字 / 二维码 · Esc 取消"
-                : props.settings().autoConfirmCapture
-                  ? "拖拽框选松手即悬浮预览 · 按住 Option/Alt 可停留微调 · Tab 取色 · Esc 取消"
-                  : "拖拽框选 · 单击吸附窗口 · Tab 取色 · L 放大镜 · Esc 取消"}
+              {rulerActive()
+                ? (() => {
+                    const live = rulerLive();
+                    const dimSummary = live
+                      ? rulerUnit() === "physical"
+                        ? `${live.pixelWidth} × ${live.pixelHeight} px`
+                        : `${formatRulerNumber(live.width)} × ${formatRulerNumber(live.height)} pt${
+                            s.scaleFactor > 1.05
+                              ? ` (${live.pixelWidth}×${live.pixelHeight}px)`
+                              : ""
+                          }`
+                      : "移动鼠标吸附边缘";
+                    const pinTag =
+                      pinnedRulers().length > 0 ? ` · 已固定 ${pinnedRulers().length} 处` : "";
+                    return `像素标尺：${dimSummary}${pinTag} · 单击固定 · C 复制 · U 切 1x/2x · [ ] 灵敏度 · ↵ 框选此区 · R 退出`;
+                  })()
+                : isOcrMode
+                  ? "OCR 模式：拖拽框选或单击窗口，松手即离线识别并复制文字 / 二维码 · Esc 取消"
+                  : props.settings().autoConfirmCapture
+                    ? "拖拽框选松手即悬浮预览 · 按住 Option/Alt 可停留微调 · R 像素标尺 · Tab 取色 · Esc 取消"
+                    : "拖拽框选 · 单击吸附窗口 · R 像素标尺 · Tab 取色 · L 放大镜 · Esc 取消"}
             </Text>
           </View>
         </View>

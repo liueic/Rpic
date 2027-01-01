@@ -26,6 +26,22 @@ import {
   closeActiveEditor,
   type EditorItem,
 } from "./captureState";
+import {
+  applyCropHandleDrag,
+  getCropHandles,
+  getOpBounds,
+  getOpHandles,
+  hitTestCropHandle,
+  hitTestHandle,
+  hitTestOp,
+  normalizeRect,
+  resizeOp,
+  translateOp,
+  translateOpsForCrop,
+  type CropHandle,
+  type Rect,
+  type ResizeHandle,
+} from "./annotationGeometry";
 
 export interface AnnotationEditorWindowProps {
   activeProfileId: () => string;
@@ -35,6 +51,7 @@ export interface AnnotationEditorWindowProps {
 }
 
 type ToolKind =
+  | "select"
   | "arrow"
   | "rect"
   | "ellipse"
@@ -44,7 +61,8 @@ type ToolKind =
   | "step"
   | "erase"
   | "pixelate"
-  | "blur";
+  | "blur"
+  | "crop";
 
 interface ToolDef {
   id: ToolKind;
@@ -298,7 +316,9 @@ function drawCanvasOp(cx: CanvasRenderingContext2D, op: AnnotationOp, isDraft = 
   cx.restore();
 }
 
-function isRedactionOp(o: AnnotationOp): boolean {
+function isRedactionOp(
+  o: AnnotationOp
+): o is Extract<AnnotationOp, { kind: "pixelate" | "blur" | "erase" }> {
   return o.kind === "pixelate" || o.kind === "blur" || o.kind === "erase";
 }
 
@@ -306,8 +326,138 @@ function hasRedactionOps(ops: AnnotationOp[]): boolean {
   return ops.some(isRedactionOp);
 }
 
-function redactionSignature(ops: AnnotationOp[]): string {
-  return JSON.stringify(ops.filter(isRedactionOp));
+function redactionSignature(imagePath: string, ops: AnnotationOp[]): string {
+  return `${imagePath}|${JSON.stringify(ops.filter(isRedactionOp))}`;
+}
+
+interface EditorImageState {
+  path: string;
+  fileUri: string;
+  pixelWidth: number;
+  pixelHeight: number;
+  logicalWidth: number;
+  logicalHeight: number;
+}
+
+interface EditorStateSnapshot {
+  ops: AnnotationOp[];
+  image: EditorImageState;
+}
+
+function drawSelectionOverlay(
+  cx: CanvasRenderingContext2D,
+  op: AnnotationOp,
+  scale: number,
+  isTransformingRedaction: boolean
+) {
+  const inv = 1 / Math.max(0.1, scale);
+  cx.save();
+
+  const b = getOpBounds(op);
+  // Show a crisp selection box (and clear dashed fill when selecting/moving redaction blocks)
+  if (isRedactionOp(op)) {
+    cx.fillStyle = isTransformingRedaction
+      ? "rgba(10, 132, 255, 0.22)"
+      : "rgba(10, 132, 255, 0.10)";
+    cx.fillRect(b.x, b.y, b.width, b.height);
+    cx.setLineDash([6 * inv, 4 * inv]);
+    cx.strokeStyle = "#0A84FF";
+    cx.lineWidth = 1.6 * inv;
+    cx.strokeRect(b.x, b.y, b.width, b.height);
+    cx.setLineDash([]);
+  } else {
+    cx.setLineDash([5 * inv, 4 * inv]);
+    cx.strokeStyle = "rgba(10, 132, 255, 0.9)";
+    cx.lineWidth = 1.25 * inv;
+    cx.strokeRect(b.x, b.y, b.width, b.height);
+    cx.setLineDash([]);
+  }
+
+  // Draw tactile circular handles for arrows & resizable shapes/redactions
+  const handles = getOpHandles(op);
+  const r = 5.5 * inv;
+  for (const h of handles) {
+    cx.beginPath();
+    cx.arc(h.x, h.y, r, 0, Math.PI * 2);
+    cx.fillStyle = "#FFFFFF";
+    cx.fill();
+    cx.strokeStyle = "#0A84FF";
+    cx.lineWidth = 2 * inv;
+    cx.stroke();
+  }
+  cx.restore();
+}
+
+function drawCropOverlay(
+  cx: CanvasRenderingContext2D,
+  rect: Rect,
+  imgW: number,
+  imgH: number,
+  scale: number
+) {
+  const inv = 1 / Math.max(0.1, scale);
+  cx.save();
+
+  // Dim outside the crop rect cleanly (4 surrounding rectangles)
+  cx.fillStyle = "rgba(0, 0, 0, 0.54)";
+  cx.fillRect(0, 0, imgW, rect.y);
+  cx.fillRect(0, rect.y + rect.height, imgW, Math.max(0, imgH - (rect.y + rect.height)));
+  cx.fillRect(0, rect.y, rect.x, rect.height);
+  cx.fillRect(rect.x + rect.width, rect.y, Math.max(0, imgW - (rect.x + rect.width)), rect.height);
+
+  // Subtle rule-of-thirds guides
+  cx.strokeStyle = "rgba(255, 255, 255, 0.34)";
+  cx.lineWidth = 1 * inv;
+  cx.beginPath();
+  for (const frac of [1 / 3, 2 / 3]) {
+    const gx = rect.x + rect.width * frac;
+    const gy = rect.y + rect.height * frac;
+    cx.moveTo(gx, rect.y);
+    cx.lineTo(gx, rect.y + rect.height);
+    cx.moveTo(rect.x, gy);
+    cx.lineTo(rect.x + rect.width, gy);
+  }
+  cx.stroke();
+
+  // Crisp white border
+  cx.strokeStyle = "#FFFFFF";
+  cx.lineWidth = 1.8 * inv;
+  cx.strokeRect(rect.x, rect.y, rect.width, rect.height);
+
+  // 8 tactile resize handles
+  const handles = getCropHandles(rect);
+  const hr = 5.5 * inv;
+  for (const h of handles) {
+    cx.beginPath();
+    cx.arc(h.x, h.y, hr, 0, Math.PI * 2);
+    cx.fillStyle = "#FFFFFF";
+    cx.fill();
+    cx.strokeStyle = "#0A84FF";
+    cx.lineWidth = 1.8 * inv;
+    cx.stroke();
+  }
+
+  // Dimension badge inside top-left of crop frame
+  const badgeText = `${Math.round(rect.width)} × ${Math.round(rect.height)} px`;
+  const fontSize = Math.round(11.5 * inv);
+  cx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+  const tw = cx.measureText(badgeText).width;
+  const padX = 8 * inv;
+  const padY = 4 * inv;
+  const bw = tw + padX * 2;
+  const bh = fontSize + padY * 2;
+  const bx = Math.min(imgW - bw - 6 * inv, Math.max(6 * inv, rect.x + 8 * inv));
+  const by = rect.y + 8 * inv + bh < imgH ? rect.y + 8 * inv : Math.max(6 * inv, rect.y - bh - 6 * inv);
+  cx.fillStyle = "rgba(22, 23, 27, 0.84)";
+  cx.beginPath();
+  cx.roundRect(bx, by, bw, bh, 6 * inv);
+  cx.fill();
+  cx.fillStyle = "#FFFFFF";
+  cx.textBaseline = "middle";
+  cx.textAlign = "left";
+  cx.fillText(badgeText, bx + padX, by + bh * 0.52);
+
+  cx.restore();
 }
 
 function EditorContent(props: {
@@ -322,41 +472,84 @@ function EditorContent(props: {
   const item = props.item;
   const dprScale = Math.max(1, item.pixelWidth / Math.max(1, item.logicalWidth));
 
+  const curImage = signal<EditorImageState>({
+    path: item.path,
+    fileUri: item.fileUri,
+    pixelWidth: item.pixelWidth,
+    pixelHeight: item.pixelHeight,
+    logicalWidth: item.logicalWidth,
+    logicalHeight: item.logicalHeight,
+  });
+
   const activeTool = signal<ToolKind>("arrow");
   const activeColor = signal<string>(COLORS[0]);
   const activeSize = signal<SizeLevel>("md");
 
   const ops = signal<AnnotationOp[]>([]);
-  const redoStack = signal<AnnotationOp[]>([]);
+  const undoStack = signal<EditorStateSnapshot[]>([]);
+  const redoStack = signal<EditorStateSnapshot[]>([]);
   const draftOp = signal<AnnotationOp | null>(null);
+  const selectedIndex = signal<number | null>(null);
   const nextStepNumber = signal(1);
 
+  // Secondary crop state (in current image pixel space)
+  const cropRect = signal<Rect | null>(null);
+
   const stageSize = signal({ width: 880, height: 560 });
-  // Double-buffered backing image slots so updating Mosaic/Blur never flashes black while decoding
+  // Double-buffered backing image slots so updating Mosaic/Blur or Crop never flashes black while decoding
   const slotA = signal<string>(item.fileUri);
   const slotB = signal<string>("");
   const frontSlot = signal<0 | 1>(0);
   let slotAPath: string | null = null;
   let slotBPath: string | null = null;
   let pendingSwapSlot: 0 | 1 | null = null;
-  let lastRedactSig = "[]";
+  let lastRedactSig = redactionSignature(item.path, []);
   let redactSeq = 0;
+  const createdCropFiles = new Set<string>();
 
-  // Inline text input overlay coordinates (in image pixel space + display offset)
+  // Inline text input overlay coordinates (supports both creating new text and editing existing text)
   const textDraft = signal<{
     imgX: number;
     imgY: number;
     viewX: number;
     viewY: number;
     value: string;
+    editingIndex: number | null;
   } | null>(null);
 
-  const busyAction = signal<"copy" | "save" | "pin" | "upload" | "redact" | null>(null);
+  const busyAction = signal<"copy" | "save" | "pin" | "upload" | "redact" | "crop" | null>(null);
   const toast = signal<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   let isDrawing = false;
   let dragStartImg = { x: 0, y: 0 };
+
+  // Selection move / resize drag session
+  let selectDrag:
+    | {
+        mode: "move" | "resize";
+        index: number;
+        handle?: ResizeHandle;
+        startImg: { x: number; y: number };
+        origOp: AnnotationOp;
+        preDragSnapshot: EditorStateSnapshot;
+        moved: boolean;
+      }
+    | null = null;
+  const isTransformingRedaction = signal(false);
+
+  // Double-click tracker for inline text editing
+  let lastSelectClickTime = 0;
+  let lastSelectClickIdx = -1;
+
+  // Crop drag session
+  let cropDrag:
+    | {
+        mode: CropHandle | "create";
+        startImg: { x: number; y: number };
+        startRect: Rect;
+      }
+    | null = null;
 
   cleanup(() => {
     if (toastTimer !== null) clearTimeout(toastTimer);
@@ -368,6 +561,12 @@ function EditorContent(props: {
       RpicApi.removePinTempFile(slotBPath);
       slotBPath = null;
     }
+    for (const p of createdCropFiles) {
+      if (p !== item.path) {
+        RpicApi.removePinTempFile(p);
+      }
+    }
+    createdCropFiles.clear();
   });
 
   function showToast(msg: string, ms = 1800) {
@@ -385,14 +584,38 @@ function EditorContent(props: {
 
   function computeFit() {
     const st = stageSize();
+    const img = curImage();
     const availW = Math.max(120, st.width - 48);
     const availH = Math.max(120, st.height - 48);
-    const scale = Math.min(availW / item.pixelWidth, availH / item.pixelHeight, 1.0);
+    const scale = Math.min(availW / img.pixelWidth, availH / img.pixelHeight, 1.0);
     return {
       scale,
-      displayW: Math.max(1, Math.round(item.pixelWidth * scale)),
-      displayH: Math.max(1, Math.round(item.pixelHeight * scale)),
+      displayW: Math.max(1, Math.round(img.pixelWidth * scale)),
+      displayH: Math.max(1, Math.round(img.pixelHeight * scale)),
     };
+  }
+
+  function takeSnapshot(): EditorStateSnapshot {
+    return {
+      ops: ops().map((o) =>
+        o.kind === "pen" || o.kind === "highlighter"
+          ? { ...o, points: o.points.map(([x, y]) => [x, y] as [number, number]) }
+          : { ...o }
+      ),
+      image: { ...curImage() },
+    };
+  }
+
+  function commitChange(nextOps: AnnotationOp[], nextImage?: EditorImageState, preSnapshot?: EditorStateSnapshot) {
+    const snap = preSnapshot ?? takeSnapshot();
+    undoStack.update((prev) => [...prev, snap]);
+    redoStack.set([]);
+    if (nextImage) {
+      curImage.set(nextImage);
+    }
+    ops.set(nextOps);
+    recomputeStepCounter(nextOps);
+    void syncRedactionBacking(nextOps, nextImage ?? curImage());
   }
 
   function stageBackingImage(nextUri: string, tempPath: string | null) {
@@ -431,19 +654,20 @@ function EditorContent(props: {
     }
   }
 
-  async function syncRedactionBacking(nextOps: AnnotationOp[]) {
-    const sig = redactionSignature(nextOps);
+  async function syncRedactionBacking(nextOps: AnnotationOp[], imgOverride?: EditorImageState) {
+    const img = imgOverride ?? curImage();
+    const sig = redactionSignature(img.path, nextOps);
     if (sig === lastRedactSig) return;
     lastRedactSig = sig;
     const seq = ++redactSeq;
 
     if (!hasRedactionOps(nextOps)) {
-      stageBackingImage(item.fileUri, null);
+      stageBackingImage(img.fileUri, null);
       return;
     }
 
     try {
-      const rendered = await RpicApi.renderAnnotatedPreview(item.path, nextOps);
+      const rendered = await RpicApi.renderAnnotatedPreview(img.path, nextOps);
       if (seq !== redactSeq) {
         RpicApi.removePinTempFile(rendered.path);
         return;
@@ -456,11 +680,7 @@ function EditorContent(props: {
 
   function pushOp(op: AnnotationOp) {
     const next = [...ops(), op];
-    ops.set(next);
-    redoStack.set([]);
-    if (isRedactionOp(op)) {
-      void syncRedactionBacking(next);
-    }
+    commitChange(next);
   }
 
   function recomputeStepCounter(list: AnnotationOp[]) {
@@ -476,46 +696,184 @@ function EditorContent(props: {
       textDraft.set(null);
       return;
     }
-    const list = ops();
-    if (list.length === 0) return;
-    const popped = list[list.length - 1];
-    const next = list.slice(0, -1);
-    ops.set(next);
-    redoStack.update((prev) => [...prev, popped]);
-    recomputeStepCounter(next);
-    if (isRedactionOp(popped)) {
-      void syncRedactionBacking(next);
+    const stack = undoStack();
+    if (stack.length === 0) return;
+    const current = takeSnapshot();
+    const prev = stack[stack.length - 1];
+    undoStack.set(stack.slice(0, -1));
+    redoStack.update((r) => [...r, current]);
+    selectedIndex.set(null);
+    if (activeTool() === "crop") {
+      cropRect.set({ x: 0, y: 0, width: prev.image.pixelWidth, height: prev.image.pixelHeight });
     }
+    curImage.set(prev.image);
+    ops.set(prev.ops);
+    recomputeStepCounter(prev.ops);
+    void syncRedactionBacking(prev.ops, prev.image);
   }
 
   function handleRedo() {
     const rList = redoStack();
     if (rList.length === 0) return;
+    const current = takeSnapshot();
     const restored = rList[rList.length - 1];
-    const next = [...ops(), restored];
     redoStack.set(rList.slice(0, -1));
-    ops.set(next);
-    recomputeStepCounter(next);
-    if (isRedactionOp(restored)) {
-      void syncRedactionBacking(next);
+    undoStack.update((u) => [...u, current]);
+    selectedIndex.set(null);
+    if (activeTool() === "crop") {
+      cropRect.set({
+        x: 0,
+        y: 0,
+        width: restored.image.pixelWidth,
+        height: restored.image.pixelHeight,
+      });
     }
+    curImage.set(restored.image);
+    ops.set(restored.ops);
+    recomputeStepCounter(restored.ops);
+    void syncRedactionBacking(restored.ops, restored.image);
   }
 
   function handleClearAll() {
     if (ops().length === 0) return;
-    ops.set([]);
-    redoStack.set([]);
-    nextStepNumber.set(1);
-    void syncRedactionBacking([]);
+    selectedIndex.set(null);
+    commitChange([]);
+  }
+
+  function handleDeleteSelected() {
+    const idx = selectedIndex();
+    if (idx === null) return;
+    const list = ops();
+    if (idx < 0 || idx >= list.length) {
+      selectedIndex.set(null);
+      return;
+    }
+    const next = [...list.slice(0, idx), ...list.slice(idx + 1)];
+    selectedIndex.set(null);
+    commitChange(next);
+  }
+
+  function applyColorChoice(color: string) {
+    activeColor.set(color);
+    const idx = selectedIndex();
+    if (idx === null || activeTool() !== "select") return;
+    const list = ops();
+    const target = list[idx];
+    if (!target || isRedactionOp(target)) return;
+    if (target.color === color) return;
+    const updated: AnnotationOp = { ...target, color };
+    const next = [...list];
+    next[idx] = updated;
+    commitChange(next);
+  }
+
+  function applySizeChoice(size: SizeLevel) {
+    activeSize.set(size);
+    const idx = selectedIndex();
+    if (idx === null || activeTool() !== "select") return;
+    const list = ops();
+    const target = list[idx];
+    if (!target) return;
+    const spec = SIZE_PRESETS.find((s) => s.id === size) ?? SIZE_PRESETS[1];
+    let updated: AnnotationOp | null = null;
+    switch (target.kind) {
+      case "arrow":
+      case "rect":
+      case "ellipse":
+      case "pen":
+        updated = { ...target, strokeWidth: Math.round(spec.stroke * dprScale) };
+        break;
+      case "highlighter":
+        updated = { ...target, strokeWidth: Math.round(spec.stroke * 3.6 * dprScale) };
+        break;
+      case "text":
+        updated = { ...target, fontSize: Math.round(spec.font * dprScale) };
+        break;
+      case "step":
+        updated = { ...target, radius: Math.round(spec.stepR * dprScale) };
+        break;
+      case "pixelate":
+        updated = { ...target, blockSize: Math.round(spec.redact * dprScale) };
+        break;
+      case "blur":
+        updated = { ...target, radius: Math.round(spec.redact * dprScale) };
+        break;
+      default:
+        break;
+    }
+    if (!updated) return;
+    const next = [...list];
+    next[idx] = updated;
+    commitChange(next);
+  }
+
+  function enterCropMode() {
+    commitTextDraft();
+    selectedIndex.set(null);
+    const img = curImage();
+    activeTool.set("crop");
+    cropRect.set({ x: 0, y: 0, width: img.pixelWidth, height: img.pixelHeight });
+  }
+
+  function cancelCropMode() {
+    cropRect.set(null);
+    cropDrag = null;
+    if (activeTool() === "crop") {
+      activeTool.set("select");
+    }
+  }
+
+  async function applyCrop() {
+    const rect = cropRect();
+    if (!rect || busyAction()) return;
+    const img = curImage();
+    const cx = Math.max(0, Math.min(img.pixelWidth - 4, Math.round(rect.x)));
+    const cy = Math.max(0, Math.min(img.pixelHeight - 4, Math.round(rect.y)));
+    const cw = Math.max(4, Math.min(img.pixelWidth - cx, Math.round(rect.width)));
+    const ch = Math.max(4, Math.min(img.pixelHeight - cy, Math.round(rect.height)));
+
+    // No-op if the crop covers the entire image unchanged
+    if (cx === 0 && cy === 0 && cw === img.pixelWidth && ch === img.pixelHeight) {
+      cancelCropMode();
+      return;
+    }
+
+    busyAction.set("crop");
+    try {
+      const preSnap = takeSnapshot();
+      const cropped = await RpicApi.cropImageFile(img.path, cx, cy, cw, ch);
+      createdCropFiles.add(cropped.path);
+      const nextImg: EditorImageState = {
+        path: cropped.path,
+        fileUri: cropped.fileUri,
+        pixelWidth: cropped.pixelWidth,
+        pixelHeight: cropped.pixelHeight,
+        logicalWidth: Math.max(1, cropped.pixelWidth / dprScale),
+        logicalHeight: Math.max(1, cropped.pixelHeight / dprScale),
+      };
+      const shiftedOps = translateOpsForCrop(ops(), cx, cy, cropped.pixelWidth, cropped.pixelHeight);
+      cropRect.set(null);
+      cropDrag = null;
+      selectedIndex.set(null);
+      activeTool.set("select");
+      commitChange(shiftedOps, nextImg, preSnap);
+      showToast(`已裁边至 ${cropped.pixelWidth} × ${cropped.pixelHeight} px · ⌘Z 可撤回`, 2200);
+    } catch (err) {
+      showToast(`裁边失败：${String(err).replace(/^Error:\s*/i, "")}`, 2600);
+    } finally {
+      busyAction.set(null);
+    }
   }
 
   async function handleSmartRedact() {
     if (busyAction()) return;
     commitTextDraft();
+    if (activeTool() === "crop") cancelCropMode();
     busyAction.set("redact");
     showToast("正在使用 Apple Vision 识别敏感信息与人脸…", 8000);
     try {
-      const report = await RpicApi.visionDetectSensitive(item.path, {
+      const img = curImage();
+      const report = await RpicApi.visionDetectSensitive(img.path, {
         secrets: true,
         contacts: true,
         network: true,
@@ -585,9 +943,7 @@ function EditorContent(props: {
       });
 
       const next = [...ops(), ...added];
-      ops.set(next);
-      redoStack.set([]);
-      await syncRedactionBacking(next);
+      commitChange(next);
 
       // Build concise Chinese breakdown summary (e.g. "密钥/Token ×2 · 邮箱 ×1")
       const counts = new Map<string, number>();
@@ -598,7 +954,7 @@ function EditorContent(props: {
         .map(([label, n]) => `${label}×${n}`)
         .join(" · ");
       showToast(
-        `已自动打码 ${report.regions.length} 处（${breakdown}，${report.durationMs}ms）· ⌘Z 可逐项撤销`,
+        `已自动打码 ${report.regions.length} 处（${breakdown}，${report.durationMs}ms）· ⌘Z 可撤销`,
         3600
       );
     } catch (err) {
@@ -608,11 +964,45 @@ function EditorContent(props: {
     }
   }
 
+  function openTextEditOverlay(idx: number) {
+    const list = ops();
+    const target = list[idx];
+    if (!target || target.kind !== "text") return;
+    const { scale, displayW, displayH } = computeFit();
+    selectedIndex.set(idx);
+    textDraft.set({
+      imgX: target.x,
+      imgY: target.y,
+      viewX: Math.max(8, Math.min(displayW - 180, target.x * scale)),
+      viewY: Math.max(8, Math.min(displayH - 40, target.y * scale)),
+      value: target.text,
+      editingIndex: idx,
+    });
+  }
+
   function commitTextDraft() {
     const td = textDraft();
     if (!td) return;
     const trimmed = td.value.trim();
     textDraft.set(null);
+
+    if (td.editingIndex !== null) {
+      const list = ops();
+      const existing = list[td.editingIndex];
+      if (!existing || existing.kind !== "text") return;
+      if (!trimmed) {
+        const next = [...list.slice(0, td.editingIndex), ...list.slice(td.editingIndex + 1)];
+        selectedIndex.set(null);
+        commitChange(next);
+        return;
+      }
+      if (trimmed === existing.text) return;
+      const next = [...list];
+      next[td.editingIndex] = { ...existing, text: trimmed };
+      commitChange(next);
+      return;
+    }
+
     if (!trimmed) return;
     pushOp({
       kind: "text",
@@ -630,7 +1020,7 @@ function EditorContent(props: {
     busyAction.set("copy");
     try {
       const { pixelWidth, pixelHeight } = await RpicApi.exportAnnotatedToClipboard(
-        item.path,
+        curImage().path,
         ops()
       );
       closeActiveEditor();
@@ -669,7 +1059,7 @@ function EditorContent(props: {
         filters: [{ name: "PNG 图片", extensions: ["png"] }],
       });
       if (!dest) return;
-      const saved = await RpicApi.exportAnnotatedToFile(item.path, ops(), dest);
+      const saved = await RpicApi.exportAnnotatedToFile(curImage().path, ops(), dest);
       showToast(`已保存 (${saved.pixelWidth} × ${saved.pixelHeight} px)`);
     } catch (err) {
       showToast(`保存失败：${String(err).replace(/^Error:\s*/i, "")}`, 2600);
@@ -683,15 +1073,16 @@ function EditorContent(props: {
     commitTextDraft();
     busyAction.set("pin");
     try {
-      const saved = await RpicApi.exportAnnotatedToFile(item.path, ops(), "");
+      const img = curImage();
+      const saved = await RpicApi.exportAnnotatedToFile(img.path, ops(), "");
       addPinItem({
         id: `pin-ed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         path: saved.path,
         fileUri: saved.fileUri,
         pixelWidth: saved.pixelWidth,
         pixelHeight: saved.pixelHeight,
-        logicalWidth: item.logicalWidth,
-        logicalHeight: item.logicalHeight,
+        logicalWidth: img.logicalWidth,
+        logicalHeight: img.logicalHeight,
         originX: item.originX,
         originY: item.originY,
         createdAt: Date.now(),
@@ -718,7 +1109,7 @@ function EditorContent(props: {
       const fmt = props.settings().defaultLinkFormat;
       const customTpl = props.settings().customLinkTemplate;
       const outcome = await RpicApi.exportAnnotatedAndUpload(
-        item.path,
+        curImage().path,
         ops(),
         profileId,
         fmt
@@ -750,6 +1141,22 @@ function EditorContent(props: {
     }
   }
 
+  function handleEscape() {
+    if (textDraft()) {
+      textDraft.set(null);
+      return;
+    }
+    if (activeTool() === "crop") {
+      cancelCropMode();
+      return;
+    }
+    if (selectedIndex() !== null) {
+      selectedIndex.set(null);
+      return;
+    }
+    closeActiveEditor();
+  }
+
   // Keyboard shortcuts (disabled for single-letter keys while typing into text callout)
   cleanup(keymap.bind("mod+z", handleUndo, { when: "notEditing" }));
   cleanup(keymap.bind("mod+shift+z", handleRedo, { when: "notEditing" }));
@@ -757,14 +1164,27 @@ function EditorContent(props: {
   cleanup(keymap.bind("mod+s", () => void handleSave(), { when: "notEditing" }));
   cleanup(keymap.bind("mod+u", () => void handleUpload(), { when: "notEditing" }));
   cleanup(keymap.bind("p", () => void handlePin(), { when: "notEditing" }));
+  cleanup(keymap.bind("v", () => selectTool("select"), { when: "notEditing" }));
+  cleanup(keymap.bind("c", () => enterCropMode(), { when: "notEditing" }));
+  cleanup(keymap.bind("backspace", handleDeleteSelected, { when: "notEditing" }));
+  cleanup(keymap.bind("delete", handleDeleteSelected, { when: "notEditing" }));
+  cleanup(
+    keymap.bind(
+      "enter",
+      () => {
+        if (activeTool() === "crop" && cropRect()) {
+          void applyCrop();
+        }
+      },
+      { when: "notEditing" }
+    )
+  );
+  cleanup(keymap.bind("escape", handleEscape, { when: "notEditing" }));
   for (const t of TOOLS) {
     cleanup(
       keymap.bind(
         t.shortcut,
-        () => {
-          commitTextDraft();
-          activeTool.set(t.id);
-        },
+        () => selectTool(t.id),
         { when: "notEditing" }
       )
     );
@@ -772,25 +1192,122 @@ function EditorContent(props: {
 
   function handleCanvasDown(vx: number, vy: number) {
     if (busyAction()) return;
+    const img = curImage();
     const { scale, displayW, displayH } = computeFit();
-    const ix = Math.max(0, Math.min(item.pixelWidth, vx / scale));
-    const iy = Math.max(0, Math.min(item.pixelHeight, vy / scale));
+    const ix = Math.max(0, Math.min(img.pixelWidth, vx / scale));
+    const iy = Math.max(0, Math.min(img.pixelHeight, vy / scale));
     const tool = activeTool();
     const spec = sizeSpec();
+    const hitTol = 11 / Math.max(0.15, scale);
+
+    if (tool === "crop") {
+      const curCrop = cropRect();
+      if (curCrop) {
+        const handle = hitTestCropHandle(curCrop, ix, iy, 13 / Math.max(0.15, scale));
+        if (handle) {
+          cropDrag = {
+            mode: handle,
+            startImg: { x: ix, y: iy },
+            startRect: { ...curCrop },
+          };
+          return;
+        }
+      }
+      const fresh: Rect = { x: ix, y: iy, width: 0, height: 0 };
+      cropRect.set(fresh);
+      cropDrag = {
+        mode: "create",
+        startImg: { x: ix, y: iy },
+        startRect: fresh,
+      };
+      return;
+    }
+
+    if (tool === "select") {
+      commitTextDraft();
+      const list = ops();
+      const curSel = selectedIndex();
+      // 1) Check resize handles on currently selected object first
+      if (curSel !== null && curSel >= 0 && curSel < list.length) {
+        const selOp = list[curSel];
+        const handle = hitTestHandle(selOp, ix, iy, 13 / Math.max(0.15, scale));
+        if (handle) {
+          selectDrag = {
+            mode: "resize",
+            index: curSel,
+            handle,
+            startImg: { x: ix, y: iy },
+            origOp:
+              selOp.kind === "pen" || selOp.kind === "highlighter"
+                ? { ...selOp, points: selOp.points.map(([x, y]) => [x, y] as [number, number]) }
+                : { ...selOp },
+            preDragSnapshot: takeSnapshot(),
+            moved: false,
+          };
+          isTransformingRedaction.set(isRedactionOp(selOp));
+          return;
+        }
+      }
+
+      // 2) Hit-test all annotations top-to-bottom
+      const hitIdx = hitTestOp(list, ix, iy, hitTol);
+      if (hitIdx < 0) {
+        selectedIndex.set(null);
+        lastSelectClickIdx = -1;
+        return;
+      }
+
+      const now = Date.now();
+      const hitOp = list[hitIdx];
+      selectedIndex.set(hitIdx);
+
+      // Double-click on an existing text annotation opens inline editing in place
+      if (hitOp.kind === "text" && hitIdx === lastSelectClickIdx && now - lastSelectClickTime < 380) {
+        lastSelectClickIdx = -1;
+        lastSelectClickTime = 0;
+        openTextEditOverlay(hitIdx);
+        return;
+      }
+      lastSelectClickIdx = hitIdx;
+      lastSelectClickTime = now;
+
+      selectDrag = {
+        mode: "move",
+        index: hitIdx,
+        startImg: { x: ix, y: iy },
+        origOp:
+          hitOp.kind === "pen" || hitOp.kind === "highlighter"
+            ? { ...hitOp, points: hitOp.points.map(([x, y]) => [x, y] as [number, number]) }
+            : { ...hitOp },
+        preDragSnapshot: takeSnapshot(),
+        moved: false,
+      };
+      isTransformingRedaction.set(isRedactionOp(hitOp));
+      return;
+    }
 
     if (tool === "text") {
       commitTextDraft();
+      // Clicking an existing text object while in Text tool edits it directly instead of overlapping!
+      const existingIdx = hitTestOp(ops(), ix, iy, hitTol);
+      if (existingIdx >= 0 && ops()[existingIdx].kind === "text") {
+        openTextEditOverlay(existingIdx);
+        return;
+      }
+      selectedIndex.set(null);
       textDraft.set({
         imgX: ix,
         imgY: iy,
         viewX: Math.max(8, Math.min(displayW - 180, vx)),
         viewY: Math.max(8, Math.min(displayH - 40, vy)),
         value: "",
+        editingIndex: null,
       });
       return;
     }
 
     commitTextDraft();
+    selectedIndex.set(null);
 
     if (tool === "step") {
       const n = nextStepNumber();
@@ -859,12 +1376,57 @@ function EditorContent(props: {
   }
 
   function handleCanvasMove(vx: number, vy: number, shiftHeld: boolean) {
+    const img = curImage();
+    const { scale } = computeFit();
+    let ix = Math.max(0, Math.min(img.pixelWidth, vx / scale));
+    let iy = Math.max(0, Math.min(img.pixelHeight, vy / scale));
+
+    if (cropDrag) {
+      if (cropDrag.mode === "create") {
+        const next = normalizeRect(
+          cropDrag.startImg.x,
+          cropDrag.startImg.y,
+          ix - cropDrag.startImg.x,
+          iy - cropDrag.startImg.y
+        );
+        cropRect.set(next);
+      } else {
+        const dx = ix - cropDrag.startImg.x;
+        const dy = iy - cropDrag.startImg.y;
+        cropRect.set(
+          applyCropHandleDrag(
+            cropDrag.startRect,
+            cropDrag.mode,
+            dx,
+            dy,
+            img.pixelWidth,
+            img.pixelHeight
+          )
+        );
+      }
+      return;
+    }
+
+    if (selectDrag) {
+      const dx = ix - selectDrag.startImg.x;
+      const dy = iy - selectDrag.startImg.y;
+      if (!selectDrag.moved && Math.hypot(dx, dy) < 2) return;
+      selectDrag.moved = true;
+      const list = ops();
+      if (selectDrag.index < 0 || selectDrag.index >= list.length) return;
+      const updated =
+        selectDrag.mode === "move"
+          ? translateOp(selectDrag.origOp, dx, dy)
+          : resizeOp(selectDrag.origOp, selectDrag.handle!, ix, iy, shiftHeld);
+      const next = [...list];
+      next[selectDrag.index] = updated;
+      ops.set(next);
+      return;
+    }
+
     if (!isDrawing) return;
     const cur = draftOp();
     if (!cur) return;
-    const { scale } = computeFit();
-    let ix = Math.max(0, Math.min(item.pixelWidth, vx / scale));
-    let iy = Math.max(0, Math.min(item.pixelHeight, vy / scale));
 
     if (cur.kind === "arrow") {
       if (shiftHeld) {
@@ -915,6 +1477,31 @@ function EditorContent(props: {
   }
 
   function handleCanvasUp() {
+    if (cropDrag) {
+      const wasCreate = cropDrag.mode === "create";
+      cropDrag = null;
+      const cur = cropRect();
+      if (wasCreate && cur && (cur.width < 16 || cur.height < 16)) {
+        const img = curImage();
+        cropRect.set({ x: 0, y: 0, width: img.pixelWidth, height: img.pixelHeight });
+      }
+      return;
+    }
+
+    if (selectDrag) {
+      const finishedDrag = selectDrag;
+      selectDrag = null;
+      isTransformingRedaction.set(false);
+      if (finishedDrag.moved) {
+        undoStack.update((u) => [...u, finishedDrag.preDragSnapshot]);
+        redoStack.set([]);
+        if (isRedactionOp(finishedDrag.origOp)) {
+          void syncRedactionBacking(ops());
+        }
+      }
+      return;
+    }
+
     if (!isDrawing) return;
     isDrawing = false;
     const finished = draftOp();
@@ -940,15 +1527,32 @@ function EditorContent(props: {
   function drawAnnotations(cx: CanvasRenderingContext2D, size: CanvasSize) {
     cx.clearRect(0, 0, size.width, size.height);
     const { scale } = computeFit();
+    const list = ops();
+    const editingIdx = textDraft()?.editingIndex ?? null;
+    const selIdx = selectedIndex();
+
     cx.save();
     cx.scale(scale, scale);
 
-    for (const op of ops()) {
-      drawCanvasOp(cx, op, false);
+    for (let i = 0; i < list.length; i += 1) {
+      if (editingIdx === i) continue;
+      drawCanvasOp(cx, list[i], false);
     }
     const draft = draftOp();
     if (draft) {
       drawCanvasOp(cx, draft, true);
+    }
+
+    // Selection bounding box & resize handles
+    if (selIdx !== null && selIdx >= 0 && selIdx < list.length && activeTool() === "select") {
+      drawSelectionOverlay(cx, list[selIdx], scale, isTransformingRedaction());
+    }
+
+    // Secondary crop overlay & handles
+    const cr = cropRect();
+    if (activeTool() === "crop" && cr) {
+      const img = curImage();
+      drawCropOverlay(cx, cr, img.pixelWidth, img.pixelHeight, scale);
     }
     cx.restore();
   }
@@ -978,6 +1582,17 @@ function EditorContent(props: {
 
   function selectTool(t: ToolKind) {
     commitTextDraft();
+    if (t === "crop") {
+      enterCropMode();
+      return;
+    }
+    if (activeTool() === "crop") {
+      cropRect.set(null);
+      cropDrag = null;
+    }
+    if (t !== "select") {
+      selectedIndex.set(null);
+    }
     activeTool.set(t);
   }
 
@@ -1068,9 +1683,12 @@ function EditorContent(props: {
     const items: MenuButtonItem[] = [];
     if (!showInlineUndoRedo()) {
       items.push(
-        { id: "action:undo", label: "撤销 (⌘Z)", disabled: ops().length === 0 },
+        { id: "action:undo", label: "撤销 (⌘Z)", disabled: undoStack().length === 0 },
         { id: "action:redo", label: "重做 (⌘⇧Z)", disabled: redoStack().length === 0 }
       );
+    }
+    if (selectedIndex() !== null) {
+      items.push({ id: "action:deleteSelected", label: "删除选中标注 (⌫)", destructive: true });
     }
     if (platform.os === "macos") {
       items.push({
@@ -1099,6 +1717,9 @@ function EditorContent(props: {
         break;
       case "action:redo":
         handleRedo();
+        break;
+      case "action:deleteSelected":
+        handleDeleteSelected();
         break;
       case "action:smartRedact":
         void handleSmartRedact();
@@ -1204,7 +1825,7 @@ function EditorContent(props: {
                 return (
                   <Button
                     accessibilityLabel={`颜色 ${c()}`}
-                    onPress={() => activeColor.set(c())}
+                    onPress={() => applyColorChoice(c())}
                     style={{
                       width: 30,
                       height: 30,
@@ -1250,7 +1871,7 @@ function EditorContent(props: {
                 return (
                   <Button
                     accessibilityLabel={`粗细 ${s().label}`}
-                    onPress={() => activeSize.set(s().id)}
+                    onPress={() => applySizeChoice(s().id)}
                     style={{
                       flex: 1,
                       height: 28,
@@ -1316,14 +1937,79 @@ function EditorContent(props: {
           borderBottomColor: token("border"),
         }}
       >
-        {/* Leading group: collapsed tool-family menus (max 3 groups per HIG) */}
+        {/* Leading group: Select + 3 collapsed tool-family menus + Secondary Crop */}
         <View
           desktop={{ windowDrag: false }}
           style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}
         >
+          <Button
+            accessibilityLabel="选择对象"
+            tooltip={<TooltipPill text="选择 / 拖动 / 改字 / 删除 (V)" />}
+            onPress={() => selectTool("select")}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              borderCurve: "continuous",
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor:
+                activeTool() === "select" ? "rgba(10, 132, 255, 0.14)" : "transparent",
+              cursor: "pointer",
+            }}
+            hoverStyle={{
+              backgroundColor:
+                activeTool() === "select"
+                  ? "rgba(10, 132, 255, 0.18)"
+                  : getPlatformPalette().subtleHoverBg,
+            }}
+          >
+            <NativeIcon
+              name="select"
+              size={14.5}
+              weight={activeTool() === "select" ? "semibold" : "regular"}
+              color={activeTool() === "select" ? "#0A84FF" : token("foreground")}
+            />
+          </Button>
           {toolGroupButton(TOOL_GROUPS[0])}
           {toolGroupButton(TOOL_GROUPS[1])}
           {toolGroupButton(TOOL_GROUPS[2])}
+          <Button
+            accessibilityLabel="二次裁边"
+            tooltip={<TooltipPill text="二次裁边 (C)" />}
+            disabled={busyAction() !== null}
+            onPress={() => {
+              if (activeTool() === "crop") {
+                cancelCropMode();
+              } else {
+                enterCropMode();
+              }
+            }}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              borderCurve: "continuous",
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor:
+                activeTool() === "crop" ? "rgba(10, 132, 255, 0.14)" : "transparent",
+              cursor: "pointer",
+            }}
+            hoverStyle={{
+              backgroundColor:
+                activeTool() === "crop"
+                  ? "rgba(10, 132, 255, 0.18)"
+                  : getPlatformPalette().subtleHoverBg,
+            }}
+          >
+            <NativeIcon
+              name="crop"
+              size={15}
+              weight={activeTool() === "crop" ? "semibold" : "regular"}
+              color={activeTool() === "crop" ? "#0A84FF" : token("foreground")}
+            />
+          </Button>
         </View>
 
         {/* Center group: style inspector popover (color well + stroke size) */}
@@ -1344,7 +2030,7 @@ function EditorContent(props: {
               <Button
                 accessibilityLabel="撤销"
                 tooltip={<TooltipPill text="撤销 (⌘Z)" />}
-                disabled={ops().length === 0}
+                disabled={undoStack().length === 0}
                 onPress={handleUndo}
                 style={{
                   width: 28,
@@ -1352,7 +2038,7 @@ function EditorContent(props: {
                   borderRadius: 7,
                   alignItems: "center",
                   justifyContent: "center",
-                  opacity: ops().length === 0 ? 0.35 : 1,
+                  opacity: undoStack().length === 0 ? 0.35 : 1,
                   cursor: "pointer",
                 }}
                 hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
@@ -1485,9 +2171,9 @@ function EditorContent(props: {
                 backgroundColor: "transparent",
               }}
             >
-              {/* Persistent original image as zero-flash floor */}
+              {/* Persistent current base image as zero-flash floor */}
               <Image
-                src={item.fileUri}
+                src={curImage().fileUri}
                 fadeDuration={0}
                 style={{
                   position: "absolute",
@@ -1546,7 +2232,12 @@ function EditorContent(props: {
                   width: fit.displayW,
                   height: fit.displayH,
                   zIndex: 3,
-                  cursor: activeTool() === "text" ? "text" : "crosshair",
+                  cursor:
+                    activeTool() === "text"
+                      ? "text"
+                      : activeTool() === "select"
+                        ? "default"
+                        : "crosshair",
                 }}
               />
 
@@ -1615,6 +2306,89 @@ function EditorContent(props: {
           );
         }}
 
+        {/* Floating Secondary Crop action pill */}
+        <If when={activeTool() === "crop" && cropRect() !== null}>
+          <View
+            style={{
+              position: "absolute",
+              bottom: 34,
+              left: 0,
+              right: 0,
+              alignItems: "center",
+              zIndex: 12,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 999,
+                backgroundColor: isDark() ? "rgba(32, 33, 38, 0.94)" : "rgba(255, 255, 255, 0.96)",
+                borderWidth: 1,
+                borderColor: isDark() ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.10)",
+                boxShadow: "0 8px 24px rgba(0, 0, 0, 0.22)",
+              }}
+            >
+              <Button
+                accessibilityLabel="取消裁剪"
+                disabled={busyAction() !== null}
+                onPress={cancelCropMode}
+                style={{
+                  height: 28,
+                  paddingHorizontal: 12,
+                  borderRadius: 999,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: isDark() ? "rgba(255,255,255,0.10)" : "#F1F3F4",
+                  cursor: "pointer",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "500",
+                    color: isDark() ? "#F2F2F7" : "#3C4043",
+                    userSelect: "none",
+                  }}
+                >
+                  取消 (Esc)
+                </Text>
+              </Button>
+              <Button
+                accessibilityLabel="应用裁剪"
+                disabled={busyAction() !== null}
+                onPress={() => void applyCrop()}
+                style={{
+                  height: 28,
+                  paddingHorizontal: 14,
+                  borderRadius: 999,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: "#0A84FF",
+                  cursor: "pointer",
+                }}
+                hoverStyle={{ backgroundColor: "#0071E3" }}
+              >
+                <NativeIcon name="check" size={12} weight="semibold" color="#FFFFFF" />
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    color: "#FFFFFF",
+                    userSelect: "none",
+                  }}
+                >
+                  {busyAction() === "crop" ? "裁剪中…" : "应用裁剪 (↵)"}
+                </Text>
+              </Button>
+            </View>
+          </View>
+        </If>
+
         {/* Status footer hint */}
         <View
           style={{
@@ -1633,7 +2407,11 @@ function EditorContent(props: {
               userSelect: "none",
             }}
           >
-            {`${item.pixelWidth} × ${item.pixelHeight} px · ${ops().length} 项标注 · Shift 约束角度/正方 · 右键或 ⌘Z 撤销`}
+            {activeTool() === "crop"
+              ? "拖动边角或框选裁边区域 · 回车应用 · Esc 取消"
+              : activeTool() === "select" && selectedIndex() !== null
+                ? "已选中标注 · 拖动移动或调整手柄 · 双击文字修改 · ⌫ 删除"
+                : `${curImage().pixelWidth} × ${curImage().pixelHeight} px · ${ops().length} 项标注 · V 选对象 · C 裁边 · ⌘Z 撤销`}
           </Text>
         </View>
 
@@ -1690,7 +2468,6 @@ export function AnnotationEditorWindow(props: AnnotationEditorWindowProps) {
               controls: "system",
             }}
             closeOnPress
-            closeOnEscape
             onOpenChange={(e) => {
               if (!e.open) closeActiveEditor();
             }}

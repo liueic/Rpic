@@ -1,8 +1,14 @@
 //! Cross-platform screen capture fallback (Windows / Linux) powered by `xcap`.
 
+use std::path::Path;
+
 use xcap::{Monitor, Window};
 
 use crate::{CaptureError, RawDisplayCapture, ScreenPermissionStatus, WindowRect, clip_window_to_display};
+
+pub fn start_native_file_drag(_path: &Path) -> Result<bool, CaptureError> {
+    Ok(false)
+}
 
 pub fn check_screen_permission() -> ScreenPermissionStatus {
     ScreenPermissionStatus {

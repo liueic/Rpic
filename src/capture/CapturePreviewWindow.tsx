@@ -159,6 +159,8 @@ function PreviewCardContent(props: {
 
   let pillTimer: ReturnType<typeof setTimeout> | null = null;
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
+  let fileDragOrigin: { x: number; y: number } | null = null;
+  let fileDragStarted = false;
 
   cleanup(() => {
     if (pillTimer !== null) clearTimeout(pillTimer);
@@ -439,9 +441,45 @@ function PreviewCardContent(props: {
         </Text>
       </View>
 
-      {/* Rounded screenshot thumbnail preview (also draggable; double-click to Pin) */}
+      {/* Rounded screenshot thumbnail preview: drag outward to share PNG file to WeChat/Feishu/Browser/Finder; double-click to Pin */}
       <View
-        desktop={{ windowDrag: true }}
+        desktop={{ windowDrag: false }}
+        tooltip={
+          <View
+            style={{
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 6,
+              backgroundColor: "rgba(24, 24, 28, 0.92)",
+              borderWidth: 0.5,
+              borderColor: "rgba(255, 255, 255, 0.14)",
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "500", color: "#FFFFFF" }}>
+              拖出文件到微信 / 飞书 / 浏览器，或双击贴图（拖顶栏移动卡片）
+            </Text>
+          </View>
+        }
+        onPressDown={(e) => {
+          fileDragOrigin = { x: e.position.x, y: e.position.y };
+          fileDragStarted = false;
+        }}
+        onMouseMove={(e) => {
+          if (!fileDragOrigin || fileDragStarted) return;
+          const dist = Math.hypot(
+            e.position.x - fileDragOrigin.x,
+            e.position.y - fileDragOrigin.y
+          );
+          if (dist >= 5) {
+            fileDragStarted = true;
+            fileDragOrigin = null;
+            RpicApi.startFileDrag(props.card.path);
+          }
+        }}
+        onMouseUp={() => {
+          fileDragOrigin = null;
+          fileDragStarted = false;
+        }}
         onPress={(e) => {
           if (e.clickCount >= 2) handlePin();
         }}
@@ -450,6 +488,7 @@ function PreviewCardContent(props: {
           alignItems: "center",
           justifyContent: "center",
           position: "relative",
+          cursor: "grab",
         }}
       >
         <View

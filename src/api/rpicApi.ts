@@ -933,6 +933,20 @@ export const RpicApi = {
     }
   },
 
+  measureCaptureRuler(
+    sessionId: string,
+    x: number,
+    y: number,
+    threshold = 16
+  ): RulerMeasurement | null {
+    try {
+      const raw = RpicEngine.measureCaptureRuler(sessionId, x, y, threshold);
+      return JSON.parse(raw) as RulerMeasurement;
+    } catch {
+      return null;
+    }
+  },
+
   async cropCaptureToFile(
     sessionId: string,
     x: number,
@@ -1027,6 +1041,45 @@ export const RpicApi = {
   removePinTempFile(path: string): boolean {
     try {
       return RpicEngine.removePinTempFile(path);
+    } catch {
+      return false;
+    }
+  },
+
+  async cleanupCaptureTempFiles(maxAgeSecs = 86400): Promise<number> {
+    try {
+      const fn = (
+        RpicEngine as unknown as {
+          cleanupCaptureTempFiles?: (maxAgeSecs: number) => Promise<number>;
+        }
+      ).cleanupCaptureTempFiles;
+      if (typeof fn !== "function") return 0;
+      return await fn(maxAgeSecs);
+    } catch {
+      return 0;
+    }
+  },
+
+  async cropImageFile(
+    srcPath: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<CroppedFileResult> {
+    const raw = await RpicEngine.cropImageFile(srcPath, x, y, width, height);
+    return JSON.parse(raw) as CroppedFileResult;
+  },
+
+  startFileDrag(path: string): boolean {
+    try {
+      const fn = (
+        RpicEngine as unknown as {
+          startFileDrag?: (path: string) => boolean;
+        }
+      ).startFileDrag;
+      if (typeof fn !== "function") return false;
+      return Boolean(fn(path));
     } catch {
       return false;
     }
@@ -1137,6 +1190,32 @@ export interface LoupeSample {
   hex: string;
   gridSize: number;
   rgb: number[];
+}
+
+export interface RulerMeasurement {
+  cursorX: number;
+  cursorY: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  distLeft: number;
+  distRight: number;
+  distTop: number;
+  distBottom: number;
+  pixelDistLeft: number;
+  pixelDistRight: number;
+  pixelDistTop: number;
+  pixelDistBottom: number;
+  hitLeft: boolean;
+  hitRight: boolean;
+  hitTop: boolean;
+  hitBottom: boolean;
+  scaleFactor: number;
 }
 
 export interface CroppedFileResult {

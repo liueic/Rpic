@@ -1,14 +1,21 @@
 //! macOS native screen capture backend using `ScreenCaptureKit` + `CoreGraphics`.
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr;
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use image::RgbaImage;
-use objc2::AnyThread;
 use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+    NSDraggingSource, NSImage, NSPasteboardWriting,
+};
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize,
 };
@@ -18,7 +25,7 @@ use objc2_core_graphics::{
     CGImage, CGImageAlphaInfo, CGMainDisplayID, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
 };
-use objc2_foundation::{NSArray, NSError};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
     SCWindow,
@@ -435,4 +442,124 @@ fn dict_get_rect(dict: &CFDictionary, key: *const c_void) -> Option<CGRect> {
     };
     let ok = unsafe { CGRectMakeWithDictionaryRepresentation(val, &mut rect) };
     if ok { Some(rect) } else { None }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RpicFileDragSource"]
+    struct RpicFileDragSource;
+
+    unsafe impl NSObjectProtocol for RpicFileDragSource {}
+
+    unsafe impl NSDraggingSource for RpicFileDragSource {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn dragging_session_source_operation_mask(
+            &self,
+            _session: &NSDraggingSession,
+            _context: NSDraggingContext,
+        ) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+    }
+);
+
+impl RpicFileDragSource {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![mtm.alloc::<Self>(), init] }
+    }
+}
+
+thread_local! {
+    static ACTIVE_DRAG_SOURCE: std::cell::RefCell<Option<Retained<RpicFileDragSource>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Initiates a native macOS `NSDraggingSession` carrying `file://` URL of `path` so the user
+/// can drag the screenshot directly into WeChat, Feishu, Slack, Finder, Chrome, or Typora.
+pub fn start_native_file_drag(path: &Path) -> Result<bool, CaptureError> {
+    if !path.is_file() {
+        return Err(CaptureError::Backend(format!(
+            "待拖拽的文件不存在: {}",
+            path.display()
+        )));
+    }
+
+    let owned = path.to_path_buf();
+    if let Some(mtm) = MainThreadMarker::new() {
+        Ok(start_native_file_drag_on_main(mtm, &owned))
+    } else {
+        let mut started = false;
+        DispatchQueue::main().exec_sync(|| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                started = start_native_file_drag_on_main(mtm, &owned);
+            }
+        });
+        Ok(started)
+    }
+}
+
+fn start_native_file_drag_on_main(mtm: MainThreadMarker, path: &Path) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(event) = app.currentEvent() else {
+        return false;
+    };
+    let Some(window) = event.window(mtm).or_else(|| app.keyWindow()) else {
+        return false;
+    };
+    let Some(content_view) = window.contentView() else {
+        return false;
+    };
+
+    let path_str = path.to_string_lossy();
+    let ns_path = NSString::from_str(&path_str);
+    let file_url = NSURL::fileURLWithPath(&ns_path);
+    let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*file_url);
+    let drag_item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+
+    // Load a crisp drag preview image sized to a pleasant macOS drag badge (max 156pt).
+    let preview_img = NSImage::initWithContentsOfFile(NSImage::alloc(), &ns_path);
+    let (draw_w, draw_h) = if let Some(ref img) = preview_img {
+        let sz = img.size();
+        if sz.width > 0.0 && sz.height > 0.0 {
+            let max_side = 156.0_f64;
+            let scale = (max_side / sz.width.max(sz.height)).min(1.0);
+            ((sz.width * scale).max(48.0), (sz.height * scale).max(48.0))
+        } else {
+            (120.0, 90.0)
+        }
+    } else {
+        (120.0, 90.0)
+    };
+
+    let win_pt = event.locationInWindow();
+    let view_pt = content_view.convertPoint_fromView(win_pt, None);
+    let drag_frame = NSRect {
+        origin: NSPoint {
+            x: view_pt.x - draw_w * 0.5,
+            y: view_pt.y - draw_h * 0.5,
+        },
+        size: NSSize {
+            width: draw_w,
+            height: draw_h,
+        },
+    };
+    let contents: Option<&AnyObject> = preview_img.as_deref().map(|i| i as &AnyObject);
+    unsafe {
+        drag_item.setDraggingFrame_contents(drag_frame, contents);
+    }
+
+    let items = NSArray::from_retained_slice(&[drag_item]);
+    let source = RpicFileDragSource::new(mtm);
+    let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
+
+    let _session = content_view.beginDraggingSessionWithItems_event_source(
+        &items,
+        &event,
+        source_proto,
+    );
+    ACTIVE_DRAG_SOURCE.with(|slot| {
+        *slot.borrow_mut() = Some(source);
+    });
+    true
 }
