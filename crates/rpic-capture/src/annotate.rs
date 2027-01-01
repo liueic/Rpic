@@ -84,6 +84,9 @@ pub enum AnnotationOp {
         height: f32,
         #[serde(rename = "blockSize", default = "default_block_size")]
         block_size: u32,
+        /// Per-op entropy seed for anti-Depix grid jitter & color dither.
+        #[serde(default)]
+        seed: u64,
     },
     Blur {
         x: f32,
@@ -92,6 +95,21 @@ pub enum AnnotationOp {
         height: f32,
         #[serde(default = "default_blur_radius")]
         radius: u32,
+        /// Per-op entropy seed for anti-deconvolution quantization & dither.
+        #[serde(default)]
+        seed: u64,
+    },
+    /// 0-bit information-theoretically irreversible redaction.
+    /// When `color` is `None`/empty, samples ONLY the perimeter ring strictly OUTSIDE the
+    /// box to compute an adaptive seamless background fill (never reading a single interior
+    /// pixel). When `color` is `Some("#RRGGBB")`, fills with that exact solid color.
+    Erase {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        color: Option<String>,
     },
 }
 
@@ -125,8 +143,9 @@ pub fn apply_annotations(img: &mut RgbaImage, ops: &[AnnotationOp]) {
                 width,
                 height,
                 block_size,
+                seed,
             } => {
-                apply_pixelate(img, *x, *y, *width, *height, (*block_size).clamp(4, 96));
+                apply_pixelate(img, *x, *y, *width, *height, (*block_size).clamp(8, 96), *seed);
             }
             AnnotationOp::Blur {
                 x,
@@ -134,8 +153,18 @@ pub fn apply_annotations(img: &mut RgbaImage, ops: &[AnnotationOp]) {
                 width,
                 height,
                 radius,
+                seed,
             } => {
-                apply_blur(img, *x, *y, *width, *height, (*radius).clamp(2, 64));
+                apply_blur(img, *x, *y, *width, *height, (*radius).clamp(6, 64), *seed);
+            }
+            AnnotationOp::Erase {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                apply_erase(img, *x, *y, *width, *height, color.as_deref());
             }
             AnnotationOp::Text {
                 x,
@@ -162,8 +191,8 @@ pub fn apply_annotations(img: &mut RgbaImage, ops: &[AnnotationOp]) {
     }
 }
 
-/// Applies ONLY pixel-redaction ops (`Pixelate` and `Blur`) to produce a live preview backing
-/// image while the frontend `<Canvas>` continues rendering vector annotations at 60fps.
+/// Applies ONLY pixel-redaction ops (`Pixelate`, `Blur`, `Erase`) to produce a live preview
+/// backing image while the frontend `<Canvas>` continues rendering vector annotations at 60fps.
 pub fn apply_redactions_only(img: &mut RgbaImage, ops: &[AnnotationOp]) {
     for op in ops {
         match op {
@@ -173,14 +202,23 @@ pub fn apply_redactions_only(img: &mut RgbaImage, ops: &[AnnotationOp]) {
                 width,
                 height,
                 block_size,
-            } => apply_pixelate(img, *x, *y, *width, *height, (*block_size).clamp(4, 96)),
+                seed,
+            } => apply_pixelate(img, *x, *y, *width, *height, (*block_size).clamp(8, 96), *seed),
             AnnotationOp::Blur {
                 x,
                 y,
                 width,
                 height,
                 radius,
-            } => apply_blur(img, *x, *y, *width, *height, (*radius).clamp(2, 64)),
+                seed,
+            } => apply_blur(img, *x, *y, *width, *height, (*radius).clamp(6, 64), *seed),
+            AnnotationOp::Erase {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => apply_erase(img, *x, *y, *width, *height, color.as_deref()),
             _ => {}
         }
     }
@@ -207,61 +245,217 @@ fn clamp_region(
     }
 }
 
-/// Block-averaging privacy mosaic pixelation.
-fn apply_pixelate(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, block: u32) {
-    let Some((rx, ry, rw, rh)) = clamp_region(img.width(), img.height(), x, y, w, h) else {
-        return;
-    };
-    let stride = img.width() as usize * 4;
-    let raw = img.as_mut();
-    let step = block.max(4);
+/// SplitMix64 fast deterministic PRNG step (used for per-op jitter & dither).
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
-    let mut by = ry;
-    while by < ry + rh {
-        let bh = step.min(ry + rh - by);
-        let mut bx = rx;
-        while bx < rx + rw {
-            let bw = step.min(rx + rw - bx);
-            let mut sum_r: u64 = 0;
-            let mut sum_g: u64 = 0;
-            let mut sum_b: u64 = 0;
-            let mut sum_a: u64 = 0;
-            let count = (bw as u64) * (bh as u64);
-
-            for py in by..(by + bh) {
-                let row_off = py as usize * stride;
-                for px in bx..(bx + bw) {
-                    let off = row_off + px as usize * 4;
-                    sum_r += u64::from(raw[off]);
-                    sum_g += u64::from(raw[off + 1]);
-                    sum_b += u64::from(raw[off + 2]);
-                    sum_a += u64::from(raw[off + 3]);
-                }
-            }
-
-            let avg = [
-                (sum_r / count) as u8,
-                (sum_g / count) as u8,
-                (sum_b / count) as u8,
-                (sum_a / count) as u8,
-            ];
-
-            for py in by..(by + bh) {
-                let row_off = py as usize * stride;
-                for px in bx..(bx + bw) {
-                    let off = row_off + px as usize * 4;
-                    raw[off..off + 4].copy_from_slice(&avg);
-                }
-            }
-
-            bx += step;
-        }
-        by += step;
+fn effective_seed(seed: u64, rx: u32, ry: u32, rw: u32, rh: u32) -> u64 {
+    if seed != 0 {
+        seed
+    } else {
+        // Fallback non-zero seed mixed from coordinates when legacy caller omitted `seed`
+        ((u64::from(rx) << 48) ^ (u64::from(ry) << 32) ^ (u64::from(rw) << 16) ^ u64::from(rh))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            | 1
     }
 }
 
-/// Fast $O(N)$ separable 3-pass box blur approximating true Gaussian blur.
-fn apply_blur(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, radius: u32) {
+/// 0-bit information-theoretically irreversible redaction (`I(secret; output) == 0`).
+///
+/// Never reads a single pixel from inside `[rx..rx+rw, ry..ry+rh]`.
+/// - If `color` is `Some(hex)` (non-empty): fills the box with that exact solid color.
+/// - If `color` is `None`/empty: samples ONLY the 2px perimeter ring strictly OUTSIDE the
+///   box, takes the per-channel median RGB (resilient to stray adjacent strokes), and fills
+///   the entire interior with that single uniform solid color ("无痕擦除").
+fn apply_erase(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, color: Option<&str>) {
+    let Some((rx, ry, rw, rh)) = clamp_region(img.width(), img.height(), x, y, w, h) else {
+        return;
+    };
+
+    let fill_rgb = match color.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex) => parse_hex_rgb(hex),
+        None => sample_exterior_median_rgb(img, rx, ry, rw, rh),
+    };
+    let fill = [fill_rgb[0], fill_rgb[1], fill_rgb[2], 255];
+
+    let stride = img.width() as usize * 4;
+    let raw = img.as_mut();
+    for py in ry..(ry + rh) {
+        let row_off = py as usize * stride;
+        for px in rx..(rx + rw) {
+            let off = row_off + px as usize * 4;
+            raw[off..off + 4].copy_from_slice(&fill);
+        }
+    }
+}
+
+/// Samples ONLY pixels strictly outside `[rx..rx+rw, ry..ry+rh]` (a 2px outer border ring)
+/// and returns their per-channel median RGB so adaptive erase never leaks a single interior bit.
+fn sample_exterior_median_rgb(img: &RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32) -> [u8; 3] {
+    let img_w = img.width();
+    let img_h = img.height();
+    let stride = img_w as usize * 4;
+    let raw = img.as_raw();
+
+    let mut rs = Vec::with_capacity(256);
+    let mut gs = Vec::with_capacity(256);
+    let mut bs = Vec::with_capacity(256);
+
+    let mut push_px = |px: u32, py: u32| {
+        let off = py as usize * stride + px as usize * 4;
+        rs.push(raw[off]);
+        gs.push(raw[off + 1]);
+        bs.push(raw[off + 2]);
+    };
+
+    // Top ring (up to 2px above ry)
+    for dy in 1..=2u32 {
+        if let Some(py) = ry.checked_sub(dy) {
+            for px in rx..(rx + rw) {
+                push_px(px, py);
+            }
+        }
+    }
+    // Bottom ring (up to 2px below ry + rh)
+    for dy in 0..2u32 {
+        let py = ry + rh + dy;
+        if py < img_h {
+            for px in rx..(rx + rw) {
+                push_px(px, py);
+            }
+        }
+    }
+    // Left ring (up to 2px left of rx)
+    for dx in 1..=2u32 {
+        if let Some(px) = rx.checked_sub(dx) {
+            for py in ry..(ry + rh) {
+                push_px(px, py);
+            }
+        }
+    }
+    // Right ring (up to 2px right of rx + rw)
+    for dx in 0..2u32 {
+        let px = rx + rw + dx;
+        if px < img_w {
+            for py in ry..(ry + rh) {
+                push_px(px, py);
+            }
+        }
+    }
+
+    if rs.is_empty() {
+        // Region covers the entire image with no exterior pixels: fall back to neutral dark
+        return [24, 24, 28];
+    }
+
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    [rs[mid], gs[mid], bs[mid]]
+}
+
+/// Anti-Depix hardened mosaic pixelation:
+/// 1. Pre-mixes interior pixels with a destructive box blur so sharp glyph edges bleed across tiles.
+/// 2. Shifts the tile grid by a random per-op phase offset `(ox, oy)` (breaks Depix alignment).
+/// 3. Quantizes each block average to 16 levels (4-bit) + injects per-tile random RGB dither
+///    (breaks Depix deterministic linear block-hash dictionary matching).
+fn apply_pixelate(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, block: u32, seed: u64) {
+    let Some((rx, ry, rw, rh)) = clamp_region(img.width(), img.height(), x, y, w, h) else {
+        return;
+    };
+    let rw_u = rw as usize;
+    let rh_u = rh as usize;
+    let stride = img.width() as usize * 4;
+    let step = block.max(12) as usize;
+    let mut rng = effective_seed(seed, rx, ry, rw, rh);
+
+    // Extract region and apply destructive pre-mix blur (radius = step / 2)
+    let raw = img.as_mut();
+    let mut buf = vec![0u8; rw_u * rh_u * 4];
+    for row in 0..rh_u {
+        let src_off = (ry as usize + row) * stride + rx as usize * 4;
+        let dst_off = row * rw_u * 4;
+        buf[dst_off..dst_off + rw_u * 4].copy_from_slice(&raw[src_off..src_off + rw_u * 4]);
+    }
+    let pre_r = (step / 2).clamp(4, 28);
+    let mut tmp = vec![0u8; buf.len()];
+    box_blur_h(&buf, &mut tmp, rw_u, rh_u, pre_r);
+    box_blur_v(&tmp, &mut buf, rw_u, rh_u, pre_r);
+
+    // Random grid phase jitter in [0..step)
+    let jitter_x = (splitmix64(&mut rng) as usize) % step;
+    let jitter_y = (splitmix64(&mut rng) as usize) % step;
+
+    let mut gy = -(jitter_y as isize);
+    while gy < rh_u as isize {
+        let y0 = gy.max(0) as usize;
+        let y1 = (gy + step as isize).min(rh_u as isize) as usize;
+        let mut gx = -(jitter_x as isize);
+        while gx < rw_u as isize {
+            let x0 = gx.max(0) as usize;
+            let x1 = (gx + step as isize).min(rw_u as isize) as usize;
+            if x1 > x0 && y1 > y0 {
+                let mut sum_r: u64 = 0;
+                let mut sum_g: u64 = 0;
+                let mut sum_b: u64 = 0;
+                let mut sum_a: u64 = 0;
+                let count = ((x1 - x0) * (y1 - y0)) as u64;
+
+                for py in y0..y1 {
+                    let row_off = py * rw_u * 4;
+                    for px in x0..x1 {
+                        let off = row_off + px * 4;
+                        sum_r += u64::from(buf[off]);
+                        sum_g += u64::from(buf[off + 1]);
+                        sum_b += u64::from(buf[off + 2]);
+                        sum_a += u64::from(buf[off + 3]);
+                    }
+                }
+
+                // 4-bit quantization (step 16) + random per-tile dither in [-12, +12]
+                let rnd = splitmix64(&mut rng);
+                let dr = ((rnd & 0xFF) as i32 % 25) - 12;
+                let dg = (((rnd >> 8) & 0xFF) as i32 % 25) - 12;
+                let db = (((rnd >> 16) & 0xFF) as i32 % 25) - 12;
+
+                let quant = |avg: u64, delta: i32| -> u8 {
+                    let q = (((avg as i32) + 8) / 16) * 16;
+                    (q + delta).clamp(0, 255) as u8
+                };
+
+                let tile_color = [
+                    quant(sum_r / count, dr),
+                    quant(sum_g / count, dg),
+                    quant(sum_b / count, db),
+                    (sum_a / count) as u8,
+                ];
+
+                for py in y0..y1 {
+                    let dst_row = (ry as usize + py) * stride;
+                    for px in x0..x1 {
+                        let dst_off = dst_row + (rx as usize + px) * 4;
+                        raw[dst_off..dst_off + 4].copy_from_slice(&tile_color);
+                    }
+                }
+            }
+            gx += step as isize;
+        }
+        gy += step as isize;
+    }
+}
+
+/// Anti-deconvolution hardened Gaussian blur:
+/// 1. Destroys high-frequency glyph phase via a coarse downsampled + 4-bit quantized +
+///    randomly dithered bottleneck (eliminating linear shift-invariant kernel invertibility).
+/// 2. Applies 3-pass separable box blur approximating smooth Gaussian falloff.
+fn apply_blur(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, radius: u32, seed: u64) {
     let Some((rx, ry, rw, rh)) = clamp_region(img.width(), img.height(), x, y, w, h) else {
         return;
     };
@@ -269,19 +463,54 @@ fn apply_blur(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, radius: u32) 
     let rh_u = rh as usize;
     let stride = img.width() as usize * 4;
     let raw = img.as_mut();
+    let mut rng = effective_seed(seed, rx, ry, rw, rh);
 
-    // Extract region into contiguous RGBA buffer
+    // Step 1: Destructive coarse bottleneck (collapse into coarse quantized + dithered cells)
+    let cell = ((radius as usize) / 2).clamp(6, 18);
     let mut buf = vec![0u8; rw_u * rh_u * 4];
-    for row in 0..rh_u {
-        let src_off = (ry as usize + row) * stride + rx as usize * 4;
-        let dst_off = row * rw_u * 4;
-        buf[dst_off..dst_off + rw_u * 4].copy_from_slice(&raw[src_off..src_off + rw_u * 4]);
+    let mut by = 0usize;
+    while by < rh_u {
+        let bh = cell.min(rh_u - by);
+        let mut bx = 0usize;
+        while bx < rw_u {
+            let bw = cell.min(rw_u - bx);
+            let mut sum = [0u64; 4];
+            let count = (bw * bh) as u64;
+            for py in by..(by + bh) {
+                let src_row = (ry as usize + py) * stride;
+                for px in bx..(bx + bw) {
+                    let off = src_row + (rx as usize + px) * 4;
+                    for c in 0..4 {
+                        sum[c] += u64::from(raw[off + c]);
+                    }
+                }
+            }
+            let rnd = splitmix64(&mut rng);
+            let d0 = ((rnd & 0xFF) as i32 % 17) - 8;
+            let d1 = (((rnd >> 8) & 0xFF) as i32 % 17) - 8;
+            let d2 = (((rnd >> 16) & 0xFF) as i32 % 17) - 8;
+            let q = |v: u64, d: i32| -> u8 { ((((v as i32) + 8) / 16) * 16 + d).clamp(0, 255) as u8 };
+            let px_val = [
+                q(sum[0] / count, d0),
+                q(sum[1] / count, d1),
+                q(sum[2] / count, d2),
+                (sum[3] / count) as u8,
+            ];
+            for py in by..(by + bh) {
+                let dst_row = py * rw_u * 4;
+                for px in bx..(bx + bw) {
+                    let off = dst_row + px * 4;
+                    buf[off..off + 4].copy_from_slice(&px_val);
+                }
+            }
+            bx += cell;
+        }
+        by += cell;
     }
 
+    // Step 2: 3-pass separable box blur ≈ smooth Gaussian over the already-destroyed buffer
     let mut tmp = vec![0u8; buf.len()];
-    let r = (radius as usize).max(1);
-
-    // 3 passes of separable horizontal + vertical box blur ≈ Gaussian
+    let r = (radius as usize).max(12);
     for _ in 0..3 {
         box_blur_h(&buf, &mut tmp, rw_u, rh_u, r);
         box_blur_v(&tmp, &mut buf, rw_u, rh_u, r);
@@ -873,7 +1102,7 @@ mod tests {
 
     #[test]
     fn pixelate_and_blur_modify_target_region_only() {
-        let mut img = RgbaImage::from_fn(80, 80, |x, y| {
+        let mut img = RgbaImage::from_fn(96, 96, |x, y| {
             if (x + y) % 2 == 0 {
                 Rgba([255, 0, 0, 255])
             } else {
@@ -888,16 +1117,18 @@ mod tests {
                 AnnotationOp::Pixelate {
                     x: 10.0,
                     y: 10.0,
-                    width: 24.0,
-                    height: 24.0,
-                    block_size: 8,
+                    width: 32.0,
+                    height: 32.0,
+                    block_size: 12,
+                    seed: 42,
                 },
                 AnnotationOp::Blur {
-                    x: 40.0,
-                    y: 40.0,
-                    width: 24.0,
-                    height: 24.0,
-                    radius: 6,
+                    x: 48.0,
+                    y: 48.0,
+                    width: 36.0,
+                    height: 36.0,
+                    radius: 14,
+                    seed: 99,
                 },
             ],
         );
@@ -905,15 +1136,55 @@ mod tests {
         // Outside regions untouched
         assert_eq!(*img.get_pixel(2, 2), corner_before);
 
-        // Mosaic block averaged red & blue into uniform purple
-        let m1 = *img.get_pixel(11, 11);
-        let m2 = *img.get_pixel(12, 11);
-        assert_eq!(m1, m2);
-        assert!(m1.0[0] > 100 && m1.0[2] > 100);
+        // Hardened mosaic collapsed alternating pixels into purple-ish quantized blocks
+        let m = *img.get_pixel(20, 20);
+        assert!(m.0[0] > 80 && m.0[2] > 80);
 
-        // Blur region smoothed alternating pixels
-        let b = *img.get_pixel(52, 52);
+        // Hardened blur destroyed high-frequency checkerboard into smooth mid-tone purple
+        let b = *img.get_pixel(64, 64);
         assert!(b.0[0] > 80 && b.0[2] > 80);
+    }
+
+    #[test]
+    fn erase_is_strictly_zero_bit_independent_of_interior_secret_pixels() {
+        // Two images with identical exterior background (#F5F7FA) but completely different secrets inside
+        let mut img_a = RgbaImage::from_pixel(160, 80, Rgba([0xF5, 0xF7, 0xFA, 255]));
+        let mut img_b = RgbaImage::from_pixel(160, 80, Rgba([0xF5, 0xF7, 0xFA, 255]));
+
+        for y in 20..60 {
+            for x in 20..140 {
+                img_a.put_pixel(x, y, Rgba([10, 20, 30, 255]));
+                img_b.put_pixel(x, y, Rgba([220, 40, 180, 255]));
+            }
+        }
+
+        // 1. Adaptive seamless erase (samples ONLY outside the box)
+        let adaptive = AnnotationOp::Erase {
+            x: 20.0,
+            y: 20.0,
+            width: 120.0,
+            height: 40.0,
+            color: None,
+        };
+        apply_annotations(&mut img_a, std::slice::from_ref(&adaptive));
+        apply_annotations(&mut img_b, std::slice::from_ref(&adaptive));
+
+        // Bit-for-bit identical output -> literally 0 bits of mutual information!
+        assert_eq!(img_a.as_raw(), img_b.as_raw());
+        assert_eq!(*img_a.get_pixel(50, 40), Rgba([0xF5, 0xF7, 0xFA, 255]));
+
+        // 2. Solid blackout erase
+        let blackout = AnnotationOp::Erase {
+            x: 20.0,
+            y: 20.0,
+            width: 120.0,
+            height: 40.0,
+            color: Some("#000000".into()),
+        };
+        apply_annotations(&mut img_a, std::slice::from_ref(&blackout));
+        apply_annotations(&mut img_b, std::slice::from_ref(&blackout));
+        assert_eq!(img_a.as_raw(), img_b.as_raw());
+        assert_eq!(*img_a.get_pixel(50, 40), Rgba([0, 0, 0, 255]));
     }
 
     #[test]

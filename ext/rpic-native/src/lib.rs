@@ -1159,6 +1159,26 @@ impl RpicEngine {
         .map_err(|e| format!("重复选区截图失败: {e}"))?
     }
 
+    /// Directly captures a specific logical region on a given display (0 = active display).
+    /// Keeps repeat-last-area captures on the original monitor even after the pointer moves.
+    pub async fn capture_region_on_display_to_file(
+        display_id: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<String, String> {
+        blocking(move || {
+            let res = rpic_capture::capture_region_on_display_to_file(
+                display_id, x, y, width, height,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_string(&res).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("重复选区截图失败: {e}"))?
+    }
+
     /// Reads an image from the system clipboard into a managed PNG file for annotation editing.
     pub async fn save_clipboard_image_to_temp_file() -> Result<String, String> {
         blocking(|| {

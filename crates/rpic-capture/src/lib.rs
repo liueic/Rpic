@@ -131,6 +131,7 @@ pub struct CroppedFileResult {
 #[serde(rename_all = "camelCase")]
 pub struct DirectCaptureFileResult {
     pub file: CroppedFileResult,
+    pub display_id: u32,
     pub display_x: f64,
     pub display_y: f64,
     pub display_width: f64,
@@ -232,9 +233,9 @@ pub fn request_screen_permission() -> bool {
 /// and returns display metadata + visible windows in front-to-back z-order.
 pub fn start_capture_session() -> Result<CapturedDisplay, CaptureError> {
     #[cfg(target_os = "macos")]
-    let raw = macos::capture_active_display()?;
+    let raw = macos::capture_display(0)?;
     #[cfg(not(target_os = "macos"))]
-    let raw = fallback::capture_active_display()?;
+    let raw = fallback::capture_display(0)?;
 
     register_raw_capture(raw)
 }
@@ -432,9 +433,9 @@ pub fn copy_image_file_to_clipboard(path: &Path) -> Result<(), CaptureError> {
 /// an intermediate frozen-overlay preview file.
 pub fn capture_fullscreen_to_file() -> Result<DirectCaptureFileResult, CaptureError> {
     #[cfg(target_os = "macos")]
-    let raw = macos::capture_active_display()?;
+    let raw = macos::capture_display(0)?;
     #[cfg(not(target_os = "macos"))]
-    let raw = fallback::capture_active_display()?;
+    let raw = fallback::capture_display(0)?;
 
     let pw = raw.image.width();
     let ph = raw.image.height();
@@ -454,6 +455,7 @@ pub fn capture_fullscreen_to_file() -> Result<DirectCaptureFileResult, CaptureEr
             logical_height: raw.height,
             byte_size,
         },
+        display_id: raw.display_id,
         display_x: raw.x,
         display_y: raw.y,
         display_width: raw.width,
@@ -470,10 +472,23 @@ pub fn capture_region_to_file(
     width: f64,
     height: f64,
 ) -> Result<DirectCaptureFileResult, CaptureError> {
+    capture_region_on_display_to_file(0, x, y, width, height)
+}
+
+/// Captures a specific display (falling back to the active display if it is gone or the id is
+/// 0) and crops display-local logical `(x, y, w, h)`. Keeping the originating display id lets
+/// "Repeat last area" stay on the same monitor even when the pointer moved to another screen.
+pub fn capture_region_on_display_to_file(
+    display_id: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<DirectCaptureFileResult, CaptureError> {
     #[cfg(target_os = "macos")]
-    let raw = macos::capture_active_display()?;
+    let raw = macos::capture_display(display_id)?;
     #[cfg(not(target_os = "macos"))]
-    let raw = fallback::capture_active_display()?;
+    let raw = fallback::capture_display(display_id)?;
 
     let scale = if raw.scale_factor.is_finite() && raw.scale_factor > 0.0 {
         raw.scale_factor
@@ -500,6 +515,7 @@ pub fn capture_region_to_file(
             logical_height: (ph as f64 / scale).max(1.0),
             byte_size,
         },
+        display_id: raw.display_id,
         display_x: raw.x,
         display_y: raw.y,
         display_width: raw.width,
@@ -948,5 +964,30 @@ mod tests {
 
         assert!(discard_capture_session(&captured.session_id));
         assert!(!discard_capture_session(&captured.session_id));
+    }
+
+    #[test]
+    fn direct_capture_result_carries_display_id_for_repeat_on_original_monitor() {
+        let result = DirectCaptureFileResult {
+            file: CroppedFileResult {
+                path: "/tmp/x.png".into(),
+                file_uri: "file:///tmp/x.png".into(),
+                pixel_width: 10,
+                pixel_height: 10,
+                logical_width: 5.0,
+                logical_height: 5.0,
+                byte_size: 1,
+            },
+            display_id: u32::MAX,
+            display_x: -100.0,
+            display_y: 0.0,
+            display_width: 400.0,
+            display_height: 300.0,
+            scale_factor: 2.0,
+        };
+        // Large CGDirectDisplayID values must fit and survive as u32 without truncation.
+        assert_eq!(result.display_id, u32::MAX);
+        assert_eq!(result.display_x, -100.0);
+        assert_eq!(result.scale_factor, 2.0);
     }
 }

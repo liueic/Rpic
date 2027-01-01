@@ -1,3 +1,4 @@
+import { platform } from "nsh";
 import { RpicEngine } from "rpic-native";
 
 export type TargetFormat = "original" | "webp" | "avif" | "jpeg" | "png";
@@ -563,6 +564,11 @@ export const HTTP_PROVIDER_PRESETS: HttpProviderPreset[] = [
   },
 ];
 
+/** Platform-correct default OCR shortcut (matches Rust `default_ocr_shortcut`). */
+export function defaultOcrShortcut(): string {
+  return platform.os === "macos" ? "ctrl+alt+cmd+o" : "ctrl+alt+o";
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   compress: {
     enabled: true,
@@ -590,7 +596,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   closeToTray: true,
   globalShortcut: "ctrl+alt+u",
   captureShortcut: "alt+shift+a",
-  ocrShortcut: "ctrl+alt+cmd+o",
+  ocrShortcut: defaultOcrShortcut(),
   fullscreenShortcut: "",
   repeatShortcut: "",
   clipboardEditShortcut: "",
@@ -998,6 +1004,17 @@ export const RpicApi = {
     return JSON.parse(raw) as DirectCaptureFileResult;
   },
 
+  async captureRegionOnDisplayToFile(
+    displayId: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<DirectCaptureFileResult> {
+    const raw = await RpicEngine.captureRegionOnDisplayToFile(displayId, x, y, width, height);
+    return JSON.parse(raw) as DirectCaptureFileResult;
+  },
+
   async saveClipboardImageToTempFile(): Promise<CroppedFileResult> {
     const raw = await RpicEngine.saveClipboardImageToTempFile();
     return JSON.parse(raw) as CroppedFileResult;
@@ -1134,6 +1151,7 @@ export interface CroppedFileResult {
 
 export interface DirectCaptureFileResult {
   file: CroppedFileResult;
+  displayId: number;
   displayX: number;
   displayY: number;
   displayWidth: number;
@@ -1206,6 +1224,7 @@ export type AnnotationOp =
       width: number;
       height: number;
       blockSize?: number;
+      seed?: number;
     }
   | {
       kind: "blur";
@@ -1214,6 +1233,15 @@ export type AnnotationOp =
       width: number;
       height: number;
       radius?: number;
+      seed?: number;
+    }
+  | {
+      kind: "erase";
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color?: string | null;
     };
 
 export type SensitiveCategory =

@@ -13,7 +13,7 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button } from "nsh/base";
-import { FileDialog, GlobalShortcut, Window } from "nsh/desktop";
+import { FileDialog, Window } from "nsh/desktop";
 import {
   RpicApi,
   type AppSettings,
@@ -322,40 +322,6 @@ function CaptureOverlayContent(props: {
     }
   });
 
-  // Guarantee Escape cancels the non-activating overlay immediately across any macOS Space
-  // without needing NSApp activation (which would jump back to Rpic's main window Space).
-  let escRegistered = false;
-  let escDisposed = false;
-  try {
-    void GlobalShortcut.register("escape", () => {
-      if (!escDisposed) closeCaptureSession();
-    })
-      .then((ok) => {
-        if (escDisposed && ok) {
-          try {
-            GlobalShortcut.unregister("escape");
-          } catch {
-            // ignore
-          }
-        } else {
-          escRegistered = ok;
-        }
-      })
-      .catch(() => {});
-  } catch {
-    // ignore in headless test
-  }
-  cleanup(() => {
-    escDisposed = true;
-    if (escRegistered) {
-      try {
-        GlobalShortcut.unregister("escape");
-      } catch {
-        // ignore
-      }
-    }
-  });
-
   function showToast(msg: string, durationMs = 1500) {
     toastMessage.set(msg);
     if (toastTimer !== null) clearTimeout(toastTimer);
@@ -405,7 +371,7 @@ function CaptureOverlayContent(props: {
   async function handleCopyImage() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     busyAction.set("copy");
     try {
       const { pixelWidth, pixelHeight } = await RpicApi.cropCaptureToClipboard(
@@ -427,7 +393,7 @@ function CaptureOverlayContent(props: {
   async function handleConfirmToPreviewCard() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     busyAction.set("confirm");
     try {
       const saved = await RpicApi.cropCaptureToFile(
@@ -472,7 +438,7 @@ function CaptureOverlayContent(props: {
   async function handleEditSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     busyAction.set("edit");
     try {
       const saved = await RpicApi.cropCaptureToFile(
@@ -505,7 +471,7 @@ function CaptureOverlayContent(props: {
   async function handleOcrSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     busyAction.set("ocr");
     showToast("正在离线识别文字 / 二维码…", 8000);
     try {
@@ -536,7 +502,7 @@ function CaptureOverlayContent(props: {
   async function handlePinSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     busyAction.set("pin");
     try {
       const saved = await RpicApi.cropCaptureToFile(
@@ -570,7 +536,7 @@ function CaptureOverlayContent(props: {
   async function handleSaveImage() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     busyAction.set("save");
     try {
       const now = new Date();
@@ -608,7 +574,7 @@ function CaptureOverlayContent(props: {
   async function handleUploadSelection() {
     const r = selection();
     if (!r || r.width < 2 || r.height < 2 || busyAction()) return;
-    rememberCaptureRect(r);
+    rememberCaptureRect({ ...r, displayId: s.displayId });
     const profileId = props.activeProfileId();
     if (!profileId) {
       showToast("尚未配置图床，请先在主窗口添加图床配置", 2800);
@@ -1369,13 +1335,15 @@ export function CaptureOverlayWindow(props: CaptureOverlayWindowProps) {
             closeOnEscape
             ref={(w) => {
               queueMicrotask(() => {
-                // Keep exact display bounds and show on the CURRENT macOS Space WITHOUT
-                // calling `w.focus()` / NSApp activation (which would jump back to Desktop 1).
                 w.setBounds({
                   origin: { x: s.x, y: s.y },
                   size: { width: s.width, height: s.height },
                 });
                 w.show();
+                // `activate={false}` makes this a non-activating NSPanel: `focus()`
+                // gives it the keyboard (so keymap shortcuts work) WITHOUT activating
+                // the app / jumping back to Rpic's Space on macOS.
+                w.focus();
               });
             }}
             onOpenChange={(e) => {

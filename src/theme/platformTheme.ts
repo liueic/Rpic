@@ -1,3 +1,4 @@
+import type { Backdrop } from "nsh/desktop";
 import {
   accentColor,
   colorScheme,
@@ -7,6 +8,7 @@ import {
   setTheme,
   Storage,
   signal,
+  type MacOSProps,
   type Theme,
   type ViewStyle,
 } from "nsh";
@@ -14,6 +16,151 @@ import {
 export const isMacOS = platform.os === "macos";
 export const isWindowsOS = platform.os === "windows";
 export const isLinuxOS = platform.os === "linux";
+
+/** Major macOS version (0 when unavailable, e.g. in headless tests). */
+export const MACOS_MAJOR = parseInt(String(platform.version ?? "0"), 10) || 0;
+
+/**
+ * macOS 14–15: `glassEffect` / `glassTintColor` draw nothing (NSGlassEffectView
+ * only exists on macOS 26+) and `backdropFilter` blurs within the window only.
+ * Per NSH Liquid Glass guide, these versions need an explicit behind-window
+ * `macos={{ backdrop }}` material instead. On macOS 26+ an explicit backdrop
+ * must stay unset because it overrides `glassEffect`.
+ */
+export const PRE_LIQUID_MAC = isMacOS && MACOS_MAJOR > 0 && MACOS_MAJOR < 26;
+
+/** macOS 26+ (Tahoe) with native Liquid Glass material. */
+export const LIQUID_GLASS_MAC = isMacOS && (MACOS_MAJOR >= 26 || MACOS_MAJOR === 0);
+
+export type GlassVariant = "regular" | "clear" | "regular interactive" | "clear interactive";
+
+export interface GlassSurfaceOptions {
+  variant?: GlassVariant;
+  /** Blur radius for the CSS / within-window fallback. */
+  blurPx?: number;
+  /** Saturation boost of the fallback blur (macOS 14–15 wash). */
+  saturate?: number;
+  /** Tint passed to `glassTintColor` on Liquid Glass (macOS 26+ / Android 13+). */
+  tint?: string;
+  /** Wash used where no glass material exists: macOS 14–15, Windows, Linux. */
+  fallbackBackground?: string;
+  /** Hairline border + shadow applied on fallback surfaces only. */
+  fallbackBorder?: { width?: number; color: string; shadow?: string };
+}
+
+/**
+ * Single source of truth for glass / translucent chrome surfaces.
+ *
+ * - macOS 26+ (`LIQUID_GLASS_MAC`): native Liquid Glass via `glassEffect`
+ *   (+ `glassTintColor`), transparent background, `backdropFilter` kept as the
+ *   documented cross-platform fallback.
+ * - macOS 14–15: no `glassEffect` (draws nothing there); uses
+ *   `fallbackBackground` + explicit `macos={{ backdrop }}` behind-window
+ *   vibrancy supplied by `glassMacosBackdrop`.
+ * - Windows / Linux: opaque or near-opaque `fallbackBackground` + border, so
+ *   legible text never relies on translucency without blur.
+ */
+/**
+ * Style of the soft ambient color field drawn behind glass chrome so Liquid
+ * Glass has real light/color to refract. Shared by main shell and secondary
+ * window sidebars; render as an absolutely-positioned `<View style={...}>`.
+ */
+export function ambientLightFieldStyle(): ViewStyle {
+  const dark = colorScheme() === "dark";
+  return {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    bottom: 0,
+    width: 480,
+    backgroundImage: dark
+      ? "radial-gradient(circle at 16% 20%, rgba(10, 132, 255, 0.28) 0%, rgba(10, 132, 255, 0) 62%), radial-gradient(circle at 10% 78%, rgba(94, 92, 230, 0.24) 0%, rgba(94, 92, 230, 0) 60%)"
+      : "radial-gradient(circle at 16% 18%, rgba(0, 122, 255, 0.20) 0%, rgba(0, 122, 255, 0) 62%), radial-gradient(circle at 10% 80%, rgba(110, 100, 255, 0.17) 0%, rgba(110, 100, 255, 0) 60%), radial-gradient(circle at 30% 52%, rgba(52, 199, 89, 0.12) 0%, rgba(52, 199, 89, 0) 55%)",
+  };
+}
+
+export function glassSurfaceStyle(options: GlassSurfaceOptions = {}): ViewStyle {
+  const {
+    variant = "regular",
+    blurPx = 28,
+    saturate,
+    tint,
+    fallbackBackground,
+    fallbackBorder,
+  } = options;
+
+  const fallbackBlur = `blur(${blurPx}px)${saturate ? ` saturate(${saturate})` : ""}`;
+
+  if (!isMacOS) {
+    return {
+      ...(fallbackBackground ? { backgroundColor: fallbackBackground } : {}),
+      ...(fallbackBorder
+        ? {
+            borderWidth: fallbackBorder.width ?? 0.5,
+            borderColor: fallbackBorder.color,
+            ...(fallbackBorder.shadow ? { boxShadow: fallbackBorder.shadow } : {}),
+          }
+        : {}),
+    };
+  }
+
+  if (PRE_LIQUID_MAC) {
+    // glassEffect is unavailable before macOS 26; keep glass-like translucency
+    // via explicit material + backdrop blur, never the native glass prop.
+    return {
+      ...(fallbackBackground ? { backgroundColor: fallbackBackground } : {}),
+      backdropFilter: fallbackBlur,
+      borderCurve: "continuous",
+      ...(fallbackBorder
+        ? {
+            borderWidth: fallbackBorder.width ?? 0.5,
+            borderColor: fallbackBorder.color,
+            ...(fallbackBorder.shadow ? { boxShadow: fallbackBorder.shadow } : {}),
+          }
+        : {}),
+    };
+  }
+
+  return {
+    glassEffect: variant,
+    ...(tint ? { glassTintColor: tint } : {}),
+    backdropFilter: fallbackBlur,
+    borderCurve: "continuous",
+  };
+}
+
+/**
+ * View-level behind-window vibrancy on macOS 14–15 only. Returns `undefined`
+ * on macOS 26+ (where an explicit backdrop overrides `glassEffect`) and on
+ * other platforms, so it can be passed straight to `macos={...}`.
+ */
+export function glassMacosBackdrop(): MacOSProps | undefined {
+  if (!PRE_LIQUID_MAC) return undefined;
+  return {
+    backdrop: {
+      material: "underWindowBackground",
+      blending: "behindWindow",
+      state: "active",
+    },
+  };
+}
+
+/**
+ * Window-level material that matches the platform policy from frame one:
+ * - macOS: `"none"` — the window stays transparent and view-level surfaces
+ *   own the material (`glassEffect` on 26+, explicit `macos={{ backdrop }}`
+ *   behind-window vibrancy on 14–15), since a window backdrop would override
+ *   Liquid Glass on macOS 26+;
+ * - Windows 11: `"sidebar"` for shell windows, `"window"` (Mica) for dialogs;
+ * - Linux: `"none"` (opaque GTK surfaces).
+ */
+export function windowBackdrop(kind: "main" | "settings" | "storage"): Backdrop {
+  // macOS: all windows stay material-free at the window layer so the sidebar
+  // view's own `glassEffect` renders without a stacked NSVisualEffectView wash.
+  if (isMacOS) return "none";
+  if (isWindowsOS) return kind === "main" ? "sidebar" : "window";
+  return "none";
+}
 
 export const PLATFORM_BEZIER: readonly [number, number, number, number] = isMacOS
   ? [0.22, 1.0, 0.36, 1.0]
@@ -411,16 +558,12 @@ export function initAppearancePreference(): void {
   }).catch(() => {});
 }
 
+/** @deprecated Use `glassSurfaceStyle` (single source of truth for glass chrome). */
 export function getGlassSurfaceStyle(
-  variant: "regular" | "clear" | "regular interactive" | "clear interactive" = "regular",
+  variant: GlassVariant = "regular",
   blurPx = 28
 ): ViewStyle {
-  if (!isMacOS) return {};
-  return {
-    glassEffect: variant,
-    backdropFilter: `blur(${blurPx}px)`,
-    borderCurve: "continuous",
-  };
+  return glassSurfaceStyle({ variant, blurPx });
 }
 
 /**

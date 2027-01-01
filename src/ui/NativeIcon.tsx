@@ -30,6 +30,8 @@ export type NativeIconName =
   | "info"
   | "chevronRight"
   | "chevronLeft"
+  | "chevronDown"
+  | "more"
   | "link"
   | "download"
   | "add"
@@ -61,7 +63,9 @@ export type NativeIconName =
   | "undo"
   | "redo"
   | "ocr"
-  | "sparkles";
+  | "sparkles"
+  | "eraser"
+  | "solidMask";
 
 /**
  * Windows 11 Segoe Fluent Icons codepoints (falls back cleanly to Segoe MDL2 Assets on Windows 10).
@@ -84,6 +88,8 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   sliders: "\uE9E9",
   info: "\uE946",
   chevronRight: "\uE76C",
+  chevronDown: "\uE70D",
+  more: "\uE712",
   chevronLeft: "\uE76B",
   link: "\uE71B",
   download: "\uE896",
@@ -117,6 +123,8 @@ const WIN_GLYPHS: Record<NativeIconName, string> = {
   redo: "\uE7A6",
   ocr: "\uE8C1",
   sparkles: "\uE734",
+  eraser: "\uE75C",
+  solidMask: "\uE73B",
 };
 
 /**
@@ -141,6 +149,8 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   sliders: "slider.horizontal.3",
   info: "info.circle",
   chevronRight: "chevron.right",
+  chevronDown: "chevron.down",
+  more: "ellipsis",
   chevronLeft: "chevron.left",
   link: "link",
   download: "arrow.down.circle",
@@ -174,6 +184,8 @@ export const MAC_SF_SYMBOLS: Record<NativeIconName, string> = {
   redo: "arrow.uturn.forward",
   ocr: "text.viewfinder",
   sparkles: "sparkles",
+  eraser: "eraser",
+  solidMask: "rectangle.fill",
 };
 
 /**
@@ -198,6 +210,8 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   sliders: '<line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2"/>',
   info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="11"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
   chevronRight: '<polyline points="9 18 15 12 9 6"/>',
+  chevronDown: '<polyline points="6 9 12 15 18 9"/>',
+  more: '<circle cx="5" cy="12" r="1.3" fill="#000"/><circle cx="12" cy="12" r="1.3" fill="#000"/><circle cx="19" cy="12" r="1.3" fill="#000"/>',
   chevronLeft: '<polyline points="15 18 9 12 15 6"/>',
   link: '<path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/>',
   download: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8m0 0l-3-3m3 3l3-3"/>',
@@ -231,6 +245,8 @@ const SVG_PATHS: Record<NativeIconName, string> = {
   redo: '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 014-4h12"/>',
   ocr: '<path d="M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2"/><path d="M9 15l3-7 3 7M10.2 12.6h3.6"/>',
   sparkles: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>',
+  eraser: '<path d="M20 20H7L3 16a2 2 0 010-2.83L13.17 3a2 2 0 012.83 0l5 5a2 2 0 010 2.83L12 20"/>',
+  solidMask: '<rect x="3" y="5" width="18" height="14" rx="2.5" fill="#000"/>',
 };
 
 const resolvedUriCache = new Map<string, string>();

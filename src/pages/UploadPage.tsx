@@ -133,6 +133,8 @@ export interface UploadPageProps {
   onNavigateSettings: () => void;
   onStartCapture?: () => void;
   registerPasteHandler: (fn: () => Promise<void>) => void;
+  /** Whether this page is the visible tab. Hidden kept-alive pages must not bind global keys. */
+  active?: () => boolean;
 }
 
 function isCancelledError(err: unknown): boolean {
@@ -777,13 +779,16 @@ export function UploadPage(props: UploadPageProps) {
 
   props.registerPasteHandler(handlePasteFromClipboard);
 
-  keymap.bind(
-    "mod+v",
-    () => {
-      void handlePasteFromClipboard();
-    },
-    { when: "notEditing" }
-  );
+  effect(() => {
+    if (props.active && !props.active()) return;
+    return keymap.bind(
+      "mod+v",
+      () => {
+        void handlePasteFromClipboard();
+      },
+      { when: "notEditing" }
+    );
+  });
 
   return (
     <PageScaffold

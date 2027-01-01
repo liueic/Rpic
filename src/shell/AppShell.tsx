@@ -1,7 +1,13 @@
-import { platform, Scroll, signal, Text, token, View, type JSX } from "nsh";
+import { Scroll, signal, Text, token, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
 import { profileSubtitle, type StorageProfile } from "../api/rpicApi";
-import { getPlatformPalette } from "../theme/platformTheme";
+import {
+  getPlatformPalette,
+  ambientLightFieldStyle,
+  glassMacosBackdrop,
+  glassSurfaceStyle,
+  isMacOS,
+} from "../theme/platformTheme";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
 import {
   hasActionableUpdate,
@@ -44,26 +50,7 @@ export interface AppShellProps {
   children: () => JSX.Element;
 }
 
-const IS_MAC = platform.os === "macos";
-const MAC_26_PLUS = IS_MAC && parseInt(String(platform.version), 10) >= 26;
-
-/** Soft ambient color field extending beneath the floating glass sidebar so glass refracts real color. */
-function AmbientLightBackdrop() {
-  return (
-    <View
-      style={{
-        position: "absolute",
-        left: 0,
-        top: 0,
-        bottom: 0,
-        width: 480,
-        backgroundImage: getPlatformPalette().isDark
-          ? "radial-gradient(circle at 16% 20%, rgba(10, 132, 255, 0.28) 0%, rgba(10, 132, 255, 0) 62%), radial-gradient(circle at 10% 78%, rgba(94, 92, 230, 0.24) 0%, rgba(94, 92, 230, 0) 60%)"
-          : "radial-gradient(circle at 16% 18%, rgba(0, 122, 255, 0.20) 0%, rgba(0, 122, 255, 0) 62%), radial-gradient(circle at 10% 80%, rgba(110, 100, 255, 0.17) 0%, rgba(110, 100, 255, 0) 60%), radial-gradient(circle at 30% 52%, rgba(52, 199, 89, 0.12) 0%, rgba(52, 199, 89, 0) 55%)",
-      }}
-    />
-  );
-}
+const IS_MAC = isMacOS;
 
 /**
  * Tahoe Liquid Glass workspace (WWDC25):
@@ -85,12 +72,13 @@ export function AppShell(props: AppShellProps) {
       }}
     >
       <If when={IS_MAC && !sidebarHidden()}>
-        <AmbientLightBackdrop />
+        <View style={ambientLightFieldStyle()} />
       </If>
 
       <If when={!sidebarHidden()}>
         <View
           desktop={{ windowDrag: true }}
+          macos={glassMacosBackdrop()}
           style={[
             {
               width: sidebarWidth(),
@@ -101,16 +89,16 @@ export function AppShell(props: AppShellProps) {
               paddingBottom: 8,
               backgroundColor: IS_MAC ? "transparent" : token("sidebar"),
             },
-            IS_MAC && MAC_26_PLUS
-              ? { glassEffect: "regular", backdropFilter: "blur(28px)" }
-              : IS_MAC
-                ? {
-                    backgroundColor: getPlatformPalette().isDark
-                      ? "rgba(40, 40, 46, 0.86)"
-                      : "rgba(240, 243, 250, 0.86)",
-                    backdropFilter: "blur(28px) saturate(1.5)",
-                  }
-                : {},
+            IS_MAC
+              ? glassSurfaceStyle({
+                  variant: "regular",
+                  blurPx: 28,
+                  saturate: 1.5,
+                  fallbackBackground: getPlatformPalette().isDark
+                    ? "rgba(40, 40, 46, 0.86)"
+                    : "rgba(240, 243, 250, 0.86)",
+                })
+              : {},
           ]}
         >
           <View style={{ gap: 3 }}>

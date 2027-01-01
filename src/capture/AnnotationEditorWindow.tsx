@@ -10,14 +10,15 @@ import {
   Text,
   token,
   View,
+  windowSize,
   type CanvasRenderingContext2D,
   type CanvasSize,
 } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button, Input, MenuButton, Popover, type MenuButtonItem } from "nsh/base";
 import { FileDialog, Window } from "nsh/desktop";
 import { RpicApi, type AnnotationOp, type AppSettings } from "../api/rpicApi";
 import type { UploadBatchSummary } from "../pages/UploadPage";
-import { getPlatformPalette, usePlatformTheme } from "../theme/platformTheme";
+import { getPlatformPalette, glassMacosBackdrop, glassSurfaceStyle, usePlatformTheme } from "../theme/platformTheme";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
 import {
   activeEditor,
@@ -41,6 +42,7 @@ type ToolKind =
   | "pen"
   | "text"
   | "step"
+  | "erase"
   | "pixelate"
   | "blur";
 
@@ -59,10 +61,28 @@ const TOOLS: ToolDef[] = [
   { id: "highlighter", label: "荧光笔 (H)", shortcut: "h", icon: "highlighter" },
   { id: "pen", label: "画笔 (D)", shortcut: "d", icon: "edit" },
   { id: "text", label: "文字 (T)", shortcut: "t", icon: "text" },
-  { id: "step", label: "序号 ①②③ (N)", shortcut: "n", icon: "step" },
-  { id: "pixelate", label: "马赛克打码 (M)", shortcut: "m", icon: "mosaic", dividerBefore: true },
-  { id: "blur", label: "高斯模糊打码 (B)", shortcut: "b", icon: "blur" },
+  { id: "step", label: "序号 (N)", shortcut: "n", icon: "step" },
+  { id: "erase", label: "擦除 (X)", shortcut: "x", icon: "eraser", dividerBefore: true },
+  { id: "pixelate", label: "马赛克 (M)", shortcut: "m", icon: "mosaic" },
+  { id: "blur", label: "模糊 (B)", shortcut: "b", icon: "blur" },
 ];
+
+/** Grouped tool families per Apple HIG (collapse related tools into one menu button). */
+interface ToolGroupDef {
+  id: "shapes" | "strokes" | "redact";
+  label: string;
+  tools: ToolKind[];
+}
+
+const TOOL_GROUPS: ToolGroupDef[] = [
+  { id: "shapes", label: "标记", tools: ["arrow", "rect", "ellipse", "text", "step"] },
+  { id: "strokes", label: "画笔", tools: ["highlighter", "pen"] },
+  { id: "redact", label: "打码", tools: ["erase", "pixelate", "blur"] },
+];
+
+function randomSeed(): number {
+  return Math.floor(Math.random() * 0x1fffffffffffff) || 1;
+}
 
 const COLORS = [
   "#FF3B30",
@@ -224,9 +244,10 @@ function drawCanvasOp(cx: CanvasRenderingContext2D, op: AnnotationOp, isDraft = 
       break;
     }
     case "pixelate":
-    case "blur": {
-      // Finalized pixelate/blur ops are already rendered directly into the real backing PNG by Rust!
-      // Only draw an interactive frosted guide box while actively dragging.
+    case "blur":
+    case "erase": {
+      // Finalized pixelate/blur/erase ops are rendered directly into the real backing PNG by Rust!
+      // Only draw an interactive guide box while actively dragging.
       if (!isDraft) break;
       const left = op.width >= 0 ? op.x : op.x + op.width;
       const top = op.height >= 0 ? op.y : op.y + op.height;
@@ -234,12 +255,26 @@ function drawCanvasOp(cx: CanvasRenderingContext2D, op: AnnotationOp, isDraft = 
       const h = Math.abs(op.height);
       if (w < 2 || h < 2) break;
 
+      if (op.kind === "erase") {
+        if (op.color) {
+          cx.fillStyle = op.color;
+          cx.fillRect(left, top, w, h);
+        } else {
+          cx.fillStyle = "rgba(52, 199, 89, 0.16)";
+          cx.fillRect(left, top, w, h);
+        }
+        cx.strokeStyle = op.color ? "#FFFFFF" : "#34C759";
+        cx.lineWidth = 2;
+        cx.strokeRect(left, top, w, h);
+        break;
+      }
+
       cx.fillStyle =
         op.kind === "pixelate" ? "rgba(10, 132, 255, 0.16)" : "rgba(94, 92, 230, 0.18)";
       cx.fillRect(left, top, w, h);
 
       if (op.kind === "pixelate") {
-        const step = Math.max(10, op.blockSize ?? 18);
+        const step = Math.max(12, op.blockSize ?? 18);
         cx.strokeStyle = "rgba(255, 255, 255, 0.35)";
         cx.lineWidth = 1;
         cx.beginPath();
@@ -263,12 +298,16 @@ function drawCanvasOp(cx: CanvasRenderingContext2D, op: AnnotationOp, isDraft = 
   cx.restore();
 }
 
+function isRedactionOp(o: AnnotationOp): boolean {
+  return o.kind === "pixelate" || o.kind === "blur" || o.kind === "erase";
+}
+
 function hasRedactionOps(ops: AnnotationOp[]): boolean {
-  return ops.some((o) => o.kind === "pixelate" || o.kind === "blur");
+  return ops.some(isRedactionOp);
 }
 
 function redactionSignature(ops: AnnotationOp[]): string {
-  return JSON.stringify(ops.filter((o) => o.kind === "pixelate" || o.kind === "blur"));
+  return JSON.stringify(ops.filter(isRedactionOp));
 }
 
 function EditorContent(props: {
@@ -419,7 +458,7 @@ function EditorContent(props: {
     const next = [...ops(), op];
     ops.set(next);
     redoStack.set([]);
-    if (op.kind === "pixelate" || op.kind === "blur") {
+    if (isRedactionOp(op)) {
       void syncRedactionBacking(next);
     }
   }
@@ -444,7 +483,7 @@ function EditorContent(props: {
     ops.set(next);
     redoStack.update((prev) => [...prev, popped]);
     recomputeStepCounter(next);
-    if (popped.kind === "pixelate" || popped.kind === "blur") {
+    if (isRedactionOp(popped)) {
       void syncRedactionBacking(next);
     }
   }
@@ -457,7 +496,7 @@ function EditorContent(props: {
     redoStack.set(rList.slice(0, -1));
     ops.set(next);
     recomputeStepCounter(next);
-    if (restored.kind === "pixelate" || restored.kind === "blur") {
+    if (isRedactionOp(restored)) {
       void syncRedactionBacking(next);
     }
   }
@@ -492,28 +531,58 @@ function EditorContent(props: {
         return;
       }
 
-      // Use mosaic if user currently selected pixelate tool, otherwise clean Gaussian blur
-      const useMosaic = activeTool() === "pixelate";
+      // Follow user's chosen redaction tool; otherwise apply 0-bit seamless erase for
+      // high-sensitivity secrets/IDs/cards and hardened Gaussian blur for faces/contacts/QR.
+      const tool = activeTool();
       const spec = sizeSpec();
-      const added: AnnotationOp[] = report.regions.map((r) =>
-        useMosaic
-          ? {
-              kind: "pixelate",
-              x: r.x,
-              y: r.y,
-              width: r.width,
-              height: r.height,
-              blockSize: Math.round(spec.redact * dprScale),
-            }
-          : {
-              kind: "blur",
-              x: r.x,
-              y: r.y,
-              width: r.width,
-              height: r.height,
-              radius: Math.round(spec.redact * dprScale),
-            }
-      );
+      const added: AnnotationOp[] = report.regions.map((r) => {
+        if (tool === "pixelate") {
+          return {
+            kind: "pixelate",
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            blockSize: Math.round(spec.redact * dprScale),
+            seed: randomSeed(),
+          };
+        }
+        if (tool === "blur") {
+          return {
+            kind: "blur",
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            radius: Math.round(spec.redact * dprScale),
+            seed: randomSeed(),
+          };
+        }
+        const isHighSensitivity =
+          tool === "erase" ||
+          r.category === "secret" ||
+          r.category === "idCard" ||
+          r.category === "bankCard";
+        if (isHighSensitivity) {
+          return {
+            kind: "erase",
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            color: null,
+          };
+        }
+        return {
+          kind: "blur",
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          radius: Math.round(spec.redact * dprScale),
+          seed: randomSeed(),
+        };
+      });
 
       const next = [...ops(), ...added];
       ops.set(next);
@@ -765,6 +834,7 @@ function EditorContent(props: {
         width: 0,
         height: 0,
         blockSize: Math.round(spec.redact * dprScale),
+        seed: randomSeed(),
       });
     } else if (tool === "blur") {
       draftOp.set({
@@ -774,6 +844,16 @@ function EditorContent(props: {
         width: 0,
         height: 0,
         radius: Math.round(spec.redact * dprScale),
+        seed: randomSeed(),
+      });
+    } else if (tool === "erase") {
+      draftOp.set({
+        kind: "erase",
+        x: ix,
+        y: iy,
+        width: 0,
+        height: 0,
+        color: null,
       });
     }
   }
@@ -799,7 +879,13 @@ function EditorContent(props: {
       return;
     }
 
-    if (cur.kind === "rect" || cur.kind === "ellipse" || cur.kind === "pixelate" || cur.kind === "blur") {
+    if (
+      cur.kind === "rect" ||
+      cur.kind === "ellipse" ||
+      cur.kind === "pixelate" ||
+      cur.kind === "blur" ||
+      cur.kind === "erase"
+    ) {
       let w = ix - dragStartImg.x;
       let h = iy - dragStartImg.y;
       if (shiftHeld) {
@@ -842,7 +928,8 @@ function EditorContent(props: {
       finished.kind === "rect" ||
       finished.kind === "ellipse" ||
       finished.kind === "pixelate" ||
-      finished.kind === "blur"
+      finished.kind === "blur" ||
+      finished.kind === "erase"
     ) {
       if (Math.abs(finished.width) < 6 || Math.abs(finished.height) < 6) return;
     }
@@ -869,6 +956,341 @@ function EditorContent(props: {
   const isDark = () => getPlatformPalette().isDark;
   const isMac = platform.os === "macos";
 
+  // Undo/redo stay inline down to 760pt; below that they fold into the overflow menu.
+  const showInlineUndoRedo = () => windowSize().width >= 860;
+
+  function toolLabel(id: ToolKind): string {
+    return TOOLS.find((t) => t.id === id)?.label ?? id;
+  }
+
+  function toolShortcut(id: ToolKind): string {
+    return TOOLS.find((t) => t.id === id)?.shortcut.toUpperCase() ?? "";
+  }
+
+  /** Active tool inside a family, or the family's first tool when none is active. */
+  function groupActiveTool(g: ToolGroupDef): ToolDef {
+    const active = activeTool();
+    const found = g.tools.includes(active)
+      ? TOOLS.find((t) => t.id === active)
+      : TOOLS.find((t) => t.id === g.tools[0]);
+    return found ?? TOOLS[0];
+  }
+
+  function selectTool(t: ToolKind) {
+    commitTextDraft();
+    activeTool.set(t);
+  }
+
+  function toolGroupItems(g: ToolGroupDef): MenuButtonItem[] {
+    const items: MenuButtonItem[] = g.tools.map((id) => ({
+      id: `tool:${id}`,
+      label: `${toolLabel(id).replace(/ \([^)]*\)$/, "")} (${toolShortcut(id)})`,
+      checked: activeTool() === id,
+    }));
+    if (g.id === "redact" && platform.os === "macos") {
+      items.push({
+        id: "sec-smart",
+        label: "",
+        inline: true,
+        items: [
+          {
+            id: "action:smartRedact",
+            label: busyAction() === "redact" ? "识别中…" : "智能打码",
+            disabled: busyAction() !== null,
+          },
+        ],
+      });
+    }
+    return items;
+  }
+
+  function handleToolGroupSelect(e: { id: string }) {
+    if (e.id.startsWith("tool:")) {
+      const t = e.id.slice(5) as ToolKind;
+      selectTool(t);
+    } else if (e.id === "action:smartRedact") {
+      void handleSmartRedact();
+    }
+  }
+
+  function toolGroupButton(g: ToolGroupDef) {
+    const current = groupActiveTool(g);
+    const inGroup = () => g.tools.includes(activeTool());
+    const isRedactBusy = g.id === "redact" && busyAction() === "redact";
+    return (
+      <MenuButton
+        accessibilityLabel={`${g.label}工具组`}
+        tooltip={<TooltipPill text={`${g.label}：${current.label}`} />}
+        items={toolGroupItems(g)}
+        onSelect={handleToolGroupSelect}
+        style={{
+          height: 30,
+          borderRadius: 8,
+          borderCurve: "continuous",
+          cursor: "pointer",
+        }}
+      >
+        <View
+          style={{
+            height: 30,
+            paddingHorizontal: 8,
+            borderRadius: 8,
+            borderCurve: "continuous",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 3,
+            backgroundColor: inGroup() ? "rgba(10, 132, 255, 0.14)" : "transparent",
+          }}
+        >
+          <If
+            when={!isRedactBusy}
+            else={<NativeIcon name="sparkles" size={14} weight="semibold" color="#5E5CE6" />}
+          >
+            <NativeIcon
+              name={current.icon}
+              size={15}
+              weight={inGroup() ? "semibold" : "regular"}
+              color={inGroup() ? "#0A84FF" : token("foreground")}
+            />
+          </If>
+          <NativeIcon
+            name="chevronDown"
+            size={9}
+            weight="semibold"
+            color={inGroup() ? "#0A84FF" : token("muted-foreground")}
+          />
+        </View>
+      </MenuButton>
+    );
+  }
+
+  function overflowMenuItems(): MenuButtonItem[] {
+    const items: MenuButtonItem[] = [];
+    if (!showInlineUndoRedo()) {
+      items.push(
+        { id: "action:undo", label: "撤销 (⌘Z)", disabled: ops().length === 0 },
+        { id: "action:redo", label: "重做 (⌘⇧Z)", disabled: redoStack().length === 0 }
+      );
+    }
+    if (platform.os === "macos") {
+      items.push({
+        id: "action:smartRedact",
+        label: busyAction() === "redact" ? "正在识别隐私信息…" : "智能识别隐私打码",
+        disabled: busyAction() !== null,
+      });
+    }
+    items.push(
+      { id: "action:pin", label: "转为贴图 (P)", disabled: busyAction() !== null },
+      { id: "action:save", label: "另存为 PNG (⌘S)", disabled: busyAction() !== null },
+      {
+        id: "sec-clear",
+        label: "",
+        inline: true,
+        items: [{ id: "action:clear", label: "清空全部标注", disabled: ops().length === 0, destructive: true }],
+      }
+    );
+    return items;
+  }
+
+  function handleOverflowSelect(e: { id: string }) {
+    switch (e.id) {
+      case "action:undo":
+        handleUndo();
+        break;
+      case "action:redo":
+        handleRedo();
+        break;
+      case "action:smartRedact":
+        void handleSmartRedact();
+        break;
+      case "action:pin":
+        void handlePin();
+        break;
+      case "action:save":
+        void handleSave();
+        break;
+      case "action:clear":
+        handleClearAll();
+        break;
+    }
+  }
+
+  function styleInspectorPopover() {
+    const sizeLabel = () => SIZE_PRESETS.find((s) => s.id === activeSize())?.label ?? "中";
+    const currentDot = () => sizeSpec().dot;
+    return (
+      <Popover
+        placement="bottom"
+        align="center"
+        offset={8}
+        popupStyle={{
+          borderRadius: 14,
+          borderCurve: "continuous",
+          overflow: "hidden",
+        }}
+        trigger={
+          <Button
+            accessibilityLabel="颜色与粗细"
+            tooltip={<TooltipPill text="颜色与线条粗细" />}
+            style={{
+              height: 30,
+              paddingHorizontal: 10,
+              borderRadius: 999,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 7,
+              backgroundColor: isDark() ? "rgba(255,255,255,0.06)" : "#F1F3F4",
+              cursor: "pointer",
+            }}
+          >
+            {/* Color well */}
+            <View
+              style={{
+                width: 16,
+                height: 16,
+                borderRadius: 4,
+                borderCurve: "continuous",
+                backgroundColor: activeColor(),
+                borderWidth: 1,
+                borderColor: "rgba(0,0,0,0.18)",
+              }}
+            />
+            {/* Stroke size indicator */}
+            <View
+              style={{
+                width: 18,
+                height: 18,
+                borderRadius: 9,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: isDark() ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)",
+              }}
+            >
+              <View
+                style={{
+                  width: currentDot(),
+                  height: currentDot(),
+                  borderRadius: 999,
+                  backgroundColor: token("foreground"),
+                }}
+              />
+            </View>
+            <NativeIcon name="chevronDown" size={9} weight="semibold" color={token("muted-foreground")} />
+          </Button>
+        }
+      >
+        <View
+          macos={glassMacosBackdrop()}
+          style={[
+            {
+              width: 236,
+              padding: 12,
+              gap: 10,
+              backgroundColor: isDark() ? "rgba(44, 44, 48, 0.94)" : "rgba(250, 250, 252, 0.96)",
+            },
+            glassSurfaceStyle({ variant: "regular", blurPx: 24 }),
+          ]}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: token("muted-foreground") }}>颜色</Text>
+            <Text style={{ fontSize: 11, color: token("muted-foreground") }}>{sizeLabel()}</Text>
+          </View>
+
+          {/* Larger, easy-to-hit swatches inside the inspector */}
+          <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 6 }}>
+            <Each of={COLORS} key={(c) => c}>
+              {(c) => {
+                const selected = () => activeColor() === c();
+                return (
+                  <Button
+                    accessibilityLabel={`颜色 ${c()}`}
+                    onPress={() => activeColor.set(c())}
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 999,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderWidth: selected() ? 2 : 0,
+                      borderColor: "#0A84FF",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 22,
+                        height: 22,
+                        borderRadius: 999,
+                        backgroundColor: c(),
+                        borderWidth: 0.5,
+                        borderColor: "rgba(0,0,0,0.2)",
+                      }}
+                    />
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+
+          <View style={{ height: 0.5, backgroundColor: token("border") }} />
+
+          <Text style={{ fontSize: 11.5, fontWeight: "600", color: token("muted-foreground") }}>线条与字号</Text>
+          <View
+            style={{
+              flexDirection: "row",
+              gap: 4,
+              padding: 3,
+              borderRadius: 9,
+              backgroundColor: isDark() ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.05)",
+            }}
+          >
+            <Each of={SIZE_PRESETS} key={(s) => s.id}>
+              {(s) => {
+                const selected = () => activeSize() === s().id;
+                return (
+                  <Button
+                    accessibilityLabel={`粗细 ${s().label}`}
+                    onPress={() => activeSize.set(s().id)}
+                    style={{
+                      flex: 1,
+                      height: 28,
+                      borderRadius: 7,
+                      borderCurve: "continuous",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 5,
+                      backgroundColor: selected() ? token("card") : "transparent",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: s().dot,
+                        height: s().dot,
+                        borderRadius: 999,
+                        backgroundColor: selected() ? "#0A84FF" : token("muted-foreground"),
+                      }}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: "500",
+                        color: selected() ? token("foreground") : token("muted-foreground"),
+                      }}
+                    >
+                      {s().label}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
+      </Popover>
+    );
+  }
+
   return (
     <View
       style={{
@@ -877,7 +1299,8 @@ function EditorContent(props: {
         flexDirection: "column",
       }}
     >
-      {/* Top Shottr-style minimalist toolbar */}
+      {/* Apple HIG Toolbar: three leading tool-family groups, one center style inspector
+          popover, trailing primary actions with an overflow menu. Always a single row. */}
       <View
         desktop={{ windowDrag: true }}
         style={{
@@ -887,243 +1310,103 @@ function EditorContent(props: {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 10,
+          gap: 12,
           backgroundColor: token("card"),
           borderBottomWidth: 0.5,
           borderBottomColor: token("border"),
         }}
       >
-        {/* Left: Annotation & privacy redaction tools */}
+        {/* Leading group: collapsed tool-family menus (max 3 groups per HIG) */}
         <View
           desktop={{ windowDrag: false }}
-          style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}
         >
-          <Each of={TOOLS} key={(t) => t.id}>
-            {(t) => {
-              const selected = () => activeTool() === t().id;
-              return (
-                <>
-                  <If when={Boolean(t().dividerBefore)}>
-                    <View
-                      style={{
-                        width: 1,
-                        height: 18,
-                        marginHorizontal: 4,
-                        backgroundColor: token("border"),
-                      }}
-                    />
-                  </If>
-                  <Button
-                    selected={selected()}
-                    accessibilityLabel={t().label}
-                    tooltip={<TooltipPill text={t().label} />}
-                    onPress={() => {
-                      commitTextDraft();
-                      activeTool.set(t().id);
-                    }}
-                    style={{
-                      width: 30,
-                      height: 30,
-                      borderRadius: 7,
-                      borderCurve: "continuous",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: selected()
-                        ? "rgba(10, 132, 255, 0.14)"
-                        : "transparent",
-                      cursor: "pointer",
-                    }}
-                    hoverStyle={{
-                      backgroundColor: selected()
-                        ? "rgba(10, 132, 255, 0.18)"
-                        : getPlatformPalette().subtleHoverBg,
-                    }}
-                  >
-                    <NativeIcon
-                      name={t().icon}
-                      size={15}
-                      weight={selected() ? "semibold" : "regular"}
-                      color={selected() ? "#0A84FF" : token("foreground")}
-                    />
-                  </Button>
-                </>
-              );
-            }}
-          </Each>
+          {toolGroupButton(TOOL_GROUPS[0])}
+          {toolGroupButton(TOOL_GROUPS[1])}
+          {toolGroupButton(TOOL_GROUPS[2])}
+        </View>
 
-          <If when={isMac}>
-            <Button
-              accessibilityLabel="一键智能隐私打码"
-              tooltip={<TooltipPill text="自动识别密钥、联系方式、人脸与二维码" />}
-              disabled={busyAction() !== null}
-              onPress={() => void handleSmartRedact()}
-              style={{
-                height: 28,
-                marginLeft: 4,
-                paddingHorizontal: 9,
-                borderRadius: 999,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                backgroundColor:
-                  busyAction() === "redact"
-                    ? "rgba(94, 92, 230, 0.22)"
-                    : "rgba(94, 92, 230, 0.12)",
-                cursor: "pointer",
-              }}
-              hoverStyle={{ backgroundColor: "rgba(94, 92, 230, 0.20)" }}
-            >
-              <NativeIcon name="sparkles" size={13} weight="semibold" color="#5E5CE6" />
-              <Text style={{ fontSize: 11.5, fontWeight: "600", color: "#5E5CE6", userSelect: "none" }}>
-                {busyAction() === "redact" ? "识别中…" : "智能打码"}
-              </Text>
-            </Button>
+        {/* Center group: style inspector popover (color well + stroke size) */}
+        <View
+          desktop={{ windowDrag: false }}
+          style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}
+        >
+          {styleInspectorPopover()}
+        </View>
+
+        {/* Trailing group: undo/redo + overflow menu + primary Copy / Upload */}
+        <View
+          desktop={{ windowDrag: false }}
+          style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}
+        >
+          <If when={showInlineUndoRedo()}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+              <Button
+                accessibilityLabel="撤销"
+                tooltip={<TooltipPill text="撤销 (⌘Z)" />}
+                disabled={ops().length === 0}
+                onPress={handleUndo}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: ops().length === 0 ? 0.35 : 1,
+                  cursor: "pointer",
+                }}
+                hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+              >
+                <NativeIcon name="undo" size={14} color={token("foreground")} />
+              </Button>
+              <Button
+                accessibilityLabel="重做"
+                tooltip={<TooltipPill text="重做 (⌘⇧Z)" />}
+                disabled={redoStack().length === 0}
+                onPress={handleRedo}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: redoStack().length === 0 ? 0.35 : 1,
+                  cursor: "pointer",
+                }}
+                hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
+              >
+                <NativeIcon name="redo" size={14} color={token("foreground")} />
+              </Button>
+            </View>
           </If>
-        </View>
 
-        {/* Center: Color swatches + stroke/redaction intensity */}
-        <View
-          desktop={{ windowDrag: false }}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 999,
-            backgroundColor: isDark() ? "rgba(255, 255, 255, 0.06)" : "#F1F3F4",
-          }}
-        >
-          <Each of={COLORS} key={(c) => c}>
-            {(c) => {
-              const selected = () => activeColor() === c();
-              return (
-                <Button
-                  accessibilityLabel={`颜色 ${c()}`}
-                  onPress={() => activeColor.set(c())}
-                  style={{
-                    width: 18,
-                    height: 18,
-                    borderRadius: 999,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderWidth: selected() ? 2 : 0,
-                    borderColor: "#0A84FF",
-                    cursor: "pointer",
-                  }}
-                >
-                  <View
-                    style={{
-                      width: 12,
-                      height: 12,
-                      borderRadius: 999,
-                      backgroundColor: c(),
-                      borderWidth: 0.5,
-                      borderColor: "rgba(0,0,0,0.18)",
-                    }}
-                  />
-                </Button>
-              );
-            }}
-          </Each>
-
-          <View style={{ width: 1, height: 14, backgroundColor: token("border"), marginHorizontal: 2 }} />
-
-          <Each of={SIZE_PRESETS} key={(s) => s.id}>
-            {(s) => {
-              const selected = () => activeSize() === s().id;
-              return (
-                <Button
-                  accessibilityLabel={`粗细 ${s().label}`}
-                  tooltip={<TooltipPill text={`粗细：${s().label}`} />}
-                  onPress={() => activeSize.set(s().id)}
-                  style={{
-                    width: 22,
-                    height: 22,
-                    borderRadius: 999,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: selected()
-                      ? "rgba(10, 132, 255, 0.16)"
-                      : "transparent",
-                    cursor: "pointer",
-                  }}
-                >
-                  <View
-                    style={{
-                      width: s().dot,
-                      height: s().dot,
-                      borderRadius: 999,
-                      backgroundColor: selected() ? "#0A84FF" : token("muted-foreground"),
-                    }}
-                  />
-                </Button>
-              );
-            }}
-          </Each>
-        </View>
-
-        {/* Right: Undo/Redo + Export actions */}
-        <View
-          desktop={{ windowDrag: false }}
-          style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-        >
-          <Button
-            accessibilityLabel="撤销"
-            tooltip={<TooltipPill text="撤销 (⌘Z)" />}
-            disabled={ops().length === 0}
-            onPress={handleUndo}
+          <MenuButton
+            accessibilityLabel="更多标注操作"
+            tooltip={<TooltipPill text="更多操作" />}
+            items={overflowMenuItems()}
+            onSelect={handleOverflowSelect}
             style={{
               width: 28,
               height: 28,
-              borderRadius: 7,
+              borderRadius: 999,
               alignItems: "center",
               justifyContent: "center",
-              opacity: ops().length === 0 ? 0.35 : 1,
               cursor: "pointer",
             }}
-            hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
           >
-            <NativeIcon name="undo" size={14} color={token("foreground")} />
-          </Button>
-          <Button
-            accessibilityLabel="重做"
-            tooltip={<TooltipPill text="重做 (⌘⇧Z)" />}
-            disabled={redoStack().length === 0}
-            onPress={handleRedo}
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 7,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: redoStack().length === 0 ? 0.35 : 1,
-              cursor: "pointer",
-            }}
-            hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
-          >
-            <NativeIcon name="redo" size={14} color={token("foreground")} />
-          </Button>
-          <Button
-            accessibilityLabel="清空标注"
-            tooltip={<TooltipPill text="清空全部标注" />}
-            disabled={ops().length === 0}
-            onPress={handleClearAll}
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 7,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: ops().length === 0 ? 0.35 : 1,
-              cursor: "pointer",
-            }}
-            hoverStyle={{ backgroundColor: getPlatformPalette().subtleHoverBg }}
-          >
-            <NativeIcon name="delete" size={13.5} color={token("foreground")} />
-          </Button>
-
-          <View style={{ width: 1, height: 18, marginHorizontal: 4, backgroundColor: token("border") }} />
+            <View
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 999,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: isDark() ? "rgba(255,255,255,0.08)" : "#F1F3F4",
+              }}
+            >
+              <NativeIcon name="more" size={14} color={isDark() ? "#F2F2F7" : "#3C4043"} />
+            </View>
+          </MenuButton>
 
           <Button
             accessibilityLabel="复制标注图"
@@ -1132,7 +1415,7 @@ function EditorContent(props: {
             onPress={() => void handleCopy()}
             style={{
               height: 28,
-              paddingHorizontal: 10,
+              paddingHorizontal: 11,
               borderRadius: 999,
               flexDirection: "row",
               alignItems: "center",
@@ -1146,44 +1429,6 @@ function EditorContent(props: {
             <Text style={{ fontSize: 12, fontWeight: "500", color: isDark() ? "#F2F2F7" : "#3C4043", userSelect: "none" }}>
               复制
             </Text>
-          </Button>
-
-          <Button
-            accessibilityLabel="置顶贴图"
-            tooltip={<TooltipPill text="转为贴图 (P)" />}
-            disabled={busyAction() !== null}
-            onPress={() => void handlePin()}
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 999,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: isDark() ? "rgba(255,255,255,0.10)" : "#F1F3F4",
-              cursor: "pointer",
-            }}
-            hoverStyle={{ backgroundColor: isDark() ? "rgba(255,255,255,0.16)" : "#E4E7EB" }}
-          >
-            <NativeIcon name="pin" size={12.5} color={isDark() ? "#F2F2F7" : "#3C4043"} />
-          </Button>
-
-          <Button
-            accessibilityLabel="保存标注图"
-            tooltip={<TooltipPill text="另存为 PNG (⌘S)" />}
-            disabled={busyAction() !== null}
-            onPress={() => void handleSave()}
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 999,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: isDark() ? "rgba(255,255,255,0.10)" : "#F1F3F4",
-              cursor: "pointer",
-            }}
-            hoverStyle={{ backgroundColor: isDark() ? "rgba(255,255,255,0.16)" : "#E4E7EB" }}
-          >
-            <NativeIcon name="save" size={12.5} color={isDark() ? "#F2F2F7" : "#3C4043"} />
           </Button>
 
           <Button
@@ -1429,14 +1674,14 @@ export function AnnotationEditorWindow(props: AnnotationEditorWindowProps) {
     <If when={activeEditor()}>
       {(itemAccessor) => {
         const item = itemAccessor();
-        const winW = Math.max(820, Math.min(1180, Math.round(item.logicalWidth + 120)));
+        const winW = Math.max(880, Math.min(1240, Math.round(item.logicalWidth + 100)));
         const winH = Math.max(540, Math.min(780, Math.round(item.logicalHeight + 130)));
         return (
           <Window
             id="rpic-annotation-editor"
             title="标注截图"
             defaultSize={{ width: winW, height: winH }}
-            minSize={{ width: 760, height: 460 }}
+            minSize={{ width: 760, height: 480 }}
             defaultPosition="center"
             titleBar={{
               style: "hidden",

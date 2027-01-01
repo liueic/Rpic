@@ -13,6 +13,8 @@ export interface CaptureRect {
   y: number;
   width: number;
   height: number;
+  /** Originating display id, so repeat capture stays on the same monitor. */
+  displayId?: number;
 }
 
 export interface PinItem {
@@ -73,6 +75,7 @@ export function rememberCaptureRect(rect: CaptureRect) {
       y: Math.round(rect.y),
       width: Math.round(rect.width),
       height: Math.round(rect.height),
+      displayId: rect.displayId,
     });
   }
 }
@@ -331,8 +334,18 @@ export async function triggerRepeatCapture(options?: { enableNotifications?: boo
   captureStarting.set(true);
   try {
     if (!(await ensureScreenPermission())) return;
-    const res = await RpicApi.captureRegionToFile(rect.x, rect.y, rect.width, rect.height);
+    const res =
+      rect.displayId !== undefined
+        ? await RpicApi.captureRegionOnDisplayToFile(
+            rect.displayId,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height
+          )
+        : await RpicApi.captureRegionToFile(rect.x, rect.y, rect.width, rect.height);
     permissionGuide.set(null);
+    // `res.displayX/Y` is the captured display's origin and `rect` is display-local.
     addDirectCapturePreviewCard(res, res.displayX + rect.x, res.displayY + rect.y);
   } catch (err) {
     await handleCaptureFailure("重复选区截图失败", err, options?.enableNotifications !== false);

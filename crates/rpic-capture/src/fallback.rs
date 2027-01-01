@@ -17,15 +17,21 @@ pub fn request_screen_permission() -> bool {
     true
 }
 
-pub fn capture_active_display() -> Result<RawDisplayCapture, CaptureError> {
+pub fn capture_display(preferred_display_id: u32) -> Result<RawDisplayCapture, CaptureError> {
     let monitors = Monitor::all().map_err(|e| CaptureError::Backend(e.to_string()))?;
     if monitors.is_empty() {
         return Err(CaptureError::NoDisplayFound);
     }
 
-    let monitor = monitors
-        .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
+    let preferred = if preferred_display_id != 0 {
+        monitors
+            .iter()
+            .find(|m| m.id().ok() == Some(preferred_display_id))
+    } else {
+        None
+    };
+    let monitor = preferred
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
         .unwrap_or(&monitors[0]);
 
     let display_id = monitor.id().unwrap_or(0);

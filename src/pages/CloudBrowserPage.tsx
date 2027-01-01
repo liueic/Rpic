@@ -41,6 +41,8 @@ export interface CloudBrowserPageProps {
   settings: () => AppSettings;
   onGallerySynced: () => Promise<void>;
   onNavigateStorage: () => void;
+  /** Whether this page is the visible tab. */
+  active?: () => boolean;
 }
 
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "avif", "gif", "svg"]);
@@ -172,9 +174,11 @@ export function CloudBrowserPage(props: CloudBrowserPageProps) {
   }
 
   effect(() => {
+    const active = props.active ? props.active() : true;
     const prof = activeProfile();
     const profId = prof?.id ?? "";
     const curPrefix = prefix();
+    if (!active) return;
 
     queueMicrotask(() => {
       if (disposed) return;

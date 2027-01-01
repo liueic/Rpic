@@ -14,8 +14,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDirectDisplayID, CGDisplayBounds,
-    CGDisplayCopyDisplayMode, CGDisplayMode, CGEvent, CGGetDisplaysWithPoint, CGImage,
-    CGImageAlphaInfo, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+    CGDisplayCopyDisplayMode, CGDisplayIsOnline, CGDisplayMode, CGEvent, CGGetDisplaysWithPoint,
+    CGImage, CGImageAlphaInfo, CGMainDisplayID, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
 };
 use objc2_foundation::{NSArray, NSError};
@@ -59,12 +59,19 @@ pub fn request_screen_permission() -> bool {
     CGRequestScreenCaptureAccess()
 }
 
-pub fn capture_active_display() -> Result<RawDisplayCapture, CaptureError> {
+/// Captures the display under the pointer (or primary), or a specific online display when
+/// `preferred_display_id` is non-zero and still connected.
+pub fn capture_display(preferred_display_id: u32) -> Result<RawDisplayCapture, CaptureError> {
     if !CGPreflightScreenCaptureAccess() {
         return Err(CaptureError::PermissionDenied);
     }
 
-    let (display_id, bounds, pixel_w, pixel_h, scale_factor) = resolve_active_display();
+    let (display_id, bounds, pixel_w, pixel_h, scale_factor) =
+        if preferred_display_id != 0 && CGDisplayIsOnline(preferred_display_id) {
+            resolve_display(preferred_display_id)
+        } else {
+            resolve_active_display()
+        };
     let windows = enumerate_visible_windows(display_id, bounds);
     let (image, icc_profile) = capture_display_with_sck(display_id, pixel_w, pixel_h)?;
 
@@ -94,6 +101,10 @@ fn resolve_active_display() -> (CGDirectDisplayID, CGRect, u32, u32, f64) {
         }
     }
 
+    resolve_display(display_id)
+}
+
+fn resolve_display(display_id: CGDirectDisplayID) -> (CGDirectDisplayID, CGRect, u32, u32, f64) {
     let bounds = CGDisplayBounds(display_id);
     let (pixel_w, pixel_h) = if let Some(mode) = CGDisplayCopyDisplayMode(display_id) {
         let pw = CGDisplayMode::pixel_width(Some(&mode)) as u32;

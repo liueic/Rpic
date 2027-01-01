@@ -1,7 +1,6 @@
 import {
   colorScheme,
   createMotion,
-  platform,
   Text,
   token,
   View,
@@ -11,13 +10,18 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button, Input, Slider, Switch } from "nsh/base";
-import { getPlatformPalette, PLATFORM_BEZIER, PLATFORM_EASE } from "../theme/platformTheme";
+import {
+  getPlatformPalette,
+  glassMacosBackdrop,
+  glassSurfaceStyle,
+  isMacOS,
+  LIQUID_GLASS_MAC,
+  PLATFORM_BEZIER,
+  PLATFORM_EASE,
+} from "../theme/platformTheme";
 import { NativeIcon, type NativeIconName } from "./NativeIcon";
 
 export { PLATFORM_EASE };
-
-const IS_MAC = platform.os === "macos";
-const MAC_26_PLUS = IS_MAC && parseInt(String(platform.version), 10) >= 26;
 
 /**
  * Liquid Glass for interactive controls: bare native glass on macOS 26+,
@@ -25,27 +29,27 @@ const MAC_26_PLUS = IS_MAC && parseInt(String(platform.version), 10) >= 26;
  * behind labels and an opaque-ish fallback is required for contrast).
  */
 function interactiveGlassStyle(tint?: string): ViewStyle {
-  if (!IS_MAC) {
+  const p = getPlatformPalette();
+  if (!isMacOS) {
     return {
-      backgroundColor: tint ? getPlatformPalette().controlBg : "transparent",
+      backgroundColor: tint ? p.controlBg : "transparent",
       borderWidth: 0.5,
-      borderColor: getPlatformPalette().controlBorder,
+      borderColor: p.controlBorder,
     };
   }
-  if (MAC_26_PLUS) {
+  if (LIQUID_GLASS_MAC) {
     return {
-      glassEffect: "regular interactive",
-      ...(tint ? { glassTintColor: tint } : {}),
+      ...glassSurfaceStyle({ variant: "regular interactive", tint }),
       backgroundColor: "transparent",
       borderWidth: 0,
       boxShadow: "none",
     };
   }
   return {
-    backgroundColor: tint ?? getPlatformPalette().controlBg,
+    backgroundColor: tint ?? p.controlBg,
     borderWidth: 0.5,
-    borderColor: getPlatformPalette().controlBorder,
-    boxShadow: getPlatformPalette().controlShadow,
+    borderColor: p.controlBorder,
+    boxShadow: p.controlShadow,
   };
 }
 
@@ -172,7 +176,7 @@ export function NativeButton(props: NativeButtonProps) {
   const variant = props.variant ?? "standard";
   const fgColor = () => {
     if (variant === "accent") {
-      return IS_MAC && MAC_26_PLUS ? "#ffffff" : token("primary-foreground");
+      return LIQUID_GLASS_MAC ? "#ffffff" : token("primary-foreground");
     }
     if (variant === "danger") {
       return getPlatformPalette().isMac ? token("destructive") : "#ffffff";
@@ -209,7 +213,7 @@ export function NativeButton(props: NativeButtonProps) {
         {(lbl) => (
           <Text
             style={{
-              fontSize: IS_MAC ? 12.5 : 13,
+              fontSize: isMacOS ? 12.5 : 13,
               fontWeight: variant === "accent" || variant === "danger" ? "600" : "500",
               color: fgColor(),
               userSelect: "none",
@@ -234,27 +238,25 @@ export function NativeCard(props: {
   children?: JSX.Element;
 }) {
   const p = getPlatformPalette();
+  const glassProps = props.glass && p.isMac ? glassMacosBackdrop() : undefined;
   return (
     <View
+      macos={glassProps}
       style={[
         props.glass && p.isMac
-          ? MAC_26_PLUS
-            ? {
-                borderRadius: p.radius.card,
-                borderCurve: p.borderCurve,
-                glassEffect: props.glass,
-                backgroundColor: "transparent",
-                borderWidth: 0,
-                boxShadow: "none",
-              }
-            : {
-                borderRadius: p.radius.card,
-                borderCurve: p.borderCurve,
-                backgroundColor: p.glassToolbarBg,
-                borderWidth: 0.5,
-                borderColor: token("border"),
-                backdropFilter: "blur(24px)",
-              }
+          ? {
+              borderRadius: p.radius.card,
+              borderCurve: p.borderCurve,
+              ...glassSurfaceStyle({
+                variant: props.glass,
+                blurPx: 24,
+                fallbackBackground: p.glassToolbarBg,
+                fallbackBorder: { width: 0.5, color: token("border") },
+              }),
+              ...(LIQUID_GLASS_MAC
+                ? { backgroundColor: "transparent", borderWidth: 0, boxShadow: "none" }
+                : {}),
+            }
           : {
               borderRadius: p.radius.card,
               borderCurve: p.borderCurve,
@@ -325,7 +327,7 @@ export function NativeGroupRow(props: {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
         <If when={props.icon}>
           {(ic) => (
-            <NativeIcon name={ic()} size={15} color={IS_MAC ? token("primary") : token("foreground")} />
+            <NativeIcon name={ic()} size={15} color={isMacOS ? token("primary") : token("foreground")} />
           )}
         </If>
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
@@ -376,12 +378,14 @@ export function NativeTextBox(props: {
   onChange: (value: string) => void;
   labelWidth?: number;
   style?: StyleProp<ViewStyle>;
+  accessibilityLabel?: string;
 }) {
   const field = (
     <View style={{ flex: 1, minWidth: 0 }}>
       <Input
         value={props.value}
         placeholder={props.placeholder}
+        accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
         masked={props.masked}
         onChange={(e) => props.onChange(e.value)}
         style={{
@@ -392,7 +396,7 @@ export function NativeTextBox(props: {
           fontSize: 13,
           color: token("foreground"),
           placeholderColor: token("muted-foreground"),
-          backgroundColor: IS_MAC ? token("card") : getPlatformPalette().controlBg,
+          backgroundColor: isMacOS ? token("card") : getPlatformPalette().controlBg,
           borderWidth: 1,
           borderColor: token("input"),
         }}
@@ -452,6 +456,7 @@ export function NativeTextBox(props: {
       <Input
         value={props.value}
         placeholder={props.placeholder}
+        accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
         masked={props.masked}
         onChange={(e) => props.onChange(e.value)}
         style={{
@@ -462,7 +467,7 @@ export function NativeTextBox(props: {
           fontSize: 13,
           color: token("foreground"),
           placeholderColor: token("muted-foreground"),
-          backgroundColor: IS_MAC ? token("card") : getPlatformPalette().controlBg,
+          backgroundColor: isMacOS ? token("card") : getPlatformPalette().controlBg,
           borderWidth: 1,
           borderColor: token("input"),
         }}
@@ -483,7 +488,7 @@ export function NativeSwitch(props: {
   accessibilityLabel?: string;
   onChange: (checked: boolean) => void;
 }) {
-  if (IS_MAC) {
+  if (isMacOS) {
     return (
       <Switch
         checked={props.checked}
@@ -558,7 +563,7 @@ export function NativeToggleRow(props: {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
         <If when={props.icon}>
           {(ic) => (
-            <NativeIcon name={ic()} size={15} color={IS_MAC ? token("primary") : token("foreground")} />
+            <NativeIcon name={ic()} size={15} color={isMacOS ? token("primary") : token("foreground")} />
           )}
         </If>
         <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
@@ -572,7 +577,7 @@ export function NativeToggleRow(props: {
       </View>
 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-        <If when={!IS_MAC}>
+        <If when={!isMacOS}>
           <Text style={{ fontSize: 12, color: token("muted-foreground"), userSelect: "none" }}>
             {props.checked ? "开" : "关"}
           </Text>
@@ -1026,9 +1031,10 @@ export function NativeToolbarGroup(props: {
   style?: StyleProp<ViewStyle>;
 }) {
   const isAccent = props.variant === "accent";
-  const mac26 = IS_MAC && MAC_26_PLUS;
+  const mac26 = LIQUID_GLASS_MAC;
   return (
     <View
+      macos={mac26 ? undefined : glassMacosBackdrop()}
       style={[
         {
           boxSizing: "border-box",
@@ -1047,10 +1053,10 @@ export function NativeToolbarGroup(props: {
           borderColor: token("input"),
           boxShadow: mac26 ? "none" : "0 1px 3px rgba(0,0,0,0.08)",
           ...(mac26
-            ? {
-                glassEffect: "regular interactive",
-                glassTintColor: isAccent ? token("primary") : undefined,
-              }
+            ? glassSurfaceStyle({
+                variant: "regular interactive",
+                tint: isAccent ? token("primary") : undefined,
+              })
             : {}),
         },
         props.style,

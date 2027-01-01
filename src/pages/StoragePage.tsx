@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, token, View } from "nsh";
+import { effect, Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
 import {
@@ -43,6 +43,8 @@ export interface StoragePageProps {
   onRefreshProfiles: () => Promise<void>;
   initialProfileId?: () => string;
   initialCreate?: () => boolean;
+  /** Incremented by the window host on every open request so a mounted page re-applies the target. */
+  requestToken?: () => number;
 }
 
 const DEFAULT_PATH_TEMPLATE = "{year}/{month}/{day}/{md5}.{ext}";
@@ -185,6 +187,30 @@ export function StoragePage(props: StoragePageProps) {
   const testing = signal(false);
   const importing = signal(false);
   const feedback = signal<{ kind: "info" | "success" | "error"; message: string } | null>(null);
+
+  // Re-apply deep-link selection requests to an already mounted page instead of remounting the window.
+  if (props.requestToken) {
+    let lastToken = props.requestToken();
+    effect(() => {
+      const token = props.requestToken!();
+      if (token === lastToken) return;
+      lastToken = token;
+      const reqId = props.initialProfileId?.() ?? "";
+      const reqCreate = Boolean(props.initialCreate?.());
+      if (reqCreate) {
+        startCreate();
+        return;
+      }
+      const targetProfile = reqId ? props.profiles().find((p) => p.id === reqId) : undefined;
+      if (targetProfile) {
+        startEdit(targetProfile);
+      } else if (props.profiles().length > 0) {
+        startEdit(props.profiles()[0]);
+      } else {
+        startCreate();
+      }
+    });
+  }
 
   const isEditingForm = () => creating() || selectedId() !== "";
   const currentS3 = (): S3ConfigInput => draft().s3 ?? defaultS3ConfigInput();

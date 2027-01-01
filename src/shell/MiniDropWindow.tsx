@@ -17,7 +17,7 @@ import {
   type UploadOutcome,
 } from "../api/rpicApi";
 import type { UploadBatchSummary } from "../pages/UploadPage";
-import { getPlatformPalette } from "../theme/platformTheme";
+import { getPlatformPalette, isLinuxOS } from "../theme/platformTheme";
 import { PLATFORM_EASE } from "../ui/NativeControls";
 import { NativeIcon } from "../ui/NativeIcon";
 
@@ -526,7 +526,7 @@ export function MiniDropWindow(props: MiniDropWindowProps) {
         closeOnEscape={false}
         closeOnBlur={false}
         taskbar={false}
-        backdrop="popover"
+        backdrop={isLinuxOS ? "none" : "popover"}
         shadow={true}
         restoreBounds
         titleBar={{ style: "hidden", height: 28, controls: "app" }}

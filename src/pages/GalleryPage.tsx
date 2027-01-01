@@ -25,7 +25,12 @@ import {
   type GalleryItem,
   type LinkFormat,
 } from "../api/rpicApi";
-import { getGlassSurfaceStyle, getPlatformPalette } from "../theme/platformTheme";
+import {
+  getPlatformPalette,
+  glassMacosBackdrop,
+  glassSurfaceStyle,
+  LIQUID_GLASS_MAC,
+} from "../theme/platformTheme";
 import {
   NativeBadge,
   NativeButton,
@@ -47,6 +52,8 @@ export interface GalleryPageProps {
   settings: () => AppSettings;
   refreshToken: () => number;
   onCountChanged: () => Promise<void>;
+  /** Whether this page is the visible tab. */
+  active?: () => boolean;
 }
 
 const FORMAT_FILTERS = ["all", "WebP", "AVIF", "PNG", "JPEG", "GIF", "SVG", "MP4", "MOV", "WebM"];
@@ -106,6 +113,7 @@ function GalleryLightbox(props: GalleryLightboxProps) {
     >
       {/* Top Info & Action Bar (floating glass overlay on media) */}
       <View
+        macos={glassMacosBackdrop()}
         style={{
           flexDirection: "row",
           alignItems: "center",
@@ -115,10 +123,14 @@ function GalleryLightbox(props: GalleryLightboxProps) {
           paddingVertical: 10,
           borderRadius: 12,
           borderCurve: "continuous",
-          backgroundColor: "rgba(30, 30, 36, 0.62)",
-          borderWidth: 0.5,
-          borderColor: "rgba(255, 255, 255, 0.14)",
-          ...getGlassSurfaceStyle("regular", 24),
+          ...glassSurfaceStyle({
+            variant: "regular",
+            blurPx: 24,
+            tint: "rgba(30, 30, 36, 0.62)",
+            fallbackBackground: "rgba(30, 30, 36, 0.76)",
+            fallbackBorder: { width: 0.5, color: "rgba(255, 255, 255, 0.14)" },
+          }),
+          ...(LIQUID_GLASS_MAC ? { borderWidth: 0, boxShadow: "none" } : {}),
         }}
       >
         <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
@@ -465,10 +477,12 @@ export function GalleryPage(props: GalleryPageProps) {
   }
 
   effect(() => {
-    // Re-query whenever search, format filter, or upload refresh token changes
+    // Re-query whenever search, format filter, refresh token, or tab visibility changes
+    const active = props.active ? props.active() : true;
     search();
     formatFilter();
     props.refreshToken();
+    if (!active) return;
     queueMicrotask(() => {
       if (!disposed) {
         void loadFirstPage(true);
@@ -1108,27 +1122,22 @@ export function GalleryPage(props: GalleryPageProps) {
           </If>
         </View>
 
-        {/* Right-edge Docked Inspector */}
+        {/* Right-edge Docked Inspector — opaque content surface (window-sized glass hurts scroll fps) */}
         <If when={inspectorItem()}>
           {(item) => (
             <View
-              style={[
-                {
-                  width: 280,
-                  flexShrink: 0,
-                  alignSelf: "stretch",
-                  borderLeftWidth: getPlatformPalette().isMac ? 0 : 0.5,
-                  borderLeftColor: token("border"),
-                  backgroundColor: getPlatformPalette().isMac ? "transparent" : token("background"),
-                  paddingTop: 40,
+              style={{
+                width: 280,
+                flexShrink: 0,
+                alignSelf: "stretch",
+                borderLeftWidth: 0.5,
+                borderLeftColor: token("border"),
+                backgroundColor: token("background"),
+                paddingTop: 40,
                 paddingHorizontal: 14,
                 paddingBottom: 14,
                 minHeight: 0,
-                },
-                getPlatformPalette().isMac
-                  ? { glassEffect: "regular", backdropFilter: "blur(26px)" }
-                  : {},
-              ]}
+              }}
             >
               <View
                 style={{

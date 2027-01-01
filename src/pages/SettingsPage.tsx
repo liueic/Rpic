@@ -13,6 +13,7 @@ import {
 } from "../updater/appUpdater";
 import {
   DEFAULT_WATERMARK_OPTIONS,
+  defaultOcrShortcut,
   formatBytes,
   RpicApi,
   type AppSettings,
@@ -27,7 +28,13 @@ import {
   type WatermarkOptions,
   type WatermarkPosition,
 } from "../api/rpicApi";
-import { getPlatformPalette } from "../theme/platformTheme";
+import {
+  ambientLightFieldStyle,
+  getPlatformPalette,
+  glassMacosBackdrop,
+  glassSurfaceStyle,
+  isMacOS,
+} from "../theme/platformTheme";
 import {
   NativeButton,
   NativeChip,
@@ -44,6 +51,9 @@ import {
 } from "../ui/NativeControls";
 import { NativeIcon, type NativeIconName } from "../ui/NativeIcon";
 import { NativeShortcutRecorder } from "../ui/NativeShortcutRecorder";
+import { miniDropOpen } from "../shell/shellState";
+
+export type SettingsCategory = "general" | "compress" | "links" | "service" | "data";
 
 export interface SettingsPageProps {
   settings: () => AppSettings;
@@ -51,12 +61,10 @@ export interface SettingsPageProps {
   typoraStatus: () => TyporaServerStatus;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onDataSynced?: () => Promise<void>;
+  /** Controlled category, passed in by the window host so deep-links need no module-global state. */
+  category: () => SettingsCategory;
+  onCategoryChange: (category: SettingsCategory) => void;
 }
-
-export type SettingsCategory = "general" | "compress" | "links" | "service" | "data";
-
-/** Cross-window request so toolbar shortcuts (e.g. compression preset chip) can deep-link to a category. */
-export const settingsCategoryRequest = signal<SettingsCategory>("general");
 
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: NativeIconName }[] = [
@@ -149,7 +157,7 @@ function ChoiceList<T extends string>(props: {
 }
 
 export function SettingsPage(props: SettingsPageProps) {
-  const category = settingsCategoryRequest;
+  const category = () => props.category();
   const dryRunBusy = signal(false);
   const backupIncludeSecrets = signal(false);
   const backupBusy = signal(false);
@@ -283,24 +291,41 @@ export function SettingsPage(props: SettingsPageProps) {
       <View
         style={{
           flex: 1,
+          position: "relative",
           flexDirection: "row",
           backgroundColor: "transparent",
         }}
       >
+        <If when={isMacOS}>
+          <View style={ambientLightFieldStyle()} />
+        </If>
         {/* Category sidebar — standard macOS settings navigation */}
         <View
           desktop={{ windowDrag: true }}
-          style={{
-            width: 178,
-            flexShrink: 0,
-            paddingTop: 50,
-            paddingBottom: 12,
-            paddingHorizontal: 8,
-            backgroundColor: getPlatformPalette().isMac ? "transparent" : token("sidebar"),
-            borderRightWidth: 0.5,
-            borderRightColor: token("border"),
-            gap: 2,
-          }}
+          macos={glassMacosBackdrop()}
+          style={[
+            {
+              width: 178,
+              flexShrink: 0,
+              paddingTop: 50,
+              paddingBottom: 12,
+              paddingHorizontal: 8,
+              backgroundColor: getPlatformPalette().isMac ? "transparent" : token("sidebar"),
+              borderRightWidth: 0.5,
+              borderRightColor: token("border"),
+              gap: 2,
+            },
+            getPlatformPalette().isMac
+              ? glassSurfaceStyle({
+                  variant: "regular",
+                  blurPx: 24,
+                  saturate: 1.5,
+                  fallbackBackground: getPlatformPalette().isDark
+                    ? "rgba(40, 40, 46, 0.86)"
+                    : "rgba(240, 243, 250, 0.86)",
+                })
+              : {},
+          ]}
         >
           <Each of={CATEGORIES} key={(c) => c.id}>
             {(c) => {
@@ -308,7 +333,7 @@ export function SettingsPage(props: SettingsPageProps) {
               return (
                 <Button
                   accessibilityLabel={`设置分类：${c().label}`}
-                  onPress={() => category.set(c().id)}
+                  onPress={() => props.onCategoryChange(c().id)}
                   style={{
                     height: 30,
                     flexDirection: "row",
@@ -408,8 +433,8 @@ export function SettingsPage(props: SettingsPageProps) {
                   />
                   <NativeToggleRow
                     title="显示悬浮上传小窗"
-                    checked={props.settings().showMiniDropWindow ?? false}
-                    onChange={(showMiniDropWindow) => patchApp({ showMiniDropWindow })}
+                    checked={miniDropOpen()}
+                    onChange={(open) => miniDropOpen.set(open)}
                   />
                   <NativeToggleRow
                     title="上传完成弹出系统通知"
@@ -477,10 +502,7 @@ export function SettingsPage(props: SettingsPageProps) {
                     description="框选松手即通过 Apple Vision 离线提取文字或二维码并复制"
                     trailing={
                       <NativeShortcutRecorder
-                        value={
-                          props.settings().ocrShortcut ??
-                          (platform.os === "macos" ? "ctrl+alt+cmd+o" : "ctrl+alt+o")
-                        }
+                        value={props.settings().ocrShortcut || defaultOcrShortcut()}
                         placeholder="录制快捷键"
                         accessibilityLabel="全局 OCR 快捷键"
                         onChange={(ocrShortcut) => patchApp({ ocrShortcut })}

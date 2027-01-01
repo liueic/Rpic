@@ -1,0 +1,5 @@
+# nsh-core 0.11.1 requires rustc >= 1.97. Pin a toolchain that satisfies it so
+# `nsh check` / `nsh test` / `nsh dev` work without exporting RUSTUP_TOOLCHAIN.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

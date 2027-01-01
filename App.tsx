@@ -1,4 +1,4 @@
-import { cleanup, effect, lifecycle, mount, Notifications, platform, signal, type Signal } from "nsh";
+import { cleanup, effect, lifecycle, mount, Notifications, platform, signal, View, type Signal } from "nsh";
 import { Application, currentWindow, GlobalShortcut, Menu, Tray, Window, type WindowRef } from "nsh/desktop";
 import {
   applyUpdateNow,
@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WATERMARK_OPTIONS,
+  defaultOcrShortcut,
   RpicApi,
   type AppSettings,
   type LinkFormat,
@@ -19,6 +20,7 @@ import {
 } from "./src/api/rpicApi";
 import { AppShell, type NavPage } from "./src/shell/AppShell";
 import { initSidebarPrefs, sidebarHidden, toggleSidebarHidden } from "./src/shell/sidebarState";
+import { miniDropOpen } from "./src/shell/shellState";
 import { MiniDropWindow } from "./src/shell/MiniDropWindow";
 import { CaptureOverlayWindow } from "./src/capture/CaptureOverlayWindow";
 import { CapturePreviewWindowsHost } from "./src/capture/CapturePreviewWindow";
@@ -36,12 +38,14 @@ import { UploadPage, type UploadBatchSummary, type UploadTaskItem } from "./src/
 import { GalleryPage } from "./src/pages/GalleryPage";
 import { CloudBrowserPage } from "./src/pages/CloudBrowserPage";
 import { StoragePage } from "./src/pages/StoragePage";
-import { SettingsPage, settingsCategoryRequest, type SettingsCategory } from "./src/pages/SettingsPage";
+import { SettingsPage, type SettingsCategory } from "./src/pages/SettingsPage";
 import {
   appearancePreference,
   initAppearancePreference,
+  isMacOS,
   setAppearancePreference,
   usePlatformTheme,
+  windowBackdrop,
 } from "./src/theme/platformTheme";
 
 const engineInfo = RpicApi.engineInfo();
@@ -52,11 +56,8 @@ interface AppProps {
   activeProfileId: Signal<string>;
   galleryCount: Signal<number>;
   galleryRefreshToken: Signal<number>;
-  typoraStatus: Signal<TyporaServerStatus>;
-  onRefreshProfiles: () => Promise<void>;
   onRefreshGalleryCount: () => Promise<void>;
   onGallerySynced: () => Promise<void>;
-  onDataSynced: () => Promise<void>;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onUploadComplete: (summary?: UploadBatchSummary) => Promise<void>;
   onToggleMiniDrop: () => void;
@@ -73,14 +74,7 @@ function App(props: AppProps) {
   usePlatformTheme();
 
   const win = currentWindow();
-  const {
-    settings,
-    profiles,
-    activeProfileId,
-    galleryCount,
-    galleryRefreshToken,
-    typoraStatus,
-  } = props;
+  const { settings, profiles, activeProfileId, galleryCount, galleryRefreshToken } = props;
   const activePage = signal<NavPage>("upload");
   const uploadTasks = signal<UploadTaskItem[]>([]);
 
@@ -170,10 +164,7 @@ function App(props: AppProps) {
   // Shottr-aligned global hotkey suite
   useGlobalHotkey(() => settings().globalShortcut, invokeGlobalPasteUpload);
   useGlobalHotkey(() => settings().captureShortcut ?? "alt+shift+a", props.onStartCapture);
-  useGlobalHotkey(
-    () => settings().ocrShortcut ?? (platform.os === "macos" ? "ctrl+alt+cmd+o" : "ctrl+alt+o"),
-    props.onStartOcrCapture
-  );
+  useGlobalHotkey(() => settings().ocrShortcut || defaultOcrShortcut(), props.onStartOcrCapture);
   useGlobalHotkey(() => settings().fullscreenShortcut ?? "", props.onStartFullscreenCapture);
   useGlobalHotkey(() => settings().repeatShortcut ?? "", props.onStartRepeatCapture);
   useGlobalHotkey(() => settings().clipboardEditShortcut ?? "", props.onStartClipboardEdit);
@@ -181,7 +172,7 @@ function App(props: AppProps) {
   // Native desktop System Tray integration
   effect(() => {
     const count = galleryCount();
-    const miniDropOpen = Boolean(settings().showMiniDropWindow);
+    const miniDropVisible = miniDropOpen();
     const upd = updateState();
     const showUpdateItem = hasActionableUpdate(upd) && upd.update !== null;
     const updVer = upd.update?.version ?? "";
@@ -270,7 +261,7 @@ function App(props: AppProps) {
         {
           label: "悬浮上传窗",
           symbol: platform.os === "macos" ? "macwindow.on.rectangle" : undefined,
-          checked: miniDropOpen,
+          checked: miniDropVisible,
           onSelect: () => {
             props.onToggleMiniDrop();
           },
@@ -299,7 +290,7 @@ function App(props: AppProps) {
       activeTab={activePage}
       onSelectTab={(tab) => activePage.set(tab)}
       itemCount={galleryCount}
-      miniDropOpen={() => Boolean(settings().showMiniDropWindow)}
+      miniDropOpen={miniDropOpen}
       onToggleMiniDrop={props.onToggleMiniDrop}
       onOpenSettings={props.onOpenSettings}
       profiles={profiles}
@@ -309,12 +300,22 @@ function App(props: AppProps) {
     >
       {() => (
         <>
-          <If when={activePage() === "upload"}>
+          {/* Pages stay mounted (hidden with display:none) so tab switches keep scroll,
+              filters, selection and gallery paging instead of discarding them. */}
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              display: activePage() === "upload" ? "flex" : "none",
+            }}
+          >
             <UploadPage
               profiles={profiles}
               activeProfileId={activeProfileId}
               onSelectProfileId={(id) => activeProfileId.set(id)}
               settings={settings}
+              active={() => activePage() === "upload"}
               onChangeLinkFormat={handleChangeLinkFormat}
               tasks={uploadTasks}
               onSetTasks={(updater) => uploadTasks.update(updater)}
@@ -326,26 +327,40 @@ function App(props: AppProps) {
                 triggerPasteUpload = fn;
               }}
             />
-          </If>
-          <If when={activePage() === "gallery"}>
+          </View>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              display: activePage() === "gallery" ? "flex" : "none",
+            }}
+          >
             <GalleryPage
               settings={settings}
               refreshToken={galleryRefreshToken}
+              active={() => activePage() === "gallery"}
               onCountChanged={props.onRefreshGalleryCount}
             />
-          </If>
-          <If when={activePage() === "cloud"}>
+          </View>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              display: activePage() === "cloud" ? "flex" : "none",
+            }}
+          >
             <CloudBrowserPage
               profiles={profiles}
               activeProfileId={activeProfileId}
               onSelectProfileId={(id) => activeProfileId.set(id)}
               settings={settings}
+              active={() => activePage() === "cloud"}
               onGallerySynced={props.onGallerySynced}
               onNavigateStorage={() => props.onOpenStorageManager()}
             />
-          </If>
-
-
+          </View>
         </>
       )}
     </AppShell>
@@ -363,6 +378,7 @@ function Root() {
   let mainWin: WindowRef | null = null;
   let didApplyStartupMinimize = false;
   let lastLaunchAtLogin: boolean | null = null;
+  let didSeedMiniDrop = false;
 
   const activeProfileName = () => {
     const list = profiles();
@@ -421,6 +437,10 @@ function Root() {
         },
       };
       settings.set(merged);
+      if (!didSeedMiniDrop) {
+        didSeedMiniDrop = true;
+        if (merged.showMiniDropWindow) miniDropOpen.set(true);
+      }
       await syncTypora(merged);
 
       if (isStartup && !didApplyStartupMinimize) {
@@ -517,20 +537,11 @@ function Root() {
   }
 
   function handleToggleMiniDrop() {
-    const cur = settings();
-    void handleUpdateSettings({
-      ...cur,
-      showMiniDropWindow: !Boolean(cur.showMiniDropWindow),
-    });
+    miniDropOpen.update((open) => !open);
   }
 
   function handleCloseMiniDrop() {
-    const cur = settings();
-    if (!cur.showMiniDropWindow) return;
-    void handleUpdateSettings({
-      ...cur,
-      showMiniDropWindow: false,
-    });
+    miniDropOpen.set(false);
   }
 
   function handleStartCapture() {
@@ -582,30 +593,28 @@ function Root() {
   });
 
   const settingsOpen = signal(false);
+  const settingsCategory = signal<SettingsCategory>("general");
   const storageWindowOpen = signal(false);
   const storageTargetId = signal<string>("");
   const storageCreateMode = signal(false);
+  /** Bumped on every open request so the mounted StoragePage can react without remounting. */
+  const storageRequestToken = signal(0);
 
   function openStorageManager(profileId?: string, create?: boolean) {
     storageTargetId.set(profileId ?? "");
     storageCreateMode.set(Boolean(create));
+    storageRequestToken.update((n) => n + 1);
     const existing = Window.get("rpic-storage");
     if (existing) {
-      // Re-mount content by toggling storageWindowOpen so initial selection applies cleanly
-      storageWindowOpen.set(false);
-      queueMicrotask(() => {
-        storageWindowOpen.set(true);
-        const w = Window.get("rpic-storage");
-        w?.show();
-        w?.focus();
-      });
+      existing.show();
+      existing.focus();
       return;
     }
     storageWindowOpen.set(true);
   }
 
   function openSettingsWindow(initialCategory?: SettingsCategory) {
-    if (initialCategory) settingsCategoryRequest.set(initialCategory);
+    if (initialCategory) settingsCategory.set(initialCategory);
     const existing = Window.get("rpic-settings");
     if (existing) {
       existing.show();
@@ -711,8 +720,8 @@ function Root() {
       <Window
         id="main"
         title="Rpic"
-        transparent={platform.os === "macos"}
-        backdrop="none"
+        transparent={isMacOS}
+        backdrop={windowBackdrop("main")}
         titleBar={{
           style: "hidden",
           height: platform.os === "macos" ? 28 : 44,
@@ -739,11 +748,8 @@ function Root() {
             activeProfileId={activeProfileId}
             galleryCount={galleryCount}
             galleryRefreshToken={galleryRefreshToken}
-            typoraStatus={typoraStatus}
-            onRefreshProfiles={refreshProfiles}
             onRefreshGalleryCount={refreshGalleryCount}
             onGallerySynced={handleGallerySynced}
-            onDataSynced={handleDataSynced}
             onUpdateSettings={handleUpdateSettings}
             onUploadComplete={handleUploadComplete}
             onToggleMiniDrop={handleToggleMiniDrop}
@@ -764,8 +770,8 @@ function Root() {
           defaultSize={{ width: 780, height: 560 }}
           minSize={{ width: 680, height: 460 }}
           defaultPosition="center"
-          transparent={platform.os === "macos"}
-          backdrop="sidebar"
+          transparent={isMacOS}
+          backdrop={windowBackdrop("settings")}
           titleBar={{
             style: "hidden",
             height: 28,
@@ -784,6 +790,8 @@ function Root() {
                 settings={settings}
                 engineInfo={engineInfo}
                 typoraStatus={typoraStatus}
+                category={settingsCategory}
+                onCategoryChange={(next) => settingsCategory.set(next)}
                 onUpdateSettings={handleUpdateSettings}
                 onDataSynced={handleDataSynced}
               />
@@ -798,8 +806,8 @@ function Root() {
           defaultSize={{ width: 720, height: 600 }}
           minSize={{ width: 620, height: 480 }}
           defaultPosition="center"
-          transparent={platform.os === "macos"}
-          backdrop="none"
+          transparent={isMacOS}
+          backdrop={windowBackdrop("storage")}
           titleBar={{
             style: "hidden",
             height: 28,
@@ -819,13 +827,14 @@ function Root() {
                 onRefreshProfiles={refreshProfiles}
                 initialProfileId={storageTargetId}
                 initialCreate={storageCreateMode}
+                requestToken={storageRequestToken}
               />
             );
           }}
         </Window>
       </If>
       <MiniDropWindow
-        visible={() => Boolean(settings().showMiniDropWindow)}
+        visible={miniDropOpen}
         activeProfileId={activeProfileId}
         activeProfileName={activeProfileName}
         settings={settings}
